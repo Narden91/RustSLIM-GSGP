@@ -1,7 +1,7 @@
-use crate::logger::{log_settings, settings_log_path, RunInfo};
+use crate::algorithms::common::validate_probability;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
-    Result, SlimError,
+    Result,
 };
 use crate::utils::{validate_common_inputs, validate_ms_bounds, CommonValidation};
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,7 @@ impl Default for GsgpConfig {
 }
 
 #[derive(Serialize)]
-struct GsgpSettingsSummary<'a> {
+pub(super) struct GsgpSettingsSummary<'a> {
     algo: &'static str,
     dataset_name: &'a str,
     pop_size: usize,
@@ -154,30 +154,16 @@ pub(super) fn validate_gsgp_config(
         tournament_size: config.tournament_size,
     })?;
     validate_ms_bounds(config.ms_lower, config.ms_upper)?;
-    if !config.p_xo.is_finite() || !(0.0..=1.0).contains(&config.p_xo) {
-        return Err(SlimError::InvalidConfig(format!(
-            "p_xo must be between 0 and 1, got {}",
-            config.p_xo
-        )));
-    }
+    validate_probability("p_xo", config.p_xo)?;
     Ok(())
 }
 
-pub(super) fn write_settings_if_enabled(
+pub(super) fn settings_summary(
     config: &GsgpConfig,
-    run_info: &RunInfo,
     effective_n_elites: usize,
     effective_test_elite: bool,
-) -> Result<()> {
-    let Some(log_path) = config
-        .log_path
-        .as_deref()
-        .filter(|_| config.log_level != LogLevel::None)
-    else {
-        return Ok(());
-    };
-
-    let summary = GsgpSettingsSummary {
+) -> GsgpSettingsSummary<'_> {
+    GsgpSettingsSummary {
         algo: ALGO_NAME,
         dataset_name: &config.dataset_name,
         pop_size: config.pop_size,
@@ -203,13 +189,7 @@ pub(super) fn write_settings_if_enabled(
         n_jobs: config.n_jobs,
         tournament_size: config.tournament_size,
         test_elite: effective_test_elite,
-    };
-    let settings_json = serde_json::to_string(&summary)?;
-    log_settings(
-        &settings_log_path(log_path),
-        &run_info.run_id,
-        &settings_json,
-    )
+    }
 }
 
 #[cfg(test)]
@@ -243,5 +223,21 @@ mod tests {
         assert_eq!(cfg.n_jobs, 1);
         assert_eq!(cfg.tournament_size, 2);
         assert!(cfg.test_elite);
+    }
+
+    #[test]
+    fn settings_summary_sets_derived_fields() {
+        let cfg = GsgpConfig {
+            p_xo: 0.25,
+            elitism: false,
+            n_elites: 3,
+            ..GsgpConfig::default()
+        };
+        let summary = settings_summary(&cfg, 0, false);
+        assert_eq!(summary.algo, ALGO_NAME);
+        assert_eq!(summary.p_xo, 0.25);
+        assert_eq!(summary.p_m, 0.75);
+        assert_eq!(summary.n_elites, 0);
+        assert!(!summary.test_elite);
     }
 }

@@ -53,9 +53,16 @@ pub fn clamp_slice_in_place(vals: &mut [f64], lower: f64, upper: f64) {
 }
 
 /// Numerically stable logistic sigmoid `1 / (1 + exp(-x))`.
+///
+/// Short-circuits inputs where IEEE-754 `f64` saturates bit-identically to `1.0` (`x >= 37.0`)
+/// or underflows to `0.0` (`x <= -746.0`), avoiding costly libm `exp` calls on clamped extremes.
 #[inline]
 pub fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
+    if x >= 37.0 {
+        1.0
+    } else if x <= -746.0 {
+        0.0
+    } else if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
     } else {
         let e = x.exp();
@@ -132,6 +139,24 @@ mod tests {
         assert_eq!(sigmoid(f64::INFINITY), 1.0);
         assert_eq!(sigmoid(f64::NEG_INFINITY), 0.0);
         assert!(sigmoid(f64::NAN).is_nan());
+
+        // Verify bit-for-bit IEEE-754 parity with the unguarded formula across saturation edges.
+        for x in [
+            -1e12_f64, -746.0, -745.5, -745.0, -37.0, -1.0, -0.0, 0.0, 1.0, 36.5, 36.73, 37.0,
+            37.5, 1e12,
+        ] {
+            let reference = if x >= 0.0 {
+                1.0 / (1.0 + (-x).exp())
+            } else {
+                let e = x.exp();
+                e / (1.0 + e)
+            };
+            assert_eq!(
+                sigmoid(x).to_bits(),
+                reference.to_bits(),
+                "sigmoid bit mismatch at x={x}"
+            );
+        }
     }
 
     #[test]

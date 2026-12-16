@@ -1,8 +1,9 @@
+use crate::algorithms::common;
 use crate::fitness::evaluate_fitness;
-use crate::tree::ExprNode;
-use crate::types::{FitnessMetric, Matrix, Result, SlimError};
+use crate::tree::{EvalScratch, ExprNode};
+use crate::types::{FitnessMetric, Matrix, Result};
+use crate::utils::check_matching_samples;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 
 /// A candidate expression tree individual evolved by Standard GP.
@@ -49,6 +50,11 @@ impl GpIndividual {
     /// Constructs an unevaluated individual from an expression tree.
     pub fn from_expr(expr: ExprNode) -> Self {
         let depth = expr.depth();
+        Self::from_expr_with_depth(expr, depth)
+    }
+
+    pub(super) fn from_expr_with_depth(expr: ExprNode, depth: usize) -> Self {
+        debug_assert_eq!(depth, expr.depth());
         let node_count = expr.node_count();
         Self {
             expr,
@@ -73,9 +79,23 @@ impl GpIndividual {
         y: &[f64],
         testing: bool,
     ) -> Result<f64> {
-        ensure_matching_samples(x, y)?;
-        let preds = self.predict(x)?;
-        let fit = evaluate_fitness(metric, y, &preds);
+        let mut scratch = EvalScratch::new();
+        let mut pred_buf = Vec::new();
+        self.evaluate_with_scratch(metric, x, y, testing, &mut scratch, &mut pred_buf)
+    }
+
+    pub(super) fn evaluate_with_scratch(
+        &mut self,
+        metric: &FitnessMetric,
+        x: &Matrix,
+        y: &[f64],
+        testing: bool,
+        scratch: &mut EvalScratch,
+        pred_buf: &mut Vec<f64>,
+    ) -> Result<f64> {
+        check_matching_samples(x, y)?;
+        self.expr.eval_into(x, scratch, pred_buf)?;
+        let fit = evaluate_fitness(metric, y, pred_buf);
         if testing {
             self.test_fitness = Some(fit);
         } else {
@@ -96,35 +116,20 @@ impl GpIndividual {
 
     /// Serializes the individual to JSON at `path`, creating parent directories if needed.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
-        Ok(())
+        common::save_json_atomic(self, path)
     }
 
     /// Deserializes a previously saved individual from JSON at `path`.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&content)?)
+        common::load_json(path)
     }
-}
-
-pub(super) fn ensure_matching_samples(x: &Matrix, y: &[f64]) -> Result<()> {
-    if x.n_rows() != y.len() {
-        return Err(SlimError::ShapeMismatch {
-            expected: format!("y length {} matching x rows", x.n_rows()),
-            actual: format!("y length {}", y.len()),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FitnessKind, FunctionOp};
+    use crate::types::{FitnessKind, FunctionOp, SlimError};
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

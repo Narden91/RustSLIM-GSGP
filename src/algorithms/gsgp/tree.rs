@@ -1,12 +1,12 @@
 use super::operators::{
-    apply_one_tree_mutation, apply_two_tree_mutation, geometric_crossover_semantics,
+    apply_one_tree_mutation_into, apply_two_tree_mutation_into, geometric_crossover_semantics_into,
 };
+use crate::algorithms::common::{load_json, save_json_atomic};
 use crate::fitness::evaluate_fitness;
-use crate::tree::ExprNode;
+use crate::tree::{EvalScratch, ExprNode};
 use crate::types::{FitnessMetric, Matrix, Result, SlimError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -157,21 +157,14 @@ impl GsgpTree {
         self.structure.as_ref().map_or(0, count_dag_nodes)
     }
 
-    /// Serializes the tree (flattening its shared DAG to a linear indexed table) as JSON.
+    /// Serializes the tree (flattening its shared DAG to a linear indexed table) atomically as JSON.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
-        Ok(())
+        save_json_atomic(self, path)
     }
 
     /// Loads a previously saved `GsgpTree` from JSON, reconstructing its shared DAG.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)?;
-        let tree: Self = serde_json::from_str(&content)?;
-        Ok(tree)
+        load_json(path)
     }
 }
 
@@ -251,6 +244,8 @@ impl<'de> Deserialize<'de> for GsgpTree {
     }
 }
 
+const MAX_RECYCLED_DAG_BUFS: usize = 32;
+
 fn node_key(node: &Arc<GsgpNode>) -> usize {
     Arc::as_ptr(node) as usize
 }
@@ -261,14 +256,30 @@ fn predict_dag(root: &Arc<GsgpNode>, x: &Matrix) -> Result<Vec<f64>> {
 
 fn predict_dag_with_stats(root: &Arc<GsgpNode>, x: &Matrix) -> Result<(Vec<f64>, usize)> {
     let (order, mut consumers) = topological_order_and_consumers(root);
+    let n_rows = x.n_rows();
     let mut memo: HashMap<usize, Vec<f64>> = HashMap::new();
+    let mut recycled: Vec<Vec<f64>> = Vec::new();
+    let mut scratch = EvalScratch::new();
+    let mut r1_buf = Vec::new();
+    let mut r2_buf = Vec::new();
     let mut peak_live = 0usize;
 
     for node in order {
         let key = node_key(node);
-        let values = eval_dag_node(node, x, &memo)?;
-        release_parents(node, &mut consumers, &mut memo);
-        memo.insert(key, values);
+        let mut out = recycled
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(n_rows));
+        eval_dag_node_into(
+            node,
+            x,
+            &memo,
+            &mut scratch,
+            &mut r1_buf,
+            &mut r2_buf,
+            &mut out,
+        )?;
+        release_parents(node, &mut consumers, &mut memo, &mut recycled);
+        memo.insert(key, out);
         peak_live = peak_live.max(memo.len());
     }
 
@@ -320,13 +331,18 @@ fn decrement_and_evict(
     parent: &Arc<GsgpNode>,
     consumers: &mut HashMap<usize, usize>,
     memo: &mut HashMap<usize, Vec<f64>>,
+    recycled: &mut Vec<Vec<f64>>,
 ) {
     let key = node_key(parent);
     if let Some(remaining) = consumers.get_mut(&key) {
         *remaining -= 1;
         if *remaining == 0 {
             consumers.remove(&key);
-            memo.remove(&key);
+            if let Some(buf) = memo.remove(&key) {
+                if recycled.len() < MAX_RECYCLED_DAG_BUFS {
+                    recycled.push(buf);
+                }
+            }
         }
     }
 }
@@ -335,17 +351,18 @@ fn release_parents(
     node: &GsgpNode,
     consumers: &mut HashMap<usize, usize>,
     memo: &mut HashMap<usize, Vec<f64>>,
+    recycled: &mut Vec<Vec<f64>>,
 ) {
     match node {
         GsgpNode::Base(_) => {}
         GsgpNode::Crossover {
             parent1, parent2, ..
         } => {
-            decrement_and_evict(parent1, consumers, memo);
-            decrement_and_evict(parent2, consumers, memo);
+            decrement_and_evict(parent1, consumers, memo, recycled);
+            decrement_and_evict(parent2, consumers, memo, recycled);
         }
         GsgpNode::MutationTwoTrees { parent, .. } | GsgpNode::MutationOneTree { parent, .. } => {
-            decrement_and_evict(parent, consumers, memo);
+            decrement_and_evict(parent, consumers, memo, recycled);
         }
     }
 }
@@ -377,13 +394,17 @@ fn push_unseen_parents<'a, F>(
     }
 }
 
-fn eval_dag_node(
+fn eval_dag_node_into(
     node: &GsgpNode,
     x: &Matrix,
     memo: &HashMap<usize, Vec<f64>>,
-) -> Result<Vec<f64>> {
+    scratch: &mut EvalScratch,
+    r1_buf: &mut Vec<f64>,
+    r2_buf: &mut Vec<f64>,
+    out: &mut Vec<f64>,
+) -> Result<()> {
     match node {
-        GsgpNode::Base(expr) => expr.eval(x),
+        GsgpNode::Base(expr) => expr.eval_into(x, scratch, out),
         GsgpNode::Crossover {
             parent1,
             parent2,
@@ -391,8 +412,9 @@ fn eval_dag_node(
         } => {
             let p1 = &memo[&node_key(parent1)];
             let p2 = &memo[&node_key(parent2)];
-            let r = random_tree.eval_logistic(x)?;
-            Ok(geometric_crossover_semantics(p1, p2, &r))
+            random_tree.eval_logistic_into(x, scratch, r1_buf)?;
+            geometric_crossover_semantics_into(p1, p2, r1_buf, out);
+            Ok(())
         }
         GsgpNode::MutationTwoTrees {
             parent,
@@ -402,9 +424,10 @@ fn eval_dag_node(
             product,
         } => {
             let p = &memo[&node_key(parent)];
-            let s1 = r1.eval_logistic(x)?;
-            let s2 = r2.eval_logistic(x)?;
-            Ok(apply_two_tree_mutation(p, &s1, &s2, *ms, *product))
+            r1.eval_logistic_into(x, scratch, r1_buf)?;
+            r2.eval_logistic_into(x, scratch, r2_buf)?;
+            apply_two_tree_mutation_into(p, r1_buf, r2_buf, *ms, *product, out);
+            Ok(())
         }
         GsgpNode::MutationOneTree {
             parent,
@@ -413,8 +436,9 @@ fn eval_dag_node(
             product,
         } => {
             let p = &memo[&node_key(parent)];
-            let s1 = r1.eval(x)?;
-            Ok(apply_one_tree_mutation(p, &s1, *ms, *product))
+            r1.eval_into(x, scratch, r1_buf)?;
+            apply_one_tree_mutation_into(p, r1_buf, *ms, *product, out);
+            Ok(())
         }
     }
 }
@@ -733,5 +757,88 @@ mod tests {
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_root).is_err());
+    }
+
+    #[test]
+    fn predict_dag_matches_direct_eval_bit_exact_across_all_node_types() {
+        use super::super::operators::{
+            apply_one_tree_mutation, apply_two_tree_mutation, geometric_crossover_semantics,
+        };
+        use crate::types::FunctionOp;
+
+        let x = Matrix::from_rows(&[
+            vec![1.5, -2.0, 0.25],
+            vec![-0.5, 3.0, -1.25],
+            vec![2.0, 0.0, 4.0],
+        ])
+        .unwrap();
+
+        let b1_expr = ExprNode::Binary {
+            op: FunctionOp::Add,
+            left: Box::new(ExprNode::Terminal(0)),
+            right: Box::new(ExprNode::Constant(2.0)),
+        };
+        let b2_expr = ExprNode::Binary {
+            op: FunctionOp::Multiply,
+            left: Box::new(ExprNode::Terminal(1)),
+            right: Box::new(ExprNode::Terminal(2)),
+        };
+        let r_xo = ExprNode::Binary {
+            op: FunctionOp::Subtract,
+            left: Box::new(ExprNode::Terminal(0)),
+            right: Box::new(ExprNode::Terminal(1)),
+        };
+        let r_m1 = ExprNode::Terminal(2);
+        let r_m2 = ExprNode::Constant(-0.75);
+        let r_one = ExprNode::Binary {
+            op: FunctionOp::Divide,
+            left: Box::new(ExprNode::Terminal(0)),
+            right: Box::new(ExprNode::Terminal(1)),
+        };
+
+        let b1 = Arc::new(GsgpNode::Base(b1_expr.clone()));
+        let b2 = Arc::new(GsgpNode::Base(b2_expr.clone()));
+        let xo = Arc::new(GsgpNode::Crossover {
+            parent1: Arc::clone(&b1),
+            parent2: Arc::clone(&b2),
+            random_tree: r_xo.clone(),
+        });
+        let m2 = Arc::new(GsgpNode::MutationTwoTrees {
+            parent: Arc::clone(&xo),
+            r1: r_m1.clone(),
+            r2: r_m2.clone(),
+            ms: 0.35,
+            product: true,
+        });
+        let m1 = Arc::new(GsgpNode::MutationOneTree {
+            parent: Arc::clone(&m2),
+            r1: r_one.clone(),
+            ms: 0.2,
+            product: false,
+        });
+
+        let dag_out = predict_dag(&m1, &x).unwrap();
+
+        // Direct reference evaluation without buffer reuse.
+        let s_b1 = b1_expr.eval(&x).unwrap();
+        let s_b2 = b2_expr.eval(&x).unwrap();
+        let s_xo = geometric_crossover_semantics(&s_b1, &s_b2, &r_xo.eval_logistic(&x).unwrap());
+        let s_m2 = apply_two_tree_mutation(
+            &s_xo,
+            &r_m1.eval_logistic(&x).unwrap(),
+            &r_m2.eval_logistic(&x).unwrap(),
+            0.35,
+            true,
+        );
+        let expected = apply_one_tree_mutation(&s_m2, &r_one.eval(&x).unwrap(), 0.2, false);
+
+        assert_eq!(dag_out.len(), expected.len());
+        for (i, (&actual, &exp)) in dag_out.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                exp.to_bits(),
+                "index {i}: {actual} vs {exp}"
+            );
+        }
     }
 }

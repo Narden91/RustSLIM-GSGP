@@ -50,6 +50,15 @@ impl EvalScratch {
 #[repr(transparent)]
 pub struct ExprKey(pub ExprNode);
 
+impl ExprKey {
+    /// Reinterprets a borrowed [`ExprNode`] as an [`ExprKey`] without cloning.
+    #[inline]
+    pub fn from_ref(node: &ExprNode) -> &Self {
+        // SAFETY: `ExprKey` is `#[repr(transparent)]` over `ExprNode`.
+        unsafe { &*(node as *const ExprNode as *const Self) }
+    }
+}
+
 impl PartialEq for ExprKey {
     fn eq(&self, other: &Self) -> bool {
         let (mut a, mut b, first_right) = match (&self.0, &other.0) {
@@ -289,6 +298,35 @@ impl ExprNode {
                 Ok(buf)
             }
         }
+    }
+
+    /// Evaluates the tree using `scratch`, applies [`crate::functions::sigmoid`] elementwise,
+    /// and writes the result directly into `out` while recycling intermediate allocations.
+    pub fn eval_logistic_into(
+        &self,
+        x: &Matrix,
+        scratch: &mut EvalScratch,
+        out: &mut Vec<f64>,
+    ) -> Result<()> {
+        let n = x.n_rows();
+        match self.eval_val(x, scratch)? {
+            EvalVal::Scalar(c) => {
+                out.clear();
+                out.resize(n, sigmoid(c));
+            }
+            EvalVal::Slice(s) => {
+                out.clear();
+                out.extend(s.iter().map(|&v| sigmoid(v)));
+            }
+            EvalVal::Owned(mut buf) => {
+                for v in &mut buf {
+                    *v = sigmoid(*v);
+                }
+                let old = std::mem::replace(out, buf);
+                scratch.recycle(old);
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates the tree using `scratch` and applies the logistic sigmoid elementwise via

@@ -1,11 +1,24 @@
-use super::block::{aggregate_arc_semantics, aggregate_slim_semantics, SlimBlock};
+use super::block::{
+    aggregate_arc_semantics, aggregate_unclamped_arc, clamp_into, combine_unclamped_and_clamp,
+    SlimBlock,
+};
+use crate::algorithms::common::{load_json, save_json_atomic};
 use crate::fitness::evaluate_fitness;
-use crate::tree::ExprNode;
-use crate::types::{FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion};
+use crate::functions::clamp_slice_in_place;
+use crate::tree::{EvalScratch, ExprNode};
+use crate::types::{
+    FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN,
+};
 use serde::{Deserialize, Serialize, Serializer};
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+
+fn clone_without<T: Clone>(slice: &[T], remove_idx: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(slice.len() - 1);
+    out.extend_from_slice(&slice[..remove_idx]);
+    out.extend_from_slice(&slice[remove_idx + 1..]);
+    out
+}
 
 pub(super) fn compute_individual_nodes(nodes_collection: &[usize]) -> usize {
     nodes_collection.iter().sum::<usize>() + nodes_collection.len().saturating_sub(1)
@@ -171,6 +184,7 @@ fn from_raw_without_blocks(raw: RawSlimIndividual) -> Result<SlimIndividual> {
         raw.depth_collection,
         Vec::new(),
         None,
+        None,
     );
     individual.fitness = raw.fitness;
     individual.test_fitness = raw.test_fitness;
@@ -210,6 +224,8 @@ pub struct SlimIndividual {
     #[serde(skip)]
     train_semantics: Vec<Arc<Vec<f64>>>,
     #[serde(skip)]
+    train_agg: Option<Arc<Vec<f64>>>,
+    #[serde(skip)]
     test_semantics: Option<Vec<Arc<Vec<f64>>>>,
 }
 
@@ -234,6 +250,7 @@ impl SlimIndividual {
         nodes_collection: Vec<usize>,
         depth_collection: Vec<usize>,
         train_semantics: Vec<Arc<Vec<f64>>>,
+        train_agg: Option<Arc<Vec<f64>>>,
         test_semantics: Option<Vec<Arc<Vec<f64>>>>,
     ) -> Self {
         let size = nodes_collection.len();
@@ -250,6 +267,7 @@ impl SlimIndividual {
             fitness: None,
             test_fitness: None,
             train_semantics,
+            train_agg,
             test_semantics,
         }
     }
@@ -266,6 +284,7 @@ impl SlimIndividual {
             depth_collection,
             Vec::new(),
             None,
+            None,
         )
     }
 
@@ -279,9 +298,18 @@ impl SlimIndividual {
         self.test_semantics.as_deref()
     }
 
+    #[inline]
+    pub(super) fn train_agg_slice(&self) -> Option<&[f64]> {
+        self.train_agg.as_deref().map(Vec::as_slice)
+    }
+
     /// Returns the aggregated, clamped training semantics if cached.
     pub fn aggregated_train_semantics(&self) -> Option<Vec<f64>> {
-        if self.train_semantics.is_empty() {
+        if let Some(agg) = &self.train_agg {
+            let mut out = Vec::with_capacity(agg.len());
+            clamp_into(agg, &mut out);
+            Some(out)
+        } else if self.train_semantics.is_empty() {
             None
         } else {
             Some(aggregate_arc_semantics(
@@ -303,22 +331,48 @@ impl SlimIndividual {
     ///
     /// Returns [`SlimError::PredictionUnavailable`] if `reconstruct` was `false`.
     pub fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
+        let mut scratch = EvalScratch::new();
+        let mut block_buf = Vec::new();
+        let mut tmp_buf = Vec::new();
+        self.predict_with_scratch(x, &mut scratch, &mut block_buf, &mut tmp_buf)
+    }
+
+    pub(super) fn predict_with_scratch(
+        &self,
+        x: &Matrix,
+        scratch: &mut EvalScratch,
+        block_buf: &mut Vec<f64>,
+        tmp_buf: &mut Vec<f64>,
+    ) -> Result<Vec<f64>> {
         let Some(blocks) = &self.blocks else {
             return Err(SlimError::PredictionUnavailable(
                 "reconstruct was set to false; predict() is unavailable",
             ));
         };
-        if blocks.is_empty() {
+        let Some((first, rest)) = blocks.split_first() else {
             return Err(SlimError::InvalidInput(
                 "cannot predict with an empty SLIM individual".into(),
             ));
+        };
+        let mut acc = first.eval_with_scratch(x, scratch, tmp_buf)?;
+        let operator = self.version.operator();
+        for block in rest {
+            block.eval_into(x, scratch, block_buf, tmp_buf)?;
+            match operator {
+                SlimOperator::Sum => {
+                    for (a, &b) in acc.iter_mut().zip(block_buf.iter()) {
+                        *a += b;
+                    }
+                }
+                SlimOperator::Mul => {
+                    for (a, &b) in acc.iter_mut().zip(block_buf.iter()) {
+                        *a *= b;
+                    }
+                }
+            }
         }
-        let mut evaluated = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            evaluated.push(block.eval(x)?);
-        }
-        let refs: Vec<&[f64]> = evaluated.iter().map(Vec::as_slice).collect();
-        Ok(aggregate_slim_semantics(&refs, self.version.operator()))
+        clamp_slice_in_place(&mut acc, CLAMP_MIN, CLAMP_MAX);
+        Ok(acc)
     }
 
     /// Formats the individual's block chain matching `individual.py` and `show_individual`.
@@ -341,23 +395,17 @@ impl SlimIndividual {
         }
     }
 
-    /// Serializes the individual to JSON at `path` (creating parent directories if needed).
+    /// Atomically serializes the individual to JSON at `path` (creating parent directories if needed).
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
-        Ok(())
+        save_json_atomic(self, path)
     }
 
     /// Deserializes a saved [`SlimIndividual`] from JSON at `path`.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)?;
-        let individual = serde_json::from_str(&content)?;
-        Ok(individual)
+        load_json(path)
     }
 
+    #[cfg(test)]
     pub(super) fn from_base_expr(
         version: SlimVersion,
         expr: ExprNode,
@@ -365,20 +413,41 @@ impl SlimIndividual {
         x_test_active: Option<&Matrix>,
         reconstruct: bool,
     ) -> Result<Self> {
-        let train_sem = Arc::new(expr.eval(x_train)?);
+        let mut scratch = EvalScratch::new();
+        Self::from_base_expr_with_scratch(
+            version,
+            expr,
+            x_train,
+            x_test_active,
+            reconstruct,
+            &mut scratch,
+        )
+    }
+
+    pub(super) fn from_base_expr_with_scratch(
+        version: SlimVersion,
+        expr: ExprNode,
+        x_train: &Matrix,
+        x_test_active: Option<&Matrix>,
+        reconstruct: bool,
+        scratch: &mut EvalScratch,
+    ) -> Result<Self> {
+        let train_sem = Arc::new(expr.eval_with_scratch(x_train, scratch)?);
         let test_sem = match x_test_active {
-            Some(xt) => Some(vec![Arc::new(expr.eval(xt)?)]),
+            Some(xt) => Some(vec![Arc::new(expr.eval_with_scratch(xt, scratch)?)]),
             None => None,
         };
         let block = SlimBlock::Base(expr);
         let nodes = block.node_count();
         let depth = block.depth();
+        let train_agg = Some(Arc::clone(&train_sem));
         Ok(Self::from_parts(
             version,
             reconstruct.then(|| vec![Arc::new(block)]),
             vec![nodes],
             vec![depth],
             vec![train_sem],
+            train_agg,
             test_sem,
         ))
     }
@@ -396,80 +465,67 @@ impl SlimIndividual {
             nodes_count: self.nodes_count,
             depth_collection: self.depth_collection.clone(),
             depth: self.depth,
-            fitness: None,
-            test_fitness: None,
+            fitness: self.fitness,
+            test_fitness: self.test_fitness,
             train_semantics: self.train_semantics.clone(),
+            train_agg: self.train_agg.clone(),
             test_semantics: self.test_semantics.clone(),
         }
     }
 
-    pub(super) fn with_appended_block(
+    pub(super) fn inflate_with_semantics(
         &self,
         block: SlimBlock,
-        x_train: &Matrix,
-        x_test_active: Option<&Matrix>,
+        train_block_sem: Vec<f64>,
+        test_block_sem: Option<Vec<f64>>,
         reconstruct: bool,
-    ) -> Result<Self> {
+        clamp_buf: &mut Vec<f64>,
+    ) -> Self {
         let block_nodes = block.node_count();
         let block_depth = block.depth();
-        let train_block_sem = Arc::new(block.eval(x_train)?);
-        let test_semantics = match (&self.test_semantics, x_test_active) {
-            (Some(parent_te), Some(xt)) => {
-                let mut next = parent_te.clone();
-                next.push(Arc::new(block.eval(xt)?));
+        let operator = self.version.operator();
+
+        let train_block_arc = Arc::new(train_block_sem);
+        let mut train_semantics = Vec::with_capacity(self.train_semantics.len() + 1);
+        train_semantics.extend(self.train_semantics.iter().cloned());
+        train_semantics.push(Arc::clone(&train_block_arc));
+
+        let new_agg = match self.train_agg.as_deref() {
+            Some(parent_agg) => {
+                combine_unclamped_and_clamp(parent_agg, &train_block_arc, operator, clamp_buf)
+            }
+            None => {
+                let agg = aggregate_unclamped_arc(&train_semantics, operator);
+                clamp_into(&agg, clamp_buf);
+                agg
+            }
+        };
+
+        let test_semantics = match (&self.test_semantics, test_block_sem) {
+            (Some(parent_te), Some(block_te)) => {
+                let mut next = Vec::with_capacity(parent_te.len() + 1);
+                next.extend(parent_te.iter().cloned());
+                next.push(Arc::new(block_te));
                 Some(next)
             }
             _ => None,
         };
 
-        let mut train_semantics = self.train_semantics.clone();
-        train_semantics.push(train_block_sem);
-
         let blocks = reconstruct.then(|| {
-            let mut next = self.blocks.clone().unwrap_or_default();
+            let parent_blocks = self.blocks.as_deref().unwrap_or(&[]);
+            let mut next = Vec::with_capacity(parent_blocks.len() + 1);
+            next.extend(parent_blocks.iter().cloned());
             next.push(Arc::new(block));
             next
         });
 
-        let mut nodes_collection = self.nodes_collection.clone();
+        let mut nodes_collection = Vec::with_capacity(self.nodes_collection.len() + 1);
+        nodes_collection.extend_from_slice(&self.nodes_collection);
         nodes_collection.push(block_nodes);
-        let mut depth_collection = self.depth_collection.clone();
+
+        let mut depth_collection = Vec::with_capacity(self.depth_collection.len() + 1);
+        depth_collection.extend_from_slice(&self.depth_collection);
         depth_collection.push(block_depth);
-
-        Ok(Self::from_parts(
-            self.version,
-            blocks,
-            nodes_collection,
-            depth_collection,
-            train_semantics,
-            test_semantics,
-        ))
-    }
-
-    pub(super) fn without_block(&self, remove_idx: usize, reconstruct: bool) -> Self {
-        let mut train_semantics = self.train_semantics.clone();
-        train_semantics.remove(remove_idx);
-
-        let test_semantics = self.test_semantics.as_ref().map(|te| {
-            let mut next = te.clone();
-            next.remove(remove_idx);
-            next
-        });
-
-        let blocks = if reconstruct {
-            self.blocks.as_ref().map(|b| {
-                let mut next = b.clone();
-                next.remove(remove_idx);
-                next
-            })
-        } else {
-            None
-        };
-
-        let mut nodes_collection = self.nodes_collection.clone();
-        nodes_collection.remove(remove_idx);
-        let mut depth_collection = self.depth_collection.clone();
-        depth_collection.remove(remove_idx);
 
         Self::from_parts(
             self.version,
@@ -477,21 +533,120 @@ impl SlimIndividual {
             nodes_collection,
             depth_collection,
             train_semantics,
+            Some(Arc::new(new_agg)),
+            test_semantics,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_appended_block(
+        &self,
+        block: SlimBlock,
+        x_train: &Matrix,
+        x_test_active: Option<&Matrix>,
+        reconstruct: bool,
+    ) -> Result<Self> {
+        let mut scratch = EvalScratch::new();
+        let mut tmp_buf = Vec::new();
+        let mut clamp_buf = Vec::new();
+        let train_block_sem = block.eval_with_scratch(x_train, &mut scratch, &mut tmp_buf)?;
+        let test_block_sem = match (&self.test_semantics, x_test_active) {
+            (Some(_), Some(xt)) => Some(block.eval_with_scratch(xt, &mut scratch, &mut tmp_buf)?),
+            _ => None,
+        };
+        Ok(self.inflate_with_semantics(
+            block,
+            train_block_sem,
+            test_block_sem,
+            reconstruct,
+            &mut clamp_buf,
+        ))
+    }
+
+    pub(super) fn without_block(&self, remove_idx: usize, reconstruct: bool) -> Self {
+        let train_semantics = clone_without(&self.train_semantics, remove_idx);
+        let test_semantics = self
+            .test_semantics
+            .as_deref()
+            .map(|te| clone_without(te, remove_idx));
+        let blocks = if reconstruct {
+            self.blocks
+                .as_deref()
+                .map(|b| clone_without(b, remove_idx))
+        } else {
+            None
+        };
+        let nodes_collection = clone_without(&self.nodes_collection, remove_idx);
+        let depth_collection = clone_without(&self.depth_collection, remove_idx);
+
+        // Recompute exact left-fold when >= 2 blocks remain so IEEE-754 bits stay identical.
+        let train_agg = match train_semantics.len() {
+            0 => None,
+            1 => Some(Arc::clone(&train_semantics[0])),
+            _ => Some(Arc::new(aggregate_unclamped_arc(
+                &train_semantics,
+                self.version.operator(),
+            ))),
+        };
+
+        Self::from_parts(
+            self.version,
+            blocks,
+            nodes_collection,
+            depth_collection,
+            train_semantics,
+            train_agg,
             test_semantics,
         )
     }
 
     pub(super) fn predicted_depth_with(&self, block: &SlimBlock) -> usize {
-        let mut depths = Vec::with_capacity(self.depth_collection.len() + 1);
-        depths.extend_from_slice(&self.depth_collection);
-        depths.push(block.depth());
-        compute_individual_depth(&depths)
+        let len = self.depth_collection.len();
+        let new_d = block.depth() as isize;
+        let new_adj = if len == 0 {
+            new_d
+        } else {
+            new_d - (len as isize - 1)
+        };
+        let max_adjusted = self
+            .depth_collection
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| {
+                if i == 0 {
+                    d as isize
+                } else {
+                    d as isize - (i as isize - 1)
+                }
+            })
+            .fold(new_adj, isize::max);
+        (max_adjusted + len as isize).max(0) as usize
     }
 
     pub(super) fn evaluate_test_fitness(&mut self, y_test: &[f64], metric: &FitnessMetric) {
         if let Some(agg) = self.aggregated_test_semantics() {
             self.test_fitness = Some(evaluate_fitness(metric, y_test, &agg));
         }
+    }
+
+    pub(super) fn populate_test_semantics_and_fitness(
+        &mut self,
+        x_test: &Matrix,
+        y_test: &[f64],
+        metric: &FitnessMetric,
+        scratch: &mut EvalScratch,
+        tmp_buf: &mut Vec<f64>,
+    ) -> Result<()> {
+        if let Some(blocks) = &self.blocks {
+            let mut test_sem = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                let sem = block.eval_with_scratch(x_test, scratch, tmp_buf)?;
+                test_sem.push(Arc::new(sem));
+            }
+            self.test_semantics = Some(test_sem);
+        }
+        self.evaluate_test_fitness(y_test, metric);
+        Ok(())
     }
 }
 
@@ -680,5 +835,123 @@ mod tests {
             "depth_collection": [2, 5]
         });
         assert!(serde_json::from_value::<SlimIndividual>(none_len_mismatch).is_err());
+    }
+
+    #[test]
+    fn incremental_train_agg_matches_full_fold_bit_for_bit_across_inflate_and_deflate() {
+        // Include extreme values that exceed CLAMP_MAX/CLAMP_MIN mid-chain and shrink back,
+        // proving `train_agg` remains unclamped and bit-exact to full left-fold aggregation.
+        let x_train = Matrix::from_rows(&[
+            vec![1e11, 20.0],
+            vec![-1e11, 0.25],
+            vec![0.0, -3.5],
+            vec![1.75, 4.125],
+        ])
+        .unwrap();
+        let bits = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
+
+        let assert_exact = |ind: &SlimIndividual, label: &str| {
+            let op = ind.version.operator();
+            let expected_unclamped = aggregate_unclamped_arc(ind.train_semantics(), op);
+            let expected_clamped = aggregate_arc_semantics(ind.train_semantics(), op);
+            let cached_agg = ind.train_agg_slice().expect("train_agg must be present");
+            assert_eq!(
+                bits(cached_agg),
+                bits(&expected_unclamped),
+                "{label}: unclamped train_agg mismatch"
+            );
+            assert_eq!(
+                bits(&ind.aggregated_train_semantics().unwrap()),
+                bits(&expected_clamped),
+                "{label}: clamped aggregated_train_semantics mismatch"
+            );
+            assert_eq!(
+                bits(&ind.predict(&x_train).unwrap()),
+                bits(&expected_clamped),
+                "{label}: predict mismatch"
+            );
+            if ind.size == 1 {
+                assert!(
+                    Arc::ptr_eq(ind.train_agg.as_ref().unwrap(), &ind.train_semantics()[0]),
+                    "{label}: size-1 individual should share train_agg Arc with block 0"
+                );
+            }
+        };
+
+        for version in [SlimVersion::PlusSig2, SlimVersion::MulSig2] {
+            let op = version.operator();
+            let base_expr = ExprNode::Terminal(0);
+            let mut ind =
+                SlimIndividual::from_base_expr(version, base_expr, &x_train, None, true).unwrap();
+            assert_exact(&ind, "base");
+
+            let deltas = [
+                SlimBlock::TwoTreeDelta {
+                    tree1: ExprNode::Terminal(1),
+                    tree2: ExprNode::Constant(-10.0),
+                    ms: 25.0,
+                    operator: op,
+                },
+                SlimBlock::TwoTreeDelta {
+                    tree1: ExprNode::Constant(-10.0),
+                    tree2: ExprNode::Terminal(0),
+                    ms: 0.75,
+                    operator: op,
+                },
+                SlimBlock::TwoTreeDelta {
+                    tree1: bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+                    tree2: ExprNode::Constant(2.0),
+                    ms: 0.4,
+                    operator: op,
+                },
+                SlimBlock::TwoTreeDelta {
+                    tree1: ExprNode::Terminal(0),
+                    tree2: ExprNode::Terminal(1),
+                    ms: 1.5,
+                    operator: op,
+                },
+            ];
+
+            let mut scratch = EvalScratch::new();
+            let mut tmp_buf = Vec::new();
+            let mut clamp_buf = Vec::new();
+
+            for (step, block) in deltas.iter().enumerate() {
+                let sem = block
+                    .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+                    .unwrap();
+                ind = ind.inflate_with_semantics(block.clone(), sem, None, true, &mut clamp_buf);
+                assert_eq!(
+                    bits(&clamp_buf),
+                    bits(&aggregate_arc_semantics(ind.train_semantics(), op)),
+                    "inflate step {step} clamp_buf mismatch"
+                );
+                assert_exact(&ind, &format!("{version} inflate {step}"));
+            }
+            assert_eq!(ind.size, 5);
+
+            // Preserve fitness and train_agg Arc on clone_as_offspring.
+            ind.fitness = Some(12.5);
+            let copied = ind.clone_as_offspring(true);
+            assert_eq!(copied.fitness, Some(12.5));
+            assert!(Arc::ptr_eq(
+                copied.train_agg.as_ref().unwrap(),
+                ind.train_agg.as_ref().unwrap()
+            ));
+
+            // Deflate middle, last, and remaining delta blocks all the way down to size 1.
+            for (step, remove_idx) in [2usize, 3, 1, 1].into_iter().enumerate() {
+                ind = ind.without_block(remove_idx, true);
+                assert_exact(&ind, &format!("{version} deflate {step}"));
+            }
+            assert_eq!(ind.size, 1);
+
+            // Inflate once more after deflating back to size 1.
+            let sem = deltas[0]
+                .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+                .unwrap();
+            ind = ind.inflate_with_semantics(deltas[0].clone(), sem, None, true, &mut clamp_buf);
+            assert_exact(&ind, &format!("{version} re-inflate"));
+        }
     }
 }

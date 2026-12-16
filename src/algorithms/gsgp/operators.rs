@@ -5,6 +5,30 @@ fn assert_same_len(op_name: &str, expected: usize, actual: usize, label: &str) {
     );
 }
 
+pub(super) fn geometric_crossover_semantics_into(
+    parent1: &[f64],
+    parent2: &[f64],
+    random_tree_logistic: &[f64],
+    out: &mut Vec<f64>,
+) {
+    let len = parent1.len();
+    assert_same_len("geometric_crossover_semantics", len, parent2.len(), "parent2");
+    assert_same_len(
+        "geometric_crossover_semantics",
+        len,
+        random_tree_logistic.len(),
+        "random_tree_logistic",
+    );
+    out.clear();
+    out.extend(
+        parent1
+            .iter()
+            .zip(parent2)
+            .zip(random_tree_logistic)
+            .map(|((&p1, &p2), &r)| p1 * r + (1.0 - r) * p2),
+    );
+}
+
 /// Geometric crossover semantics: `parent1 * r + (1 - r) * parent2`, where `r` is the
 /// sigmoid-transformed random-tree semantics (matching Python `geometric_crossover`).
 ///
@@ -16,20 +40,39 @@ pub fn geometric_crossover_semantics(
     parent2: &[f64],
     random_tree_logistic: &[f64],
 ) -> Vec<f64> {
-    let len = parent1.len();
-    assert_same_len("geometric_crossover_semantics", len, parent2.len(), "parent2");
+    let mut out = Vec::with_capacity(parent1.len());
+    geometric_crossover_semantics_into(parent1, parent2, random_tree_logistic, &mut out);
+    out
+}
+
+fn standard_geometric_mutation_semantics_into(
+    parent: &[f64],
+    r1_logistic: &[f64],
+    r2_logistic: &[f64],
+    ms: f64,
+    out: &mut Vec<f64>,
+) {
+    let len = parent.len();
     assert_same_len(
-        "geometric_crossover_semantics",
+        "standard_geometric_mutation_semantics",
         len,
-        random_tree_logistic.len(),
-        "random_tree_logistic",
+        r1_logistic.len(),
+        "r1_logistic",
     );
-    (0..len)
-        .map(|i| {
-            let r = random_tree_logistic[i];
-            parent1[i] * r + (1.0 - r) * parent2[i]
-        })
-        .collect()
+    assert_same_len(
+        "standard_geometric_mutation_semantics",
+        len,
+        r2_logistic.len(),
+        "r2_logistic",
+    );
+    out.clear();
+    out.extend(
+        parent
+            .iter()
+            .zip(r1_logistic)
+            .zip(r2_logistic)
+            .map(|((&p, &r1), &r2)| p + ms * (r1 - r2)),
+    );
 }
 
 /// Standard two-tree geometric mutation semantics: `parent + ms * (r1 - r2)`, where `r1` and `r2`
@@ -44,22 +87,26 @@ pub fn standard_geometric_mutation_semantics(
     r2_logistic: &[f64],
     ms: f64,
 ) -> Vec<f64> {
+    let mut out = Vec::with_capacity(parent.len());
+    standard_geometric_mutation_semantics_into(parent, r1_logistic, r2_logistic, ms, &mut out);
+    out
+}
+
+fn standard_one_tree_mutation_semantics_into(
+    parent: &[f64],
+    r1: &[f64],
+    ms: f64,
+    out: &mut Vec<f64>,
+) {
     let len = parent.len();
-    assert_same_len(
-        "standard_geometric_mutation_semantics",
-        len,
-        r1_logistic.len(),
-        "r1_logistic",
+    assert_same_len("standard_one_tree_mutation_semantics", len, r1.len(), "r1");
+    out.clear();
+    out.extend(
+        parent
+            .iter()
+            .zip(r1)
+            .map(|(&p, &r)| p + ms * (1.0 - 2.0 / (1.0 + r.abs()))),
     );
-    assert_same_len(
-        "standard_geometric_mutation_semantics",
-        len,
-        r2_logistic.len(),
-        "r2_logistic",
-    );
-    (0..len)
-        .map(|i| parent[i] + ms * (r1_logistic[i] - r2_logistic[i]))
-        .collect()
 }
 
 /// Standard one-tree geometric mutation semantics: `parent + ms * (1 - 2 / (1 + |r1|))`
@@ -69,11 +116,39 @@ pub fn standard_geometric_mutation_semantics(
 ///
 /// Panics if `parent` and `r1` do not have identical lengths.
 pub fn standard_one_tree_mutation_semantics(parent: &[f64], r1: &[f64], ms: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(parent.len());
+    standard_one_tree_mutation_semantics_into(parent, r1, ms, &mut out);
+    out
+}
+
+fn product_two_trees_mutation_semantics_into(
+    parent: &[f64],
+    r1_logistic: &[f64],
+    r2_logistic: &[f64],
+    ms: f64,
+    out: &mut Vec<f64>,
+) {
     let len = parent.len();
-    assert_same_len("standard_one_tree_mutation_semantics", len, r1.len(), "r1");
-    (0..len)
-        .map(|i| parent[i] + ms * (1.0 - 2.0 / (1.0 + r1[i].abs())))
-        .collect()
+    assert_same_len(
+        "product_two_trees_mutation_semantics",
+        len,
+        r1_logistic.len(),
+        "r1_logistic",
+    );
+    assert_same_len(
+        "product_two_trees_mutation_semantics",
+        len,
+        r2_logistic.len(),
+        "r2_logistic",
+    );
+    out.clear();
+    out.extend(
+        parent
+            .iter()
+            .zip(r1_logistic)
+            .zip(r2_logistic)
+            .map(|((&p, &r1), &r2)| p * (1.0 + ms * (r1 - r2))),
+    );
 }
 
 /// Product two-tree geometric mutation semantics: `parent * (1 + ms * (r1 - r2))`, where `r1`
@@ -88,22 +163,26 @@ pub fn product_two_trees_mutation_semantics(
     r2_logistic: &[f64],
     ms: f64,
 ) -> Vec<f64> {
+    let mut out = Vec::with_capacity(parent.len());
+    product_two_trees_mutation_semantics_into(parent, r1_logistic, r2_logistic, ms, &mut out);
+    out
+}
+
+fn product_one_tree_mutation_semantics_into(
+    parent: &[f64],
+    r1: &[f64],
+    ms: f64,
+    out: &mut Vec<f64>,
+) {
     let len = parent.len();
-    assert_same_len(
-        "product_two_trees_mutation_semantics",
-        len,
-        r1_logistic.len(),
-        "r1_logistic",
+    assert_same_len("product_one_tree_mutation_semantics", len, r1.len(), "r1");
+    out.clear();
+    out.extend(
+        parent
+            .iter()
+            .zip(r1)
+            .map(|(&p, &r)| p * (1.0 + ms * (1.0 - 2.0 / (1.0 + r.abs())))),
     );
-    assert_same_len(
-        "product_two_trees_mutation_semantics",
-        len,
-        r2_logistic.len(),
-        "r2_logistic",
-    );
-    (0..len)
-        .map(|i| parent[i] * (1.0 + ms * (r1_logistic[i] - r2_logistic[i])))
-        .collect()
 }
 
 /// Product one-tree geometric mutation semantics: `parent * (1 + ms * (1 - 2 / (1 + |r1|)))`
@@ -113,11 +192,24 @@ pub fn product_two_trees_mutation_semantics(
 ///
 /// Panics if `parent` and `r1` do not have identical lengths.
 pub fn product_one_tree_mutation_semantics(parent: &[f64], r1: &[f64], ms: f64) -> Vec<f64> {
-    let len = parent.len();
-    assert_same_len("product_one_tree_mutation_semantics", len, r1.len(), "r1");
-    (0..len)
-        .map(|i| parent[i] * (1.0 + ms * (1.0 - 2.0 / (1.0 + r1[i].abs()))))
-        .collect()
+    let mut out = Vec::with_capacity(parent.len());
+    product_one_tree_mutation_semantics_into(parent, r1, ms, &mut out);
+    out
+}
+
+pub(super) fn apply_two_tree_mutation_into(
+    parent: &[f64],
+    r1_logistic: &[f64],
+    r2_logistic: &[f64],
+    ms: f64,
+    product: bool,
+    out: &mut Vec<f64>,
+) {
+    if product {
+        product_two_trees_mutation_semantics_into(parent, r1_logistic, r2_logistic, ms, out);
+    } else {
+        standard_geometric_mutation_semantics_into(parent, r1_logistic, r2_logistic, ms, out);
+    }
 }
 
 pub(super) fn apply_two_tree_mutation(
@@ -127,19 +219,29 @@ pub(super) fn apply_two_tree_mutation(
     ms: f64,
     product: bool,
 ) -> Vec<f64> {
+    let mut out = Vec::with_capacity(parent.len());
+    apply_two_tree_mutation_into(parent, r1_logistic, r2_logistic, ms, product, &mut out);
+    out
+}
+
+pub(super) fn apply_one_tree_mutation_into(
+    parent: &[f64],
+    r1: &[f64],
+    ms: f64,
+    product: bool,
+    out: &mut Vec<f64>,
+) {
     if product {
-        product_two_trees_mutation_semantics(parent, r1_logistic, r2_logistic, ms)
+        product_one_tree_mutation_semantics_into(parent, r1, ms, out);
     } else {
-        standard_geometric_mutation_semantics(parent, r1_logistic, r2_logistic, ms)
+        standard_one_tree_mutation_semantics_into(parent, r1, ms, out);
     }
 }
 
 pub(super) fn apply_one_tree_mutation(parent: &[f64], r1: &[f64], ms: f64, product: bool) -> Vec<f64> {
-    if product {
-        product_one_tree_mutation_semantics(parent, r1, ms)
-    } else {
-        standard_one_tree_mutation_semantics(parent, r1, ms)
-    }
+    let mut out = Vec::with_capacity(parent.len());
+    apply_one_tree_mutation_into(parent, r1, ms, product, &mut out);
+    out
 }
 
 /// Computes symbolic `(nodes, depth)` for geometric crossover offspring, matching Python

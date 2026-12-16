@@ -1,11 +1,11 @@
-use crate::logger::{log_settings, settings_log_path};
+use crate::algorithms::common;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Result, SlimError,
 };
 use crate::utils::{validate_common_inputs, CommonValidation};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub(super) const ALGO_NAME: &str = "StandardGP";
 
@@ -87,12 +87,7 @@ pub(super) fn validate_gp_inputs(
         tournament_size: config.tournament_size,
     })?;
 
-    if !config.p_xo.is_finite() || !(0.0..=1.0).contains(&config.p_xo) {
-        return Err(SlimError::InvalidConfig(format!(
-            "p_xo must be between 0 and 1, got {}",
-            config.p_xo
-        )));
-    }
+    common::validate_probability("p_xo", config.p_xo)?;
 
     if let Some(max_depth) = config.max_depth {
         if max_depth < config.init_depth {
@@ -107,7 +102,7 @@ pub(super) fn validate_gp_inputs(
 }
 
 #[derive(Serialize)]
-struct GpSettingsRecord<'a> {
+pub(super) struct GpSettingsRecord<'a> {
     algo: &'static str,
     dataset_name: &'a str,
     pop_size: usize,
@@ -132,14 +127,12 @@ struct GpSettingsRecord<'a> {
     test_elite: bool,
 }
 
-pub(super) fn log_gp_settings(
-    log_path: &Path,
-    run_id: &str,
+pub(super) fn settings_record(
     config: &GpConfig,
     effective_n_elites: usize,
     effective_test_elite: bool,
-) -> Result<()> {
-    let record = GpSettingsRecord {
+) -> GpSettingsRecord<'_> {
+    GpSettingsRecord {
         algo: ALGO_NAME,
         dataset_name: &config.dataset_name,
         pop_size: config.pop_size,
@@ -162,9 +155,7 @@ pub(super) fn log_gp_settings(
         tree_constants: &config.tree_constants,
         tournament_size: config.tournament_size,
         test_elite: effective_test_elite,
-    };
-    let settings_json = serde_json::to_string(&record)?;
-    log_settings(&settings_log_path(log_path), run_id, &settings_json)
+    }
 }
 
 #[cfg(test)]
@@ -228,5 +219,24 @@ mod tests {
             validate_gp_inputs(&x, &y, None, None, &shallow),
             Err(SlimError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn settings_record_captures_effective_fields() {
+        let cfg = GpConfig {
+            dataset_name: "toy".to_string(),
+            p_xo: 0.75,
+            elitism: false,
+            n_elites: 3,
+            test_elite: true,
+            ..GpConfig::default()
+        };
+        let rec = settings_record(&cfg, 0, false);
+        assert_eq!(rec.algo, ALGO_NAME);
+        assert_eq!(rec.dataset_name, "toy");
+        assert_eq!(rec.p_xo, 0.75);
+        assert!((rec.p_m - 0.25).abs() < 1e-15);
+        assert_eq!(rec.n_elites, 0);
+        assert!(!rec.test_elite);
     }
 }

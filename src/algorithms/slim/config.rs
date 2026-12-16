@@ -1,4 +1,4 @@
-use crate::logger::{log_settings, settings_log_path, RunInfo};
+use crate::algorithms::common::{effective_elites, validate_probability};
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Result, SlimError, SlimVersion,
@@ -73,7 +73,7 @@ impl Default for SlimConfig {
 }
 
 #[derive(Serialize)]
-struct SlimSettingsSnapshot<'a> {
+pub(super) struct SlimSettingsSnapshot<'a> {
     dataset_name: &'a str,
     slim_version: &'a str,
     pop_size: usize,
@@ -102,14 +102,6 @@ struct SlimSettingsSnapshot<'a> {
 }
 
 impl SlimConfig {
-    pub(super) fn effective_elites(&self) -> usize {
-        if self.elitism {
-            self.n_elites
-        } else {
-            0
-        }
-    }
-
     pub(super) fn validate_inputs(
         &self,
         x_train: &Matrix,
@@ -134,12 +126,7 @@ impl SlimConfig {
             tournament_size: self.tournament_size,
         })?;
         validate_ms_bounds(self.ms_lower, self.ms_upper)?;
-        if !self.p_inflate.is_finite() || !(0.0..=1.0).contains(&self.p_inflate) {
-            return Err(SlimError::InvalidConfig(format!(
-                "p_inflate must be between 0 and 1, got {}",
-                self.p_inflate
-            )));
-        }
+        validate_probability("p_inflate", self.p_inflate)?;
         if let Some(max_depth) = self.max_depth {
             let min_allowed = self.init_depth.saturating_add(6);
             if max_depth < min_allowed {
@@ -151,24 +138,14 @@ impl SlimConfig {
         Ok(())
     }
 
-    pub(super) fn write_settings_if_logged(
-        &self,
-        test_elite: bool,
-        run_info: &RunInfo,
-    ) -> Result<()> {
-        let Some(log_path) = &self.log_path else {
-            return Ok(());
-        };
-        if self.log_level == LogLevel::None {
-            return Ok(());
-        }
-        let snapshot = SlimSettingsSnapshot {
+    pub(super) fn settings_snapshot(&self, test_elite: bool) -> SlimSettingsSnapshot<'_> {
+        SlimSettingsSnapshot {
             dataset_name: &self.dataset_name,
             slim_version: self.slim_version.as_str(),
             pop_size: self.pop_size,
             n_iter: self.n_iter,
             elitism: self.elitism,
-            n_elites: self.effective_elites(),
+            n_elites: effective_elites(self.elitism, self.n_elites),
             init_depth: self.init_depth,
             ms_lower: self.ms_lower,
             ms_upper: self.ms_upper,
@@ -188,10 +165,7 @@ impl SlimConfig {
             n_jobs: self.n_jobs,
             tournament_size: self.tournament_size,
             test_elite,
-        };
-        let json = serde_json::to_string(&snapshot)?;
-        let settings_path = settings_log_path(log_path);
-        log_settings(&settings_path, &run_info.run_id, &json)
+        }
     }
 }
 
@@ -228,5 +202,19 @@ mod tests {
         assert_eq!(cfg.n_jobs, 1);
         assert_eq!(cfg.tournament_size, 2);
         assert!(cfg.test_elite);
+    }
+
+    #[test]
+    fn settings_snapshot_respects_elitism_and_p_deflate() {
+        let cfg = SlimConfig {
+            elitism: false,
+            n_elites: 5,
+            p_inflate: 0.3,
+            ..SlimConfig::default()
+        };
+        let snap = cfg.settings_snapshot(true);
+        assert_eq!(snap.n_elites, 0);
+        assert!((snap.p_deflate - 0.7).abs() < 1e-15);
+        assert!(snap.test_elite);
     }
 }

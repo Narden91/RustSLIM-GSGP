@@ -2,13 +2,60 @@ use crate::logger::{
     log_generation, log_settings, settings_log_path, verbose_reporter, write_atomic, GenerationLog,
     RunInfo,
 };
+use crate::tree::{ExprKey, ExprNode};
 use crate::types::{LogLevel, Matrix, Result, SlimError};
 use crate::utils::std_dev;
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+
+/// Bounded structural memoization table keyed by [`ExprKey`].
+///
+/// Caps both entry count and tracked byte usage so per-run caches cannot grow unboundedly.
+pub(crate) struct BoundedExprCache<V> {
+    map: HashMap<ExprKey, V>,
+    max_entries: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+}
+
+impl<V> BoundedExprCache<V> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            max_entries,
+            max_bytes,
+            used_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, expr: &ExprNode) -> Option<&V> {
+        if self.map.is_empty() {
+            return None;
+        }
+        self.map.get(ExprKey::from_ref(expr))
+    }
+
+    /// Returns whether another entry of size `entry_bytes` fits within the cache caps.
+    #[inline]
+    pub(crate) fn has_room(&self, entry_bytes: usize) -> bool {
+        self.map.len() < self.max_entries
+            && self.used_bytes.saturating_add(entry_bytes) <= self.max_bytes
+    }
+
+    /// Inserts `(expr, value)` if not already cached and within both entry and byte caps.
+    pub(crate) fn insert(&mut self, expr: &ExprNode, value: V, entry_bytes: usize) {
+        if !self.has_room(entry_bytes) || self.map.contains_key(ExprKey::from_ref(expr)) {
+            return;
+        }
+        self.map.insert(ExprKey(expr.clone()), value);
+        self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
+    }
+}
 
 /// Serializes `value` as pretty JSON and writes it atomically to `path`.
 ///
@@ -153,28 +200,6 @@ where
 
 /// Maps `items` sequentially (reusing a single `S` scratch state) or across `pool`
 /// (reusing one `S` scratch state per worker thread via Rayon `map_init`).
-pub(crate) fn map_maybe_parallel<T, U, S, Init, F>(
-    items: Vec<T>,
-    pool: Option<&rayon::ThreadPool>,
-    init: Init,
-    f: F,
-) -> Vec<U>
-where
-    T: Send,
-    U: Send,
-    Init: Fn() -> S + Sync + Send,
-    F: Fn(&mut S, T) -> U + Sync + Send,
-{
-    match pool {
-        Some(tp) => tp.install(|| items.into_par_iter().map_init(init, f).collect()),
-        None => {
-            let mut state = init();
-            items.into_iter().map(|item| f(&mut state, item)).collect()
-        }
-    }
-}
-
-/// Fallible counterpart to [`map_maybe_parallel`].
 pub(crate) fn try_map_maybe_parallel<T, U, S, Init, F>(
     items: Vec<T>,
     pool: Option<&rayon::ThreadPool>,
@@ -294,19 +319,12 @@ mod tests {
         }
 
         let items: Vec<usize> = (0..64).collect();
-        let seq = map_maybe_parallel(items.clone(), None, || 10usize, |s, v| *s + v);
         let pool = build_thread_pool(2).unwrap();
-        let par = map_maybe_parallel(items.clone(), pool.as_ref(), || 10usize, |s, v| *s + v);
+        let seq = try_map_maybe_parallel(items.clone(), None, || 10usize, |s, v| Ok(*s + v)).unwrap();
+        let par =
+            try_map_maybe_parallel(items.clone(), pool.as_ref(), || 10usize, |s, v| Ok(*s + v))
+                .unwrap();
         assert_eq!(seq, par);
-
-        let ok_res = try_map_maybe_parallel(
-            items.clone(),
-            pool.as_ref(),
-            || 1usize,
-            |s, v| Ok(*s + v),
-        )
-        .unwrap();
-        assert_eq!(ok_res.len(), 64);
 
         let err_res: Result<Vec<usize>> = try_map_maybe_parallel(items, pool.as_ref(), || (), |_, v| {
             if v == 17 {

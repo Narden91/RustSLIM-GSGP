@@ -1,0 +1,26 @@
+# Rust build artifacts and library lockfile
+/target/
+Cargo.lock
+
+# Regenerable Graft codebase index cache
+/graft/
+
+# Runtime logs and benchmark outputs
+/log/
+*.csv
+
+# Python caches and environments (for reference slim-main)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+slim-main/*
+.claude/
+
+# Editors and OS metadata
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

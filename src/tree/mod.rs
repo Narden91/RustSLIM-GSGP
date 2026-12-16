@@ -1,0 +1,37 @@
+//! Expression trees, iterative serialization, initialization, and genetic operators.
+
+mod init;
+mod node;
+mod operators;
+mod serde;
+
+pub use init::{create_full_random_tree, create_grow_random_tree, initialize_trees, TreeSpec};
+pub use node::{EvalScratch, ExprKey, ExprNode};
+pub use operators::{crossover_trees, mutate_tree_node, mutate_tree_subtree, prune_tree};
+
+#[cfg(test)]
+mod test_helpers {
+    use super::{ExprNode, TreeSpec};
+    use crate::types::FunctionOp;
+
+    pub(super) fn default_spec<'a>(
+        funcs: &'a [FunctionOp],
+        consts: &'a [f64],
+        prob_const: f64,
+    ) -> TreeSpec<'a> {
+        TreeSpec {
+            functions: funcs,
+            n_features: 4,
+            constants: consts,
+            prob_const,
+        }
+    }
+
+    pub(super) fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
+        ExprNode::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+}

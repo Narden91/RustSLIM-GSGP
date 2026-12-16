@@ -1,0 +1,700 @@
+//! Differential parity tests against golden outputs captured directly from the
+//! upstream Python/PyTorch `slim_gsgp` reference implementation (`slim-main`).
+
+use slim_gsgp::diversity::{gsgp_pop_div_from_vectors, niche_entropy};
+use slim_gsgp::fitness::{mae, mae_int, mse, r2_score, rmse, signed_errors};
+use slim_gsgp::gp::GpIndividual;
+use slim_gsgp::gsgp::{
+    geometric_crossover_semantics, product_one_tree_mutation_semantics,
+    product_two_trees_mutation_semantics, standard_geometric_mutation_semantics,
+    standard_one_tree_mutation_semantics, GsgpNode, GsgpTree,
+};
+use slim_gsgp::slim::{SlimBlock, SlimIndividual};
+use slim_gsgp::{ExprNode, FunctionOp, Matrix, SlimOperator, SlimVersion};
+use std::sync::Arc;
+
+fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
+    ExprNode::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
+    let diff = (actual - expected).abs();
+    assert!(
+        diff <= tol,
+        "{label}: actual={actual:?}, expected={expected:?}, diff={diff:e} > tol={tol:e}"
+    );
+}
+
+fn assert_slice_close(actual: &[f64], expected: &[f64], tol: f64, label: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: length mismatch ({} != {})",
+        actual.len(),
+        expected.len()
+    );
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert_close(a, e, tol, &format!("{label}[{i}]"));
+    }
+}
+
+fn gsgp_slim_matrix() -> Matrix {
+    Matrix::from_rows(&[
+        vec![2.0, 4.0, -1.5],
+        vec![-3.0, 0.0005, 2.5],
+        vec![0.5, -2.0, 0.0],
+        vec![1.25, 3.5, 1.0],
+        vec![-1.0, 0.001, -2.0],
+    ])
+    .unwrap()
+}
+
+#[test]
+fn test_parity_gp_tree_eval_clamping_metadata_and_representation() {
+    // Golden outputs from slim_gsgp.algorithms.GP.representations.tree_utils._execute_tree
+    // and GP.representations.tree.Tree (float64 PyTorch).
+    let x_gp = Matrix::from_rows(&[
+        vec![3.5, 4.0, 2.0],
+        vec![-2.0, 7.0, 0.0],
+        vec![1.5, 9.0, 0.001],
+        vec![0.0, -5.0, -0.001],
+        vec![-4.25, 3.0, -0.002],
+        vec![2.25, -8.0, 0.0005],
+    ])
+    .unwrap();
+
+    // ('add', ('multiply', ('subtract', 'x0', 'constant__1'), ('divide', 'x1', 'x2')), 'constant_2')
+    let tree1 = bin(
+        FunctionOp::Add,
+        bin(
+            FunctionOp::Multiply,
+            bin(FunctionOp::Subtract, ExprNode::Terminal(0), ExprNode::Constant(-1.0)),
+            bin(FunctionOp::Divide, ExprNode::Terminal(1), ExprNode::Terminal(2)),
+        ),
+        ExprNode::Constant(2.0),
+    );
+    let ind1 = GpIndividual::from_expr(tree1);
+
+    let expected_eval1 = [11.0, 1.0, 4.5, 3.0, 4877.0, 5.25];
+    assert_slice_close(&ind1.predict(&x_gp).unwrap(), &expected_eval1, 1e-12, "gp_tree1");
+    assert_eq!(ind1.depth, 4);
+    assert_eq!(ind1.node_count, 9);
+    assert_eq!(
+        ind1.get_tree_representation(),
+        concat!(
+            "add(\n",
+            "  multiply(\n",
+            "    subtract(\n",
+            "      x0\n",
+            "      constant__1\n",
+            "    )\n",
+            "    divide(\n",
+            "      x1\n",
+            "      x2\n",
+            "    )\n",
+            "  )\n",
+            "  constant_2\n",
+            ")\n",
+        )
+    );
+
+    // Intermediate and root clamping to [-1e12, 1e12]
+    let x_ovf = Matrix::from_rows(&[
+        vec![1e8, 1e8, 1.0],
+        vec![-1e8, 1e8, 2.0],
+        vec![1e6, -1e6, -3.0],
+        vec![2.0, 3.0, 4.0],
+    ])
+    .unwrap();
+
+    let tree2 = bin(
+        FunctionOp::Add,
+        bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+        ExprNode::Constant(3.0),
+    );
+    let ind2 = GpIndividual::from_expr(tree2);
+    assert_slice_close(
+        &ind2.predict(&x_ovf).unwrap(),
+        &[1e12, -999_999_999_997.0, -999_999_999_997.0, 9.0],
+        1e-12,
+        "gp_tree2_overflow",
+    );
+    assert_eq!(ind2.depth, 3);
+    assert_eq!(ind2.node_count, 5);
+    assert_eq!(
+        ind2.get_tree_representation(),
+        "add(\n  multiply(\n    x0\n    x1\n  )\n  constant_3\n)\n"
+    );
+
+    let tree3 = bin(
+        FunctionOp::Subtract,
+        bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+        ExprNode::Constant(5.0),
+    );
+    let ind3 = GpIndividual::from_expr(tree3);
+    assert_slice_close(
+        &ind3.predict(&x_ovf).unwrap(),
+        &[999_999_999_995.0, -1e12, -1e12, 1.0],
+        1e-12,
+        "gp_tree3_overflow",
+    );
+    assert_eq!(ind3.depth, 3);
+    assert_eq!(ind3.node_count, 5);
+}
+
+#[test]
+fn test_parity_all_six_fitness_metrics() {
+    // Golden outputs from slim_gsgp.evaluators.fitness_functions (float64 PyTorch).
+    // Includes half-integer values (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5) verifying ties-to-even.
+    let y_true = [-3.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    let y_pred = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.25];
+
+    assert_close(rmse(&y_true, &y_pred), 0.5376453291901642, 1e-14, "rmse");
+    assert_close(mse(&y_true, &y_pred), 0.2890625, 1e-14, "mse");
+    assert_close(mae(&y_true, &y_pred), 0.53125, 1e-14, "mae");
+    assert_close(mae_int(&y_true, &y_pred), 0.625, 1e-14, "mae_int");
+    assert_slice_close(
+        &signed_errors(&y_true, &y_pred),
+        &[-0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.75],
+        1e-14,
+        "signed_errors",
+    );
+    assert_close(r2_score(&y_true, &y_pred), 0.9536340852130326, 1e-14, "r2_score");
+}
+
+#[test]
+fn test_parity_diversity_metrics() {
+    // Golden output from slim_gsgp.utils.diversity.gsgp_pop_div_from_vectors (float64 PyTorch).
+    let v0 = [1.0, -2.0, 3.5, 0.0];
+    let v1 = [1.0, -2.0, 3.5, 0.0];
+    let v2 = [-1.5, 4.0, 0.5, 2.25];
+    let v3 = [0.0, 0.0, 0.0, 0.0];
+    let v4 = [3.0, 1.0, -2.0, 5.5];
+
+    let div = gsgp_pop_div_from_vectors(&[&v0, &v1, &v2, &v3, &v4]);
+    assert_close(div, 4.7003606696012, 1e-12, "gsgp_pop_div_from_vectors");
+
+    // Note on niche_entropy vs upstream Python diversity.py:
+    // Python computes `len(tuple) - 1` (always 2 for binary GP trees) and uses strict `<` on the
+    // final bin (`< i * stride + min_`), silently dropping max-size individuals and letting
+    // scipy.stats.entropy renormalize. Rust fixes both bugs by taking actual node counts and
+    // closing the final bin `[lo, max]`, matching exact Rosca Shannon entropy `-sum(p * ln(p))`.
+    let counts = [1usize, 3, 5, 7, 9];
+    // 4 bins over [1, 9] with stride 2: [1,3)->{1}, [3,5)->{3}, [5,7)->{5}, [7,9]->{7,9}
+    // probabilities = [1/5, 1/5, 1/5, 2/5]
+    let expected_entropy = -(3.0 * 0.2_f64 * 0.2_f64.ln() + 0.4_f64 * 0.4_f64.ln());
+    assert_close(
+        niche_entropy(&counts, 4),
+        expected_entropy,
+        1e-14,
+        "niche_entropy",
+    );
+}
+
+#[test]
+fn test_parity_gsgp_mutators_and_crossover() {
+    // Golden outputs from slim_gsgp.algorithms.GSGP.operators.{mutators,crossover_operators}
+    // (float64 PyTorch) with fixed ms = 0.37.
+    let x = gsgp_slim_matrix();
+    let ms = 0.37_f64;
+
+    let p1 = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0));
+    let p2 = bin(FunctionOp::Multiply, ExprNode::Terminal(1), ExprNode::Constant(-1.0));
+    let r1 = bin(FunctionOp::Subtract, ExprNode::Terminal(2), ExprNode::Terminal(0));
+    let r2 = bin(FunctionOp::Divide, ExprNode::Terminal(0), ExprNode::Terminal(1));
+
+    let p1_sem = p1.eval(&x).unwrap();
+    let p2_sem = p2.eval(&x).unwrap();
+    let r1_log = r1.eval_logistic(&x).unwrap();
+    let r2_log = r2.eval_logistic(&x).unwrap();
+    let r1_raw = r1.eval(&x).unwrap();
+
+    let p1_node = Arc::new(GsgpNode::Base(p1));
+    let p2_node = Arc::new(GsgpNode::Base(p2));
+
+    let make_tree = |node: GsgpNode, nodes: usize, depth: usize| GsgpTree {
+        structure: Some(Arc::new(node)),
+        train_semantics: Arc::new(Vec::new()),
+        test_semantics: None,
+        nodes,
+        depth,
+        fitness: None,
+        test_fitness: None,
+    };
+
+    // 1. standard_geometric_mutation
+    let expected_std2 = [
+        3.7805355728333154,
+        -0.9019976250479833,
+        2.477695352783059,
+        3.194305703490809,
+        0.8290166518137964,
+    ];
+    let sem_std2 = standard_geometric_mutation_semantics(&p1_sem, &r1_log, &r2_log, ms);
+    let tree_std2 = make_tree(
+        GsgpNode::MutationTwoTrees {
+            parent: Arc::clone(&p1_node),
+            r1: r1.clone(),
+            r2: r2.clone(),
+            ms,
+            product: false,
+        },
+        9,
+        2,
+    );
+    assert_slice_close(&sem_std2, &expected_std2, 1e-12, "gsgp_std2_sem");
+    assert_slice_close(&tree_std2.predict(&x).unwrap(), &expected_std2, 1e-12, "gsgp_std2_predict");
+
+    // 2. standard_one_tree_geometric_mutation
+    // Rust GsgpTree::predict matches Python's training semantics (fixing Python Tree.predict's
+    // upstream bug that erroneously applied sigmoid to 1-tree mutators).
+    let expected_std1 = [
+        4.205555555555556,
+        -0.7438461538461538,
+        2.3766666666666665,
+        3.028,
+        1.0,
+    ];
+    let sem_std1 = standard_one_tree_mutation_semantics(&p1_sem, &r1_raw, ms);
+    let tree_std1 = make_tree(
+        GsgpNode::MutationOneTree {
+            parent: Arc::clone(&p1_node),
+            r1: r1.clone(),
+            ms,
+            product: false,
+        },
+        6,
+        2,
+    );
+    assert_slice_close(&sem_std1, &expected_std1, 1e-12, "gsgp_std1_sem");
+    assert_slice_close(&tree_std1.predict(&x).unwrap(), &expected_std1, 1e-12, "gsgp_std1_predict");
+
+    // 3. product_two_trees_geometric_mutation
+    let expected_prod2 = [
+        3.1221422913332626,
+        -1.0980023749520167,
+        2.4442383819576476,
+        3.0689935363451295,
+        0.8290166518137964,
+    ];
+    let sem_prod2 = product_two_trees_mutation_semantics(&p1_sem, &r1_log, &r2_log, ms);
+    let tree_prod2 = make_tree(
+        GsgpNode::MutationTwoTrees {
+            parent: Arc::clone(&p1_node),
+            r1: r1.clone(),
+            r2,
+            ms,
+            product: true,
+        },
+        9,
+        2,
+    );
+    assert_slice_close(&sem_prod2, &expected_prod2, 1e-12, "gsgp_prod2_sem");
+    assert_slice_close(&tree_prod2.predict(&x).unwrap(), &expected_prod2, 1e-12, "gsgp_prod2_predict");
+
+    // 4. product_one_trees_geometric_mutation
+    let expected_prod1 = [
+        4.822222222222222,
+        -1.2561538461538462,
+        2.191666666666667,
+        2.5285,
+        1.0,
+    ];
+    let sem_prod1 = product_one_tree_mutation_semantics(&p1_sem, &r1_raw, ms);
+    let tree_prod1 = make_tree(
+        GsgpNode::MutationOneTree {
+            parent: Arc::clone(&p1_node),
+            r1: r1.clone(),
+            ms,
+            product: true,
+        },
+        6,
+        2,
+    );
+    assert_slice_close(&sem_prod1, &expected_prod1, 1e-12, "gsgp_prod1_sem");
+    assert_slice_close(&tree_prod1.predict(&x).unwrap(), &expected_prod1, 1e-12, "gsgp_prod1_predict");
+
+    // 5. geometric_crossover
+    let expected_xo = [
+        -3.765502153989149,
+        -0.995931897352962,
+        2.1887703343990728,
+        -0.5446913809791369,
+        0.2682103627913651,
+    ];
+    let sem_xo = geometric_crossover_semantics(&p1_sem, &p2_sem, &r1_log);
+    let tree_xo = make_tree(
+        GsgpNode::Crossover {
+            parent1: p1_node,
+            parent2: p2_node,
+            random_tree: r1,
+        },
+        17,
+        5,
+    );
+    assert_slice_close(&sem_xo, &expected_xo, 1e-12, "gsgp_xo_sem");
+    assert_slice_close(&tree_xo.predict(&x).unwrap(), &expected_xo, 1e-12, "gsgp_xo_predict");
+}
+
+#[test]
+fn test_parity_all_six_slim_variants() {
+    // Golden outputs from slim_gsgp.algorithms.SLIM_GSGP.representations.individual.Individual
+    // (base tree + 2 mutation blocks with ms1 = 0.37, ms2 = 0.85, float64 PyTorch).
+    let x = gsgp_slim_matrix();
+    let ms1 = 0.37_f64;
+    let ms2 = 0.85_f64;
+
+    let b0 = bin(
+        FunctionOp::Add,
+        bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
+        ExprNode::Terminal(1),
+    );
+    let t1a = bin(FunctionOp::Subtract, ExprNode::Terminal(1), ExprNode::Terminal(2));
+    let t1b = bin(
+        FunctionOp::Divide,
+        ExprNode::Terminal(0),
+        bin(FunctionOp::Add, ExprNode::Terminal(2), ExprNode::Constant(3.0)),
+    );
+    let t2a = bin(
+        FunctionOp::Multiply,
+        bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(-1.0)),
+        ExprNode::Terminal(2),
+    );
+    let t2b = bin(FunctionOp::Add, ExprNode::Terminal(1), ExprNode::Constant(4.0));
+
+    struct SlimGolden {
+        version: SlimVersion,
+        predict: [f64; 5],
+        depth: usize,
+        depth_collection: [usize; 3],
+        nodes_count: usize,
+        nodes_collection: [usize; 3],
+        repr: &'static str,
+    }
+
+    let cases = [
+        SlimGolden {
+            version: SlimVersion::PlusSig2,
+            predict: [
+                7.381025947002054,
+                -6.941860403014682,
+                -1.4799535139232325,
+                5.756579075867704,
+                -1.772589580285049,
+            ],
+            depth: 7,
+            depth_collection: [3, 5, 5],
+            nodes_count: 31,
+            nodes_collection: [5, 12, 12],
+            repr: "('add', ('multiply', 'x0', 'constant_2'), 'x1') + f(('subtract', 'x1', 'x2') - ('divide', 'x0', ('add', 'x2', 'constant_3'))) + f(('multiply', ('add', 'x0', 'constant__1'), 'x2') - ('add', 'x1', 'constant_4'))",
+        },
+        SlimGolden {
+            version: SlimVersion::MulSig2,
+            predict: [
+                2.6276411306916745,
+                -0.8850331119715034,
+                -0.5706295128479073,
+                4.253446118119125,
+                -2.4515876368982203,
+            ],
+            depth: 8,
+            depth_collection: [3, 6, 6],
+            nodes_count: 35,
+            nodes_collection: [5, 14, 14],
+            repr: "('add', ('multiply', 'x0', 'constant_2'), 'x1') * f(('subtract', 'x1', 'x2') - ('divide', 'x0', ('add', 'x2', 'constant_3'))) * f(('multiply', ('add', 'x0', 'constant__1'), 'x2') - ('add', 'x1', 'constant_4'))",
+        },
+        SlimGolden {
+            version: SlimVersion::PlusSig1,
+            predict: [
+                7.675753080249533,
+                -6.947902296871781,
+                -0.9692378424195681,
+                6.163046621743358,
+                -1.3505599051217594,
+            ],
+            depth: 8,
+            depth_collection: [3, 6, 6],
+            nodes_count: 31,
+            nodes_collection: [5, 12, 12],
+            repr: "('add', ('multiply', 'x0', 'constant_2'), 'x1') + f(('divide', 'x0', ('add', 'x2', 'constant_3'))) + f(('multiply', ('add', 'x0', 'constant__1'), 'x2'))",
+        },
+        SlimGolden {
+            version: SlimVersion::MulSig1,
+            predict: [
+                4.474717235343693,
+                -0.8117182817758929,
+                -1.030762157580432,
+                7.014648943026874,
+                -3.015156329670629,
+            ],
+            depth: 9,
+            depth_collection: [3, 7, 7],
+            nodes_count: 35,
+            nodes_collection: [5, 14, 14],
+            repr: "('add', ('multiply', 'x0', 'constant_2'), 'x1') * f(('divide', 'x0', ('add', 'x2', 'constant_3'))) * f(('multiply', ('add', 'x0', 'constant__1'), 'x2'))",
+        },
+        SlimGolden {
+            version: SlimVersion::PlusAbs,
+            predict: [
+                8.222857142857142,
+                -5.412868983957219,
+                -2.1142857142857143,
+                5.296190476190477,
+                -1.489,
+            ],
+            depth: 9,
+            depth_collection: [3, 7, 7],
+            nodes_count: 35,
+            nodes_collection: [5, 14, 14],
+            repr: "('add', ('multiply', 'x0', 'constant_2'), 'x1') + f(('divide', 'x0', ('add', 'x2', 'constant_3'))) + f(('multiply', ('add', 'x0', 'constant__1'), 'x2'))",
+        },
+        SlimGolden {
+            version: SlimVersion::MulAbs,
+            predict: [
+                9.854742857142858,
+                -9.064939712566844,
+                -0.11035714285714288,
+                2.3702,
+                -3.0184900000000003,
+            ],
+            depth: 10,
+            depth_collection: [3, 8, 8],
+            nodes_count: 39,
+            nodes_collection: [5, 16, 16],
+            repr: "('add', ('multiply', 'x0', 'constant_2'), 'x1') * f(('divide', 'x0', ('add', 'x2', 'constant_3'))) * f(('multiply', ('add', 'x0', 'constant__1'), 'x2'))",
+        },
+    ];
+
+    for case in &cases {
+        let op: SlimOperator = case.version.operator();
+        let blocks = if case.version.two_trees() {
+            vec![
+                SlimBlock::Base(b0.clone()),
+                SlimBlock::TwoTreeDelta {
+                    tree1: t1a.clone(),
+                    tree2: t1b.clone(),
+                    ms: ms1,
+                    operator: op,
+                },
+                SlimBlock::TwoTreeDelta {
+                    tree1: t2a.clone(),
+                    tree2: t2b.clone(),
+                    ms: ms2,
+                    operator: op,
+                },
+            ]
+        } else {
+            let sig = case.version.uses_sigmoid();
+            vec![
+                SlimBlock::Base(b0.clone()),
+                SlimBlock::OneTreeDelta {
+                    tree: t1b.clone(),
+                    ms: ms1,
+                    operator: op,
+                    sigmoid: sig,
+                },
+                SlimBlock::OneTreeDelta {
+                    tree: t2a.clone(),
+                    ms: ms2,
+                    operator: op,
+                    sigmoid: sig,
+                },
+            ]
+        };
+
+        let ind = SlimIndividual::from_blocks(case.version, blocks);
+        let preds = ind.predict(&x).unwrap();
+        let label = case.version.as_str();
+
+        assert_slice_close(&preds, &case.predict, 1e-12, label);
+        assert_eq!(ind.depth, case.depth, "{label} depth mismatch");
+        assert_eq!(
+            ind.depth_collection, case.depth_collection,
+            "{label} depth_collection mismatch"
+        );
+        assert_eq!(ind.nodes_count, case.nodes_count, "{label} nodes_count mismatch");
+        assert_eq!(
+            ind.nodes_collection, case.nodes_collection,
+            "{label} nodes_collection mismatch"
+        );
+        assert_eq!(
+            ind.get_tree_representation().unwrap(),
+            case.repr,
+            "{label} representation mismatch"
+        );
+    }
+}
+
+#[cfg(feature = "datasets")]
+#[test]
+fn test_parity_all_16_benchmark_datasets() {
+    use slim_gsgp::datasets::{load_benchmark, BenchmarkDataset};
+
+    // Golden values captured directly from slim_gsgp.datasets.data_loader (float64 DataFrames).
+    struct DatasetGolden {
+        variant: BenchmarkDataset,
+        n_samples: usize,
+        n_features: usize,
+        first_row_x0: f64,
+        last_row_x_last: f64,
+        y_sum: f64,
+    }
+
+    let expected = [
+        DatasetGolden {
+            variant: BenchmarkDataset::ResidBuildSalePrice,
+            n_samples: 372,
+            n_features: 107,
+            first_row_x0: 86.0,
+            last_row_x_last: 788018.3,
+            y_sum: 86545.0,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Istanbul,
+            n_samples: 536,
+            n_features: 7,
+            first_row_x0: 0.00241066,
+            last_row_x_last: -0.00449899,
+            y_sum: 0.831992527,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Airfoil,
+            n_samples: 1503,
+            n_features: 5,
+            first_row_x0: 800.0,
+            last_row_x_last: 0.0528487,
+            y_sum: 187628.42200000002,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::BikeSharing,
+            n_samples: 731,
+            n_features: 13,
+            first_row_x0: 1.0,
+            last_row_x_last: 2290.0,
+            y_sum: 3292679.0,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Boston,
+            n_samples: 506,
+            n_features: 13,
+            first_row_x0: 0.00632,
+            last_row_x_last: 7.88,
+            y_sum: 11401.600000000002,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::BreastCancer,
+            n_samples: 569,
+            n_features: 30,
+            first_row_x0: 17.99,
+            last_row_x_last: 0.07039,
+            y_sum: 357.0,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::ConcreteSlump,
+            n_samples: 103,
+            n_features: 7,
+            first_row_x0: 273.0,
+            last_row_x_last: 758.1,
+            y_sum: 1859.0,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::ConcreteStrength,
+            n_samples: 1005,
+            n_features: 8,
+            first_row_x0: 540.0,
+            last_row_x_last: 28.0,
+            y_sum: 35426.52424061702,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Diabetes,
+            n_samples: 442,
+            n_features: 10,
+            first_row_x0: 0.0380759064334241,
+            last_row_x_last: 0.0030644094143683,
+            y_sum: 67243.0,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::EfficiencyHeating,
+            n_samples: 768,
+            n_features: 8,
+            first_row_x0: 0.98,
+            last_row_x_last: 5.0,
+            y_sum: 17131.926,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::EfficiencyCooling,
+            n_samples: 768,
+            n_features: 8,
+            first_row_x0: 0.98,
+            last_row_x_last: 5.0,
+            y_sum: 18883.4,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::ForestFires,
+            n_samples: 513,
+            n_features: 43,
+            first_row_x0: 0.0,
+            last_row_x_last: 0.0,
+            y_sum: 571.0105213213676,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::ParkinsonUpdrs,
+            n_samples: 5875,
+            n_features: 19,
+            first_row_x0: 72.0,
+            last_row_x_last: 0.15336,
+            y_sum: 170486.2859,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Ld50,
+            n_samples: 234,
+            n_features: 626,
+            first_row_x0: 151.18,
+            last_row_x_last: 1.08,
+            y_sum: 391418.034,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Ppb,
+            n_samples: 131,
+            n_features: 626,
+            first_row_x0: 35.0,
+            last_row_x_last: 31.514,
+            y_sum: 9318.029999999999,
+        },
+        DatasetGolden {
+            variant: BenchmarkDataset::Bioav,
+            n_samples: 358,
+            n_features: 241,
+            first_row_x0: 218.26,
+            last_row_x_last: 0.0457543,
+            y_sum: 23759.1,
+        },
+    ];
+
+    assert_eq!(expected.len(), BenchmarkDataset::all().len());
+    for exp in &expected {
+        let name = exp.variant.name();
+        let ds = load_benchmark(exp.variant).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(ds.n_samples(), exp.n_samples, "{name} n_samples");
+        assert_eq!(ds.n_features(), exp.n_features, "{name} n_features");
+        assert_close(
+            ds.x.get(0, 0),
+            exp.first_row_x0,
+            1e-12,
+            &format!("{name} first_row_x0"),
+        );
+        assert_close(
+            ds.x.get(ds.n_samples() - 1, ds.n_features() - 1),
+            exp.last_row_x_last,
+            1e-12,
+            &format!("{name} last_row_x_last"),
+        );
+        let y_sum: f64 = ds.y.iter().sum();
+        let y_tol = 1e-10 * exp.y_sum.abs().max(1.0);
+        assert_close(y_sum, exp.y_sum, y_tol, &format!("{name} y_sum"));
+    }
+}

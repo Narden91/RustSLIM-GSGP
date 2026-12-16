@@ -1,0 +1,801 @@
+use slim_gsgp::fitness::{evaluate_fitness, r2_score, rmse};
+use slim_gsgp::functions::sigmoid;
+use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
+use slim_gsgp::tree::ExprNode;
+use slim_gsgp::types::{
+    FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix, SlimError,
+    SlimOperator, SlimVersion,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "slim_gsgp_slim_test_{label}_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn tiny_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
+    let x_train = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+    let y_train = vec![1.0, 0.0];
+    let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![7.0, 8.0]]).unwrap();
+    let y_test = vec![1.0, 0.0];
+    (x_train, y_train, x_test, y_test)
+}
+
+fn synthetic_regression_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
+    let make = |offset: usize, n: usize| -> (Matrix, Vec<f64>) {
+        let mut rows = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (offset + i) as f64 * 0.25 - 2.0;
+            let x0 = t;
+            let x1 = t * 0.5 + 1.0;
+            let x2 = (t * 0.7).sin();
+            let x3 = (t * 0.3).cos() + 0.5;
+            rows.push(vec![x0, x1, x2, x3]);
+            y.push(2.0 * x0 - x1 + 0.5 * x2 * x3 + 1.5);
+        }
+        (Matrix::from_rows(&rows).unwrap(), y)
+    };
+    let (x_train, y_train) = make(0, 20);
+    let (x_test, y_test) = make(20, 10);
+    (x_train, y_train, x_test, y_test)
+}
+
+fn fast_config() -> SlimConfig {
+    SlimConfig {
+        pop_size: 20,
+        n_iter: 5,
+        init_depth: 3,
+        max_depth: Some(12),
+        p_inflate: 0.5,
+        seed: 42,
+        ..SlimConfig::default()
+    }
+}
+
+fn assert_vec_close(a: &[f64], b: &[f64], tol: f64, ctx: &str) {
+    assert_eq!(a.len(), b.len(), "{ctx}: length mismatch");
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            (x - y).abs() <= tol,
+            "{ctx}: index {i} differed: {x} vs {y} (diff {})",
+            (x - y).abs()
+        );
+    }
+}
+
+#[test]
+fn test_slim_valid_inputs() {
+    let (x_train, y_train, _, _) = tiny_data();
+    let cfg = SlimConfig {
+        n_iter: 3,
+        pop_size: 16,
+        init_depth: 3,
+        max_depth: Some(12),
+        ..SlimConfig::default()
+    };
+    let result = slim(&x_train, &y_train, None, None, &cfg).expect("valid slim run");
+    assert!(result.fitness.expect("train fitness set").is_finite());
+    assert!(result.test_fitness.is_none());
+    assert!(result.size >= 1);
+}
+
+#[test]
+fn test_slim_invalid_inputs_and_configs() {
+    let (x_train, y_train, x_test, y_test) = tiny_data();
+    let base = fast_config();
+
+    // Shape mismatches.
+    assert!(matches!(
+        slim(&x_train, &[1.0], None, None, &base),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    let x_bad_cols = Matrix::from_rows(&[vec![1.0, 2.0, 3.0]]).unwrap();
+    assert!(matches!(
+        slim(&x_train, &y_train, Some(&x_bad_cols), Some(&[1.0]), &base),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        slim(&x_train, &y_train, Some(&x_test), Some(&[1.0]), &base),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        slim(&x_train, &y_train, None, Some(&y_test), &base),
+        Err(SlimError::InvalidInput(_))
+    ));
+
+    // Out-of-range prob_const.
+    for bad_pc in [-0.1, 1.5, f64::NAN] {
+        let mut cfg = base.clone();
+        cfg.prob_const = bad_pc;
+        assert!(matches!(
+            slim(&x_train, &y_train, None, None, &cfg),
+            Err(SlimError::InvalidConfig(_))
+        ));
+    }
+
+    // Out-of-range p_inflate.
+    for bad_pi in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+        let mut cfg = base.clone();
+        cfg.p_inflate = bad_pi;
+        assert!(matches!(
+            slim(&x_train, &y_train, None, None, &cfg),
+            Err(SlimError::InvalidConfig(_))
+        ));
+    }
+
+    // Invalid n_iter, pop_size, init_depth, n_jobs, tournament_size, elitism.
+    let mut bad = base.clone();
+    bad.n_iter = 0;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.pop_size = 0;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.init_depth = 1;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.n_jobs = 0;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.tournament_size = 1;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.elitism = true;
+    bad.n_elites = 0;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.elitism = true;
+    bad.n_elites = bad.pop_size + 1;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // Invalid ms bounds.
+    let mut bad = base.clone();
+    bad.ms_lower = 2.0;
+    bad.ms_upper = 1.0;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.ms_upper = f64::NAN;
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // max_depth must be >= init_depth + 6.
+    let mut bad = base.clone();
+    bad.init_depth = 6;
+    bad.max_depth = Some(11);
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // Boundary max_depth == init_depth + 6 must succeed.
+    let mut ok_bound = base.clone();
+    ok_bound.init_depth = 3;
+    ok_bound.max_depth = Some(9);
+    ok_bound.n_iter = 2;
+    assert!(slim(&x_train, &y_train, None, None, &ok_bound).is_ok());
+
+    // Empty functions/constants or non-finite constants.
+    let mut bad = base.clone();
+    bad.tree_functions.clear();
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base.clone();
+    bad.tree_constants.clear();
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad = base;
+    bad.tree_constants = vec![1.0, f64::INFINITY];
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad),
+        Err(SlimError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn test_slim_seed_reproducibility() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    let cfg = fast_config();
+    let r1 = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+    let r2 = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+
+    assert_eq!(r1.fitness, r2.fitness);
+    assert_eq!(r1.test_fitness, r2.test_fitness);
+    assert_eq!(r1.size, r2.size);
+    assert_eq!(r1.depth, r2.depth);
+    assert_eq!(r1.nodes_count, r2.nodes_count);
+    assert_eq!(
+        r1.get_tree_representation().unwrap(),
+        r2.get_tree_representation().unwrap()
+    );
+    assert_eq!(r1.predict(&x_test).unwrap(), r2.predict(&x_test).unwrap());
+}
+
+#[test]
+fn test_slim_n_jobs_parallel_exact_equality_with_single_thread() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    let mut cfg1 = fast_config();
+    cfg1.pop_size = 32;
+    cfg1.n_iter = 8;
+    cfg1.n_jobs = 1;
+
+    let mut cfg4 = cfg1.clone();
+    cfg4.n_jobs = 4;
+
+    let single = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg1).unwrap();
+    let parallel = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg4).unwrap();
+
+    assert_eq!(single.fitness, parallel.fitness);
+    assert_eq!(single.test_fitness, parallel.test_fitness);
+    assert_eq!(single.size, parallel.size);
+    assert_eq!(single.depth, parallel.depth);
+    assert_eq!(single.nodes_count, parallel.nodes_count);
+    assert_eq!(single.blocks, parallel.blocks);
+    assert_eq!(
+        single.predict(&x_test).unwrap(),
+        parallel.predict(&x_test).unwrap()
+    );
+}
+
+#[test]
+fn test_slim_all_six_versions_predict_matches_cached_semantics_and_test_fitness() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    let versions = [
+        SlimVersion::PlusSig2,
+        SlimVersion::MulSig2,
+        SlimVersion::PlusSig1,
+        SlimVersion::MulSig1,
+        SlimVersion::PlusAbs,
+        SlimVersion::MulAbs,
+    ];
+
+    for version in versions {
+        let cfg = SlimConfig {
+            slim_version: version,
+            pop_size: 24,
+            n_iter: 12,
+            init_depth: 3,
+            max_depth: Some(15),
+            p_inflate: 0.7,
+            seed: 101,
+            reconstruct: true,
+            test_elite: true,
+            ..SlimConfig::default()
+        };
+        let elite = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg)
+            .unwrap_or_else(|e| panic!("{version} failed: {e}"));
+
+        assert_eq!(elite.version, version);
+        assert!(elite.depth <= 15, "{version} exceeded max_depth: {}", elite.depth);
+        assert_eq!(
+            elite.nodes_count,
+            elite.nodes_collection.iter().sum::<usize>() + (elite.size - 1)
+        );
+
+        let pred_train = elite.predict(&x_train).unwrap();
+        let cached_train = elite.aggregated_train_semantics().unwrap();
+        assert_vec_close(&pred_train, &cached_train, 1e-10, version.as_str());
+
+        let train_fit = evaluate_fitness(&cfg.fitness_function, &y_train, &pred_train);
+        assert!(
+            (train_fit - elite.fitness.unwrap()).abs() <= 1e-10,
+            "{version}: train_fit {train_fit} != cached {:?}",
+            elite.fitness
+        );
+
+        let pred_test = elite.predict(&x_test).unwrap();
+        let cached_test = elite.aggregated_test_semantics().unwrap();
+        assert_vec_close(&pred_test, &cached_test, 1e-10, version.as_str());
+
+        let test_fit = evaluate_fitness(&cfg.fitness_function, &y_test, &pred_test);
+        assert!(
+            (test_fit - elite.test_fitness.unwrap()).abs() <= 1e-10,
+            "{version}: test_fit {test_fit} != cached {:?}",
+            elite.test_fitness
+        );
+
+        let repr = elite.get_tree_representation().unwrap();
+        assert!(!repr.is_empty());
+        if elite.size > 1 {
+            let expected_sep = format!(" {} ", version.operator().symbol());
+            assert!(
+                repr.contains(&expected_sep),
+                "{version}: expected '{expected_sep}' in '{repr}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_slim_copy_parent_modes_and_max_depth_options() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+
+    // 1. Tight depth cap (init_depth + 6) with both copy_parent=true and copy_parent=false.
+    for version in [SlimVersion::PlusSig2, SlimVersion::MulAbs] {
+        for copy_parent in [true, false] {
+            let cfg = SlimConfig {
+                slim_version: version,
+                pop_size: 20,
+                n_iter: 15,
+                init_depth: 3,
+                max_depth: Some(9),
+                p_inflate: 0.9,
+                copy_parent,
+                seed: 7,
+                ..SlimConfig::default()
+            };
+            let elite = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+            assert!(
+                elite.depth <= 9,
+                "{version} copy_parent={copy_parent}: depth {} > 9",
+                elite.depth
+            );
+            assert_vec_close(
+                &elite.predict(&x_train).unwrap(),
+                &elite.aggregated_train_semantics().unwrap(),
+                1e-10,
+                "tight depth cap",
+            );
+        }
+    }
+
+    // 2. Pure deflate (p_inflate = 0.0): copy_parent=true keeps size == 1;
+    // with copy_parent=false and odd n_iter=7, size alternates 1->2->1->...->2.
+    let cfg_copy = SlimConfig {
+        pop_size: 20,
+        n_iter: 7,
+        init_depth: 3,
+        max_depth: Some(12),
+        p_inflate: 0.0,
+        copy_parent: true,
+        elitism: false,
+        seed: 13,
+        ..SlimConfig::default()
+    };
+    let stayed_single = slim(&x_train, &y_train, None, None, &cfg_copy).unwrap();
+    assert_eq!(stayed_single.size, 1);
+
+    let mut cfg_no_copy = cfg_copy;
+    cfg_no_copy.copy_parent = false;
+    let mutated = slim(&x_train, &y_train, None, None, &cfg_no_copy).unwrap();
+    assert_eq!(mutated.size, 2);
+    assert_vec_close(
+        &mutated.predict(&x_train).unwrap(),
+        &mutated.aggregated_train_semantics().unwrap(),
+        1e-10,
+        "p_inflate=0 copy_parent=false",
+    );
+
+    // 3. max_depth = None allows unbounded block growth with p_inflate = 1.0.
+    let cfg_unbounded = SlimConfig {
+        slim_version: SlimVersion::PlusSig1,
+        pop_size: 12,
+        n_iter: 12,
+        init_depth: 3,
+        max_depth: None,
+        p_inflate: 1.0,
+        elitism: false,
+        seed: 29,
+        ..SlimConfig::default()
+    };
+    let unbounded = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_unbounded).unwrap();
+    assert_eq!(unbounded.size, 13);
+    assert!(unbounded.depth > 12);
+    assert_vec_close(
+        &unbounded.predict(&x_train).unwrap(),
+        &unbounded.aggregated_train_semantics().unwrap(),
+        1e-10,
+        "max_depth=None",
+    );
+}
+
+#[test]
+fn test_slim_reconstruct_false_disables_predict_and_matches_evolution() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+
+    let cfg_true = SlimConfig {
+        slim_version: SlimVersion::MulSig2,
+        pop_size: 20,
+        n_iter: 8,
+        init_depth: 3,
+        max_depth: Some(15),
+        p_inflate: 0.6,
+        reconstruct: true,
+        seed: 55,
+        ..SlimConfig::default()
+    };
+    let mut cfg_false = cfg_true.clone();
+    cfg_false.reconstruct = false;
+
+    let with_recon = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_true).unwrap();
+    let without_recon = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_false).unwrap();
+
+    assert!(without_recon.blocks.is_none());
+    assert!(matches!(
+        without_recon.predict(&x_test),
+        Err(SlimError::PredictionUnavailable(_))
+    ));
+    assert!(matches!(
+        without_recon.get_tree_representation(),
+        Err(SlimError::PredictionUnavailable(_))
+    ));
+    assert_eq!(with_recon.fitness, without_recon.fitness);
+    assert_eq!(with_recon.test_fitness, without_recon.test_fitness);
+    assert_eq!(with_recon.size, without_recon.size);
+    assert_eq!(with_recon.depth, without_recon.depth);
+    assert_eq!(with_recon.nodes_count, without_recon.nodes_count);
+
+    // Also verify Gen-0 elite survival with reconstruct=false still blocks predict().
+    let cfg_gen0_elite = SlimConfig {
+        pop_size: 10,
+        n_iter: 1,
+        init_depth: 3,
+        max_depth: Some(12),
+        p_inflate: 0.0,
+        copy_parent: true,
+        elitism: true,
+        reconstruct: false,
+        seed: 55,
+        ..SlimConfig::default()
+    };
+    let gen0_elite = slim(&x_train, &y_train, None, None, &cfg_gen0_elite).unwrap();
+    assert!(matches!(
+        gen0_elite.predict(&x_train),
+        Err(SlimError::PredictionUnavailable(_))
+    ));
+}
+
+#[test]
+fn test_slim_saving_and_loading_roundtrip() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    let cfg = SlimConfig {
+        slim_version: SlimVersion::PlusAbs,
+        pop_size: 20,
+        n_iter: 8,
+        init_depth: 3,
+        max_depth: Some(15),
+        p_inflate: 0.7,
+        seed: 88,
+        reconstruct: true,
+        ..SlimConfig::default()
+    };
+    let elite = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+
+    let dir = temp_dir("save_load");
+    let path = dir.join("nested").join("slim_model.json");
+    elite.save_to_file(&path).unwrap();
+    let loaded = SlimIndividual::load_from_file(&path).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(elite.version, loaded.version);
+    assert_eq!(elite.size, loaded.size);
+    assert_eq!(elite.depth, loaded.depth);
+    assert_eq!(elite.nodes_count, loaded.nodes_count);
+    assert!((elite.fitness.unwrap() - loaded.fitness.unwrap()).abs() <= 1e-12);
+    assert!((elite.test_fitness.unwrap() - loaded.test_fitness.unwrap()).abs() <= 1e-12);
+    assert_eq!(
+        elite.get_tree_representation().unwrap(),
+        loaded.get_tree_representation().unwrap()
+    );
+    assert_vec_close(
+        &elite.predict(&x_test).unwrap(),
+        &loaded.predict(&x_test).unwrap(),
+        1e-12,
+        "save/load roundtrip predict",
+    );
+    // Cached semantics are intentionally skipped during serialization.
+    assert!(loaded.train_semantics().is_empty());
+    assert!(loaded.test_semantics().is_none());
+}
+
+#[test]
+fn test_slim_csv_logging_levels_1_to_4_and_noop() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    let dir = temp_dir("logging");
+
+    // 1. No files written when log_path is None or log_level is None.
+    let noop_path = dir.join("should_not_exist.csv");
+    let cfg_none_level = SlimConfig {
+        log_path: Some(noop_path.clone()),
+        log_level: LogLevel::None,
+        ..fast_config()
+    };
+    slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_none_level).unwrap();
+    assert!(!noop_path.exists());
+    assert!(!dir.join("should_not_exist_settings.csv").exists());
+
+    // 2. Levels 1..=4 produce exact column counts and settings CSV.
+    let cases = [
+        (LogLevel::Basic, 11usize, "level1.csv", "level1_settings.csv"),
+        (LogLevel::Diversity, 13usize, "level2.csv", "level2_settings.csv"),
+        (LogLevel::Population, 13usize, "level3.csv", "level3_settings.csv"),
+        (LogLevel::Full, 15usize, "level4.csv", "level4_settings.csv"),
+    ];
+
+    for (level, expected_cols, csv_name, settings_name) in cases {
+        let log_path = dir.join(csv_name);
+        let settings_path = dir.join(settings_name);
+        let cfg = SlimConfig {
+            dataset_name: "synth_reg".to_string(),
+            slim_version: SlimVersion::MulSig1,
+            pop_size: 12,
+            n_iter: 4,
+            init_depth: 3,
+            max_depth: Some(12),
+            log_path: Some(log_path.clone()),
+            log_level: level,
+            seed: 21,
+            ..SlimConfig::default()
+        };
+        slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+
+        let csv_text = fs::read_to_string(&log_path).expect("log CSV exists");
+        let lines: Vec<&str> = csv_text.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), cfg.n_iter + 1);
+
+        let first_cols: Vec<&str> = lines[0].split(',').collect();
+        assert_eq!(first_cols.len(), expected_cols, "level {level:?} column count");
+        assert_eq!(first_cols[0], "SLIM*SIG1");
+        let run_id = first_cols[1];
+        assert_eq!(first_cols[2], "synth_reg");
+        assert_eq!(*first_cols.last().unwrap(), level.as_u8().to_string());
+
+        if matches!(level, LogLevel::Diversity | LogLevel::Full) {
+            let div: f64 = first_cols[10].parse().expect("numeric diversity");
+            let std: f64 = first_cols[11].parse().expect("numeric fit_std");
+            assert!(div.is_finite() && div >= 0.0);
+            assert!(std.is_finite() && std >= 0.0);
+        }
+        if matches!(level, LogLevel::Population | LogLevel::Full) {
+            let nodes_col = if level == LogLevel::Population { 10 } else { 12 };
+            let fits_col = nodes_col + 1;
+            assert_eq!(first_cols[nodes_col].split_whitespace().count(), cfg.pop_size);
+            assert_eq!(first_cols[fits_col].split_whitespace().count(), cfg.pop_size);
+        }
+
+        let settings_text = fs::read_to_string(&settings_path).expect("settings CSV exists");
+        assert!(settings_text.contains(run_id));
+        assert!(settings_text.contains("SLIM*SIG1"));
+        assert!(settings_text.contains("p_inflate"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_slim_custom_binarized_rmse_and_maximization_r2() {
+    // Binary classification with custom binarized_rmse fitness metric.
+    let mut rows = Vec::new();
+    let mut labels = Vec::new();
+    for i in 0..30 {
+        let x0 = (i as f64 - 15.0) * 0.2;
+        let x1 = ((i * 3) as f64 * 0.1).sin();
+        rows.push(vec![x0, x1]);
+        labels.push(if x0 + 0.5 * x1 >= 0.0 { 1.0 } else { 0.0 });
+    }
+    let x_train = Matrix::from_rows(&rows[..20]).unwrap();
+    let y_train = labels[..20].to_vec();
+    let x_test = Matrix::from_rows(&rows[20..]).unwrap();
+    let y_test = labels[20..].to_vec();
+
+    let binarized_rmse_fn = |y_true: &[f64], y_pred: &[f64]| -> f64 {
+        let binarized: Vec<f64> = y_pred
+            .iter()
+            .map(|&p| if sigmoid(p) >= 0.5 { 1.0 } else { 0.0 })
+            .collect();
+        rmse(y_true, &binarized)
+    };
+
+    let cfg_cls = SlimConfig {
+        dataset_name: "binary_cls".to_string(),
+        slim_version: SlimVersion::PlusSig2,
+        pop_size: 24,
+        n_iter: 10,
+        init_depth: 3,
+        max_depth: Some(12),
+        p_inflate: 0.5,
+        fitness_function: FitnessMetric::custom("binarized_rmse", binarized_rmse_fn),
+        minimization: true,
+        seed: 77,
+        ..SlimConfig::default()
+    };
+
+    let cls_elite = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_cls).unwrap();
+    let pred_test = cls_elite.predict(&x_test).unwrap();
+    let manual_test_fit = binarized_rmse_fn(&y_test, &pred_test);
+    assert!(
+        (manual_test_fit - cls_elite.test_fitness.unwrap()).abs() <= 1e-10,
+        "custom binarized_rmse mismatch: {manual_test_fit} vs {:?}",
+        cls_elite.test_fitness
+    );
+    assert!((0.0..=1.0).contains(&manual_test_fit));
+
+    // Maximization with R2.
+    let (xr_tr, yr_tr, xr_te, yr_te) = synthetic_regression_data();
+    let cfg_r2 = SlimConfig {
+        slim_version: SlimVersion::PlusSig1,
+        pop_size: 24,
+        n_iter: 10,
+        init_depth: 3,
+        max_depth: Some(12),
+        p_inflate: 0.5,
+        fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+        minimization: false,
+        seed: 33,
+        ..SlimConfig::default()
+    };
+    let r2_elite = slim(&xr_tr, &yr_tr, Some(&xr_te), Some(&yr_te), &cfg_r2).unwrap();
+    let r2_preds = r2_elite.predict(&xr_te).unwrap();
+    assert!(
+        (r2_score(&yr_te, &r2_preds) - r2_elite.test_fitness.unwrap()).abs() <= 1e-10
+    );
+}
+
+#[test]
+fn test_slim_initializers_and_elitism_false() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    for init in [InitializerKind::Rhh, InitializerKind::Grow, InitializerKind::Full] {
+        let cfg = SlimConfig {
+            initializer: init,
+            elitism: false,
+            n_elites: 0,
+            pop_size: 16,
+            n_iter: 4,
+            init_depth: 3,
+            max_depth: Some(12),
+            seed: 17,
+            ..SlimConfig::default()
+        };
+        let elite = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+        assert!(elite.fitness.unwrap().is_finite());
+        assert!(elite.test_fitness.unwrap().is_finite());
+    }
+}
+
+#[cfg(feature = "datasets")]
+#[test]
+fn test_slim_ppb_sanity() {
+    use slim_gsgp::datasets::load_ppb;
+    use slim_gsgp::utils::train_test_split;
+
+    let ds = load_ppb().expect("load ppb dataset");
+    let (x_train, x_rest, y_train, y_rest) = train_test_split(&ds.x, &ds.y, 0.4, true, 0).unwrap();
+    let (x_val, x_test, y_val, y_test) = train_test_split(&x_rest, &y_rest, 0.5, true, 0).unwrap();
+
+    let cfg = SlimConfig {
+        dataset_name: "ppb".to_string(),
+        slim_version: SlimVersion::PlusSig2,
+        pop_size: 40,
+        n_iter: 25,
+        init_depth: 6,
+        max_depth: Some(15),
+        ms_lower: 0.0,
+        ms_upper: 1.0,
+        p_inflate: 0.5,
+        copy_parent: false,
+        reconstruct: true,
+        seed: 74,
+        ..SlimConfig::default()
+    };
+
+    let elite = slim(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
+    let val_preds = elite.predict(&x_val).unwrap();
+    assert!(
+        (rmse(&y_val, &val_preds) - elite.test_fitness.unwrap()).abs() <= 1e-10
+    );
+
+    let test_preds = elite.predict(&x_test).unwrap();
+    let test_rmse = rmse(&y_test, &test_preds);
+    assert!(test_rmse.is_finite() && test_rmse < 100.0, "unexpected ppb RMSE: {test_rmse}");
+
+    // Deterministic check on PPB.
+    let elite2 = slim(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
+    assert_eq!(test_preds, elite2.predict(&x_test).unwrap());
+}
+
+#[test]
+fn test_slim_load_from_file_equals_original_and_rejects_corrupt_json() {
+    let dir = temp_dir("serde_validation");
+    let base = SlimBlock::Base(ExprNode::Binary {
+        op: FunctionOp::Add,
+        left: Box::new(ExprNode::Terminal(0)),
+        right: Box::new(ExprNode::Constant(2.0)),
+    });
+    let delta = SlimBlock::TwoTreeDelta {
+        tree1: ExprNode::Terminal(1),
+        tree2: ExprNode::Constant(-1.0),
+        ms: 0.5,
+        operator: SlimOperator::Sum,
+    };
+    let mut original = SlimIndividual::from_blocks(SlimVersion::PlusSig2, vec![base, delta]);
+    original.fitness = Some(1.25);
+    original.test_fitness = Some(2.5);
+
+    let ok_path = dir.join("valid.json");
+    original.save_to_file(&ok_path).unwrap();
+    let loaded = SlimIndividual::load_from_file(&ok_path).unwrap();
+    assert_eq!(loaded, original);
+
+    // Mismatched operator in JSON file must fail load_from_file.
+    let raw_json = fs::read_to_string(&ok_path).unwrap();
+    let mismatched_op = raw_json.replace("\"Sum\"", "\"Mul\"");
+    let bad_op_path = dir.join("bad_op.json");
+    fs::write(&bad_op_path, mismatched_op).unwrap();
+    assert!(matches!(
+        SlimIndividual::load_from_file(&bad_op_path),
+        Err(SlimError::Serialization(_))
+    ));
+
+    // Empty blocks array must fail load_from_file.
+    let bad_empty_path = dir.join("empty_blocks.json");
+    fs::write(
+        &bad_empty_path,
+        r#"{"version":"PlusSig2","blocks":[],"size":0,"nodes_collection":[],"nodes_count":0,"depth_collection":[],"depth":0,"fitness":null,"test_fitness":null}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        SlimIndividual::load_from_file(&bad_empty_path),
+        Err(SlimError::Serialization(_))
+    ));
+
+    // Incompatible version vs block variant must fail load_from_file.
+    let mismatched_ver = raw_json.replace("\"PlusSig2\"", "\"PlusSig1\"");
+    let bad_ver_path = dir.join("bad_ver.json");
+    fs::write(&bad_ver_path, mismatched_ver).unwrap();
+    assert!(matches!(
+        SlimIndividual::load_from_file(&bad_ver_path),
+        Err(SlimError::Serialization(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

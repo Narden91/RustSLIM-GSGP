@@ -1,0 +1,475 @@
+use slim_gsgp::fitness::{r2_score, rmse};
+use slim_gsgp::gp::{gp, GpConfig, GpIndividual};
+use slim_gsgp::tree::ExprNode;
+use slim_gsgp::{FitnessKind, FitnessMetric, FunctionOp, LogLevel, Matrix, SlimError};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "slim_gsgp_test_gp_{label}_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn dummy_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
+    let x_train = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+    let y_train = vec![1.0, 0.0];
+    let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![7.0, 8.0]]).unwrap();
+    let y_test = vec![1.0, 0.0];
+    (x_train, y_train, x_test, y_test)
+}
+
+#[test]
+fn test_gp_valid_inputs() {
+    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let cfg = GpConfig {
+        pop_size: 20,
+        n_iter: 3,
+        init_depth: 3,
+        ..GpConfig::default()
+    };
+
+    // Without test data, test_elite silently disables and test_fitness stays None.
+    let elite_no_test = gp(&x_train, &y_train, None, None, &cfg).unwrap();
+    assert!(elite_no_test.fitness.is_some());
+    assert!(elite_no_test.test_fitness.is_none());
+    assert_eq!(elite_no_test.depth, elite_no_test.expr.depth());
+    assert_eq!(elite_no_test.node_count, elite_no_test.expr.node_count());
+
+    // With test data, test_fitness matches RMSE of predict(x_test).
+    let elite_with_test = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+    let preds = elite_with_test.predict(&x_test).unwrap();
+    let expected = rmse(&y_test, &preds);
+    assert!((elite_with_test.test_fitness.unwrap() - expected).abs() < 1e-12);
+}
+
+#[test]
+fn test_gp_invalid_configs_and_shapes() {
+    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let base = GpConfig {
+        pop_size: 10,
+        n_iter: 2,
+        init_depth: 3,
+        max_depth: Some(6),
+        ..GpConfig::default()
+    };
+
+    // Shape errors
+    assert!(matches!(
+        gp(&x_train, &[1.0], None, None, &base),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    let x_wrong_cols = Matrix::from_rows(&[vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
+    assert!(matches!(
+        gp(&x_train, &y_train, Some(&x_wrong_cols), Some(&y_test), &base),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        gp(&x_train, &y_train, Some(&x_test), Some(&[1.0]), &base),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        gp(&x_train, &y_train, None, Some(&y_test), &base),
+        Err(SlimError::InvalidInput(_))
+    ));
+
+    // Config errors
+    let bad_configs = [
+        GpConfig { pop_size: 0, ..base.clone() },
+        GpConfig { n_iter: 0, ..base.clone() },
+        GpConfig { init_depth: 1, ..base.clone() },
+        GpConfig { prob_const: 1.5, ..base.clone() },
+        GpConfig { prob_const: -0.1, ..base.clone() },
+        GpConfig { prob_const: f64::NAN, ..base.clone() },
+        GpConfig { p_xo: 1.1, ..base.clone() },
+        GpConfig { p_xo: -0.2, ..base.clone() },
+        GpConfig { p_xo: f64::NAN, ..base.clone() },
+        GpConfig { init_depth: 5, max_depth: Some(4), ..base.clone() },
+        GpConfig { n_jobs: 0, ..base.clone() },
+        GpConfig { tournament_size: 1, ..base.clone() },
+        GpConfig { elitism: true, n_elites: 0, ..base.clone() },
+        GpConfig { elitism: true, n_elites: 11, ..base.clone() },
+        GpConfig { tree_functions: vec![], ..base.clone() },
+        GpConfig { tree_constants: vec![], ..base.clone() },
+        GpConfig { tree_constants: vec![1.0, f64::INFINITY], ..base.clone() },
+    ];
+    for cfg in &bad_configs {
+        assert!(
+            matches!(gp(&x_train, &y_train, None, None, cfg), Err(SlimError::InvalidConfig(_))),
+            "expected InvalidConfig for {cfg:?}"
+        );
+    }
+}
+
+#[test]
+fn test_gp_seed_reproducibility() {
+    let (x_train, y_train, x_test, _) = dummy_data();
+    let cfg = GpConfig {
+        pop_size: 30,
+        n_iter: 5,
+        init_depth: 4,
+        seed: 42,
+        ..GpConfig::default()
+    };
+
+    let r1 = gp(&x_train, &y_train, None, None, &cfg).unwrap();
+    let r2 = gp(&x_train, &y_train, None, None, &cfg).unwrap();
+
+    assert_eq!(r1, r2);
+    assert_eq!(r1.predict(&x_test).unwrap(), r2.predict(&x_test).unwrap());
+}
+
+#[test]
+fn test_gp_n_jobs_exact_determinism() {
+    let x_train = Matrix::from_rows(&[
+        vec![1.0, 2.0, 0.5],
+        vec![2.0, 1.0, 1.5],
+        vec![3.0, 4.0, 2.5],
+        vec![4.0, 3.0, 3.5],
+        vec![5.0, 6.0, 4.5],
+        vec![6.0, 5.0, 5.5],
+    ])
+    .unwrap();
+    let y_train = vec![3.5, 4.5, 9.5, 10.5, 15.5, 16.5];
+    let x_test = Matrix::from_rows(&[vec![2.5, 3.5, 1.0], vec![7.0, 8.0, 6.0]]).unwrap();
+    let y_test = vec![7.0, 21.0];
+
+    let cfg_seq = GpConfig {
+        pop_size: 40,
+        n_iter: 10,
+        init_depth: 4,
+        max_depth: Some(10),
+        prob_const: 0.2,
+        seed: 123,
+        n_jobs: 1,
+        ..GpConfig::default()
+    };
+    let cfg_par = GpConfig {
+        n_jobs: 4,
+        ..cfg_seq.clone()
+    };
+
+    let elite_seq = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_seq).unwrap();
+    let elite_par = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_par).unwrap();
+
+    assert_eq!(elite_seq.expr, elite_par.expr);
+    assert_eq!(
+        elite_seq.fitness.unwrap().to_bits(),
+        elite_par.fitness.unwrap().to_bits()
+    );
+    assert_eq!(
+        elite_seq.test_fitness.unwrap().to_bits(),
+        elite_par.test_fitness.unwrap().to_bits()
+    );
+    assert_eq!(
+        elite_seq.predict(&x_test).unwrap(),
+        elite_par.predict(&x_test).unwrap()
+    );
+}
+
+#[test]
+fn test_gp_no_max_depth_and_enforced_max_depth() {
+    let (x_train, y_train, _, _) = dummy_data();
+
+    let unbounded = GpConfig {
+        pop_size: 10,
+        n_iter: 4,
+        init_depth: 3,
+        max_depth: None,
+        ..GpConfig::default()
+    };
+    let res = gp(&x_train, &y_train, None, None, &unbounded).unwrap();
+    assert!(res.fitness.is_some());
+
+    let bounded = GpConfig {
+        pop_size: 20,
+        n_iter: 8,
+        init_depth: 3,
+        max_depth: Some(5),
+        ..GpConfig::default()
+    };
+    let res_bounded = gp(&x_train, &y_train, None, None, &bounded).unwrap();
+    assert!(res_bounded.depth <= 5);
+    assert_eq!(res_bounded.depth, res_bounded.expr.depth());
+}
+
+#[test]
+fn test_gp_maximization_with_r2_and_custom_fitness() {
+    // Exact linear target: y = 2 * x0 + x1
+    let x_train = Matrix::from_rows(&[
+        vec![1.0, 0.5],
+        vec![2.0, 1.5],
+        vec![3.0, 0.0],
+        vec![4.0, 2.0],
+        vec![5.0, 1.0],
+        vec![6.0, 3.0],
+        vec![7.0, 2.5],
+        vec![8.0, 4.0],
+    ])
+    .unwrap();
+    let y_train: Vec<f64> = (0..x_train.n_rows())
+        .map(|r| 2.0 * x_train.get(r, 0) + x_train.get(r, 1))
+        .collect();
+
+    let cfg_r2 = GpConfig {
+        pop_size: 50,
+        n_iter: 20,
+        init_depth: 4,
+        max_depth: Some(8),
+        prob_const: 0.2,
+        minimization: false,
+        fitness_function: FitnessMetric::from(FitnessKind::R2),
+        seed: 7,
+        ..GpConfig::default()
+    };
+
+    let elite = gp(&x_train, &y_train, None, None, &cfg_r2).unwrap();
+    let preds = elite.predict(&x_train).unwrap();
+    let computed_r2 = r2_score(&y_train, &preds);
+    assert!((elite.fitness.unwrap() - computed_r2).abs() < 1e-12);
+    assert!(
+        computed_r2 > 0.9,
+        "expected GP maximizing R^2 on linear target to achieve > 0.9, got {computed_r2}"
+    );
+
+    // Custom fitness closure works across parallel evaluation as well.
+    let custom_cfg = GpConfig {
+        pop_size: 20,
+        n_iter: 5,
+        init_depth: 3,
+        n_jobs: 2,
+        minimization: true,
+        fitness_function: FitnessMetric::custom("max_abs_err", |yt, yp| {
+            yt.iter()
+                .zip(yp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max)
+        }),
+        ..GpConfig::default()
+    };
+    let custom_elite = gp(&x_train, &y_train, None, None, &custom_cfg).unwrap();
+    assert!(custom_elite.fitness.unwrap().is_finite());
+}
+
+#[test]
+fn test_gp_csv_logging_levels_1_to_4_and_none() {
+    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let dir = temp_dir("logging");
+    let pop_size = 8;
+    let n_iter = 3;
+
+    // LogLevel::None must create neither log nor settings files.
+    let none_path = dir.join("none.csv");
+    let none_cfg = GpConfig {
+        pop_size,
+        n_iter,
+        init_depth: 3,
+        log_path: Some(none_path.clone()),
+        log_level: LogLevel::None,
+        ..GpConfig::default()
+    };
+    gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &none_cfg).unwrap();
+    assert!(!none_path.exists());
+    assert!(!dir.join("none_settings.csv").exists());
+
+    let cases = [
+        (LogLevel::Basic, "l1.csv", "l1_settings.csv", 11usize),
+        (LogLevel::Diversity, "l2.csv", "l2_settings.csv", 13usize),
+        (LogLevel::Population, "l3.csv", "l3_settings.csv", 13usize),
+        (LogLevel::Full, "l4.csv", "l4_settings.csv", 15usize),
+    ];
+
+    for (level, log_name, settings_name, expected_cols) in cases {
+        let log_path = dir.join(log_name);
+        let settings_path = dir.join(settings_name);
+        let cfg = GpConfig {
+            dataset_name: "toy".to_string(),
+            pop_size,
+            n_iter,
+            init_depth: 3,
+            log_path: Some(log_path.clone()),
+            log_level: level,
+            seed: 19,
+            ..GpConfig::default()
+        };
+
+        gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+
+        let content = fs::read_to_string(&log_path).expect("log CSV should exist");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), n_iter + 1, "expected gen 0..=n_iter rows");
+
+        let mut run_id = String::new();
+        for (gen, line) in lines.iter().enumerate() {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), expected_cols, "level {level:?} column count");
+            assert_eq!(cols[0], "StandardGP");
+            if gen == 0 {
+                run_id = cols[1].to_string();
+            } else {
+                assert_eq!(cols[1], run_id);
+            }
+            assert_eq!(cols[2], "toy");
+            assert_eq!(cols[3], "19");
+            assert_eq!(cols[4], gen.to_string());
+            assert_eq!(*cols.last().unwrap(), level.as_u8().to_string());
+
+            if matches!(level, LogLevel::Diversity | LogLevel::Full) {
+                let div: f64 = cols[10].parse().expect("finite diversity");
+                let fit_std: f64 = cols[11].parse().expect("finite fit_std");
+                assert!(div.is_finite() && div >= 0.0);
+                assert!(fit_std.is_finite() && fit_std >= 0.0);
+            }
+            if matches!(level, LogLevel::Population | LogLevel::Full) {
+                let nodes_col = if level == LogLevel::Population { 10 } else { 12 };
+                let fits_col = nodes_col + 1;
+                assert_eq!(cols[nodes_col].split_whitespace().count(), pop_size);
+                assert_eq!(cols[fits_col].split_whitespace().count(), pop_size);
+            }
+        }
+
+        let settings_content = fs::read_to_string(&settings_path).expect("settings CSV should exist");
+        let settings_lines: Vec<&str> = settings_content.lines().collect();
+        assert_eq!(settings_lines.len(), 1);
+        assert!(settings_lines[0].starts_with(&format!("{run_id},")));
+        assert!(settings_lines[0].contains("StandardGP"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gp_save_and_load_roundtrip() {
+    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let dir = temp_dir("model_io");
+    let model_path = dir.join("nested").join("elite.json");
+
+    let cfg = GpConfig {
+        pop_size: 20,
+        n_iter: 4,
+        init_depth: 4,
+        seed: 55,
+        ..GpConfig::default()
+    };
+    let elite = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
+    elite.save_to_file(&model_path).unwrap();
+
+    let loaded = GpIndividual::load_from_file(&model_path).unwrap();
+    assert_eq!(loaded, elite);
+    assert_eq!(
+        loaded.predict(&x_test).unwrap(),
+        elite.predict(&x_test).unwrap()
+    );
+    assert_eq!(
+        loaded.get_tree_representation(),
+        elite.get_tree_representation()
+    );
+
+    // Tampered depth/node_count metadata in JSON must be recomputed from `expr`.
+    let raw_json = fs::read_to_string(&model_path).unwrap();
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    parsed["depth"] = serde_json::json!(9999);
+    parsed["node_count"] = serde_json::json!(1);
+    let corrupt_path = dir.join("nested").join("corrupt_meta.json");
+    fs::write(&corrupt_path, serde_json::to_string_pretty(&parsed).unwrap()).unwrap();
+
+    let repaired = GpIndividual::load_from_file(&corrupt_path).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(repaired.depth, elite.expr.depth());
+    assert_eq!(repaired.node_count, elite.expr.node_count());
+    assert_eq!(repaired, elite);
+}
+
+#[test]
+fn test_gp_deep_individual_save_and_load_roundtrip() {
+    let target_depth = 220usize;
+    let mut expr = ExprNode::Terminal(0);
+    for _ in 1..target_depth {
+        expr = ExprNode::Binary {
+            op: FunctionOp::Add,
+            left: Box::new(expr),
+            right: Box::new(ExprNode::Constant(1.0)),
+        };
+    }
+
+    let x = Matrix::from_rows(&[vec![1.5], vec![-2.5]]).unwrap();
+    let y = vec![220.5, 216.5];
+    let metric = FitnessMetric::from(FitnessKind::Rmse);
+
+    let mut ind = GpIndividual::from_expr(expr);
+    assert_eq!(ind.depth, target_depth);
+    assert_eq!(ind.node_count, 2 * target_depth - 1);
+    let fit = ind.evaluate(&metric, &x, &y, false).unwrap();
+    assert!(fit.abs() < 1e-12);
+
+    let dir = temp_dir("deep_io");
+    let model_path = dir.join("deep_elite.json");
+    ind.save_to_file(&model_path).unwrap();
+
+    let loaded = GpIndividual::load_from_file(&model_path).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(loaded, ind);
+    assert_eq!(loaded.depth, target_depth);
+    assert_eq!(loaded.node_count, 2 * target_depth - 1);
+    assert_eq!(loaded.predict(&x).unwrap(), vec![220.5, 216.5]);
+}
+
+#[cfg(feature = "datasets")]
+#[test]
+fn test_gp_ppb_regression_sanity() {
+    use slim_gsgp::datasets::load_ppb;
+    use slim_gsgp::utils::train_test_split;
+
+    let ds = load_ppb().expect("load ppb");
+    let (x_train, x_rest, y_train, y_rest) = train_test_split(&ds.x, &ds.y, 0.4, true, 0).unwrap();
+    let (x_val, x_test, y_val, y_test) = train_test_split(&x_rest, &y_rest, 0.5, true, 0).unwrap();
+
+    let cfg_short = GpConfig {
+        dataset_name: "ppb".to_string(),
+        pop_size: 50,
+        n_iter: 1,
+        init_depth: 6,
+        max_depth: Some(15),
+        seed: 74,
+        ..GpConfig::default()
+    };
+    let cfg_long = GpConfig {
+        n_iter: 30,
+        ..cfg_short.clone()
+    };
+
+    let early = gp(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg_short).unwrap();
+    let elite = gp(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg_long).unwrap();
+    let elite_repeat = gp(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg_long).unwrap();
+
+    let train_preds = elite.predict(&x_train).unwrap();
+    let val_preds = elite.predict(&x_val).unwrap();
+    let test_preds = elite.predict(&x_test).unwrap();
+
+    let train_rmse = rmse(&y_train, &train_preds);
+    let val_rmse = rmse(&y_val, &val_preds);
+    let test_rmse = rmse(&y_test, &test_preds);
+
+    assert_eq!(elite, elite_repeat);
+    assert!((elite.fitness.unwrap() - train_rmse).abs() < 1e-12);
+    assert!((elite.test_fitness.unwrap() - val_rmse).abs() < 1e-12);
+    assert!(
+        train_rmse <= early.fitness.unwrap(),
+        "elitism must keep train RMSE non-increasing: {train_rmse} > {}",
+        early.fitness.unwrap()
+    );
+    assert!(train_rmse.is_finite() && train_rmse < 35.0, "train_rmse={train_rmse}");
+    assert!(val_rmse.is_finite(), "val_rmse={val_rmse}");
+    assert!(test_rmse.is_finite(), "test_rmse={test_rmse}");
+    assert!(elite.depth <= 15);
+    assert!(!elite.get_tree_representation().is_empty());
+}

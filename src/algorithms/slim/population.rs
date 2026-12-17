@@ -95,20 +95,21 @@ impl SlimPopulation {
         let version = config.slim_version;
         let reconstruct = config.reconstruct;
 
-        let individuals = scratch_pool.try_map(trees, pool, SlimWorkerScratch::new, |w, expr| {
-            let mut ind = SlimIndividual::from_base_expr_with_scratch(
-                version,
-                expr,
-                x_train,
-                x_test_active,
-                reconstruct,
-                &mut w.eval,
-            )?;
-            if let Some(agg) = ind.train_agg_slice() {
-                ind.fitness = Some(eval_clamped_slice(agg, y_train, metric, &mut w.clamp_buf));
-            }
-            Ok(ind)
-        })?;
+        let individuals =
+            scratch_pool.try_map(trees, pool, SlimWorkerScratch::new, |w, expr| {
+                let mut ind = SlimIndividual::from_base_expr_with_scratch(
+                    version,
+                    expr,
+                    x_train,
+                    x_test_active,
+                    reconstruct,
+                    &mut w.eval,
+                )?;
+                if let Some(agg) = ind.train_agg_slice() {
+                    ind.fitness = Some(eval_clamped_slice(agg, y_train, metric, &mut w.clamp_buf));
+                }
+                Ok(ind)
+            })?;
         Ok(Self::new(individuals))
     }
 
@@ -214,20 +215,13 @@ mod tests {
             ..SlimConfig::default()
         };
 
-        let seq =
-            SlimPopulation::initialize(trees.clone(), &x_train, &y_train, None, &cfg, None)
-                .unwrap();
+        let seq = SlimPopulation::initialize(trees.clone(), &x_train, &y_train, None, &cfg, None)
+            .unwrap();
 
         let pool = cached_thread_pool(2).unwrap();
-        let par = SlimPopulation::initialize(
-            trees,
-            &x_train,
-            &y_train,
-            None,
-            &cfg,
-            pool.as_deref(),
-        )
-        .unwrap();
+        let par =
+            SlimPopulation::initialize(trees, &x_train, &y_train, None, &cfg, pool.as_deref())
+                .unwrap();
 
         assert_eq!(seq.nodes_count, 5);
         assert_eq!(seq, par);
@@ -250,7 +244,12 @@ mod tests {
 
         // Population with many unique individuals plus cloned Arc-sharing copies.
         let big_rows: Vec<Vec<f64>> = (0..64)
-            .map(|i| vec![(i as f64 * 0.17).sin() * 10.0, (i as f64 * 0.31).cos() * 5.0])
+            .map(|i| {
+                vec![
+                    (i as f64 * 0.17).sin() * 10.0,
+                    (i as f64 * 0.31).cos() * 5.0,
+                ]
+            })
             .collect();
         let x_big = Matrix::from_rows(&big_rows).unwrap();
         let y_big = vec![0.0; 64];

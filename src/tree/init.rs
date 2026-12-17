@@ -60,18 +60,10 @@ fn create_grow_random_tree_inner<R: Rng>(
         ExprNode::Binary {
             op,
             left: Box::new(create_grow_random_tree_inner(
-                next_depth,
-                spec,
-                false,
-                p_terminal,
-                rng,
+                next_depth, spec, false, p_terminal, rng,
             )),
             right: Box::new(create_grow_random_tree_inner(
-                next_depth,
-                spec,
-                false,
-                p_terminal,
-                rng,
+                next_depth, spec, false, p_terminal, rng,
             )),
         }
     }
@@ -85,11 +77,7 @@ fn create_grow_random_tree_inner<R: Rng>(
 ///
 /// Panics if `spec.n_features == 0` and `spec.constants` is empty.
 #[must_use]
-pub fn create_full_random_tree<R: Rng>(
-    depth: usize,
-    spec: &TreeSpec<'_>,
-    rng: &mut R,
-) -> ExprNode {
+pub fn create_full_random_tree<R: Rng>(depth: usize, spec: &TreeSpec<'_>, rng: &mut R) -> ExprNode {
     if depth <= 1 || spec.functions.is_empty() {
         random_leaf(spec, rng)
     } else {
@@ -139,9 +127,7 @@ fn initialize_rhh_trees<R: Rng>(
     let mut population = Vec::with_capacity(pop_size);
     if init_depth >= 2 {
         let n_bins = init_depth - 1;
-        let half_per_bin = n_bins
-            .checked_mul(2)
-            .map_or(0, |denom| pop_size / denom);
+        let half_per_bin = n_bins.checked_mul(2).map_or(0, |denom| pop_size / denom);
         if half_per_bin > 0 {
             for curr_depth in 2..=init_depth {
                 for _ in 0..half_per_bin {
@@ -160,8 +146,8 @@ fn initialize_rhh_trees<R: Rng>(
 }
 
 pub(super) fn random_leaf<R: Rng>(spec: &TreeSpec<'_>, rng: &mut R) -> ExprNode {
-    let use_const = !spec.constants.is_empty()
-        && (spec.n_features == 0 || rng.gen::<f64>() < spec.prob_const);
+    let use_const =
+        !spec.constants.is_empty() && (spec.n_features == 0 || rng.gen::<f64>() < spec.prob_const);
     if use_const {
         ExprNode::Constant(spec.constants[rng.gen_range(0..spec.constants.len())])
     } else {

@@ -156,16 +156,12 @@ impl BenchmarkDataset {
                 include_str!("../../data/parkinson_total_UPDRS.txt"),
                 CSV_WITH_HEADER,
             ),
-            Self::Ld50 => BenchmarkSpec::new(
-                "ld50",
-                include_str!("../../data/ld50.txt"),
-                CSV_WITH_HEADER,
-            ),
-            Self::Ppb => BenchmarkSpec::new(
-                "ppb",
-                include_str!("../../data/ppb.txt"),
-                CSV_WITH_HEADER,
-            ),
+            Self::Ld50 => {
+                BenchmarkSpec::new("ld50", include_str!("../../data/ld50.txt"), CSV_WITH_HEADER)
+            }
+            Self::Ppb => {
+                BenchmarkSpec::new("ppb", include_str!("../../data/ppb.txt"), CSV_WITH_HEADER)
+            }
             Self::Bioav => BenchmarkSpec::new(
                 "bioav",
                 include_str!("../../data/bioavailability.txt"),
@@ -386,8 +382,8 @@ mod tests {
 
             let via_enum = load_benchmark(exp.variant)
                 .unwrap_or_else(|e| panic!("load_benchmark({}) failed: {e}", exp.name));
-            let via_fn = (exp.loader)()
-                .unwrap_or_else(|e| panic!("loader fn for {} failed: {e}", exp.name));
+            let via_fn =
+                (exp.loader)().unwrap_or_else(|e| panic!("loader fn for {} failed: {e}", exp.name));
 
             assert_eq!(
                 (via_enum.n_samples(), via_enum.n_features()),

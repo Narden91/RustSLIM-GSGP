@@ -84,13 +84,14 @@ fn acc_abs_diff<const CLAMP: bool>(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn acc_abs_diff_int_scalar<const CLAMP: bool>(
     acc: &mut [f64; 4],
     tail: &mut f64,
     y_true: &[f64],
     y_pred: &[f64],
 ) {
+    // Inlined into the SSE4.1 wrapper below so `round_ties_even` compiles to hardware rounding there.
     let t_chunks = y_true.chunks_exact(4);
     let p_chunks = y_pred.chunks_exact(4);
     let t_rem = t_chunks.remainder();
@@ -119,19 +120,7 @@ unsafe fn acc_abs_diff_int_sse41<const CLAMP: bool>(
     y_true: &[f64],
     y_pred: &[f64],
 ) {
-    let t_chunks = y_true.chunks_exact(4);
-    let p_chunks = y_pred.chunks_exact(4);
-    let t_rem = t_chunks.remainder();
-    let p_rem = p_chunks.remainder();
-    for (tc, pc) in t_chunks.zip(p_chunks) {
-        acc[0] += (tc[0] - maybe_clamp::<CLAMP>(pc[0]).round_ties_even()).abs();
-        acc[1] += (tc[1] - maybe_clamp::<CLAMP>(pc[1]).round_ties_even()).abs();
-        acc[2] += (tc[2] - maybe_clamp::<CLAMP>(pc[2]).round_ties_even()).abs();
-        acc[3] += (tc[3] - maybe_clamp::<CLAMP>(pc[3]).round_ties_even()).abs();
-    }
-    for (&yt, &yp) in t_rem.iter().zip(p_rem.iter()) {
-        *tail += (yt - maybe_clamp::<CLAMP>(yp).round_ties_even()).abs();
-    }
+    acc_abs_diff_int_scalar::<CLAMP>(acc, tail, y_true, y_pred);
 }
 
 #[inline]
@@ -864,7 +853,10 @@ mod tests {
         let big_p = [1e200, 2.5e200, 3e200];
         assert!((r2_score(&big_t, &big_p) - 0.875).abs() < 1e-12);
         assert_eq!(r2_score(&big_t, &big_t), 1.0);
-        assert_eq!(r2_score(&big_t, &[1e200, f64::INFINITY, 3e200]), f64::NEG_INFINITY);
+        assert_eq!(
+            r2_score(&big_t, &[1e200, f64::INFINITY, 3e200]),
+            f64::NEG_INFINITY
+        );
         assert!(r2_score(&big_t, &[1e200, f64::NAN, 3e200]).is_nan());
 
         // Extreme opposite-sign targets where yt - yp overflows f64::MAX.
@@ -1046,11 +1038,17 @@ mod tests {
         let r2_metric = FitnessMetric::from(FitnessKind::R2);
         let r2_const = PreparedMetric::prepare(&r2_metric, &const_max);
         let mut acc_exact = TiledFitnessAcc::new(&r2_const);
-        acc_exact.push_clamped_tile(&const_max, &[CLAMP_MAX, 2e12, 1e30, f64::INFINITY, CLAMP_MAX]);
+        acc_exact.push_clamped_tile(
+            &const_max,
+            &[CLAMP_MAX, 2e12, 1e30, f64::INFINITY, CLAMP_MAX],
+        );
         assert_eq!(acc_exact.finish(const_max.len()), Some(1.0));
 
         let mut acc_nan = TiledFitnessAcc::new(&r2_const);
-        acc_nan.push_clamped_tile(&const_max, &[CLAMP_MAX, f64::NAN, CLAMP_MAX, CLAMP_MAX, CLAMP_MAX]);
+        acc_nan.push_clamped_tile(
+            &const_max,
+            &[CLAMP_MAX, f64::NAN, CLAMP_MAX, CLAMP_MAX, CLAMP_MAX],
+        );
         assert!(acc_nan.finish(const_max.len()).unwrap().is_nan());
 
         // Verify NaN propagation through clamped MaeInt / Mse.

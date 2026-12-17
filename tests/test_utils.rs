@@ -132,17 +132,17 @@ fn test_train_test_split_matrix_alignment_and_errors() {
     assert_eq!(x_tr.n_cols(), 3);
     assert_eq!(x_te.n_cols(), 3);
 
-    for r in 0..x_tr.n_rows() {
+    for (r, &yv) in y_tr.iter().enumerate() {
         let id = x_tr.get(r, 0);
         assert_eq!(x_tr.get(r, 1), id * 10.0);
         assert_eq!(x_tr.get(r, 2), -id);
-        assert_eq!(y_tr[r], id * 100.0);
+        assert_eq!(yv, id * 100.0);
     }
-    for r in 0..x_te.n_rows() {
+    for (r, &yv) in y_te.iter().enumerate() {
         let id = x_te.get(r, 0);
         assert_eq!(x_te.get(r, 1), id * 10.0);
         assert_eq!(x_te.get(r, 2), -id);
-        assert_eq!(y_te[r], id * 100.0);
+        assert_eq!(yv, id * 100.0);
     }
 
     assert!(matches!(
@@ -316,8 +316,14 @@ fn test_matrix_constructors_accessors_overflow_and_large_niche_entropy() {
     let zeros = Matrix::zeros(2, 3).unwrap();
     assert_eq!(zeros.n_rows(), 2);
     assert_eq!(zeros.n_cols(), 3);
-    assert_eq!(zeros.to_rows(), vec![vec![0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]]);
-    assert!(matches!(Matrix::zeros(0, 3), Err(SlimError::InvalidInput(_))));
+    assert_eq!(
+        zeros.to_rows(),
+        vec![vec![0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]]
+    );
+    assert!(matches!(
+        Matrix::zeros(0, 3),
+        Err(SlimError::InvalidInput(_))
+    ));
 
     let rows = vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]];
     let mat = Matrix::from_rows(&rows).unwrap();

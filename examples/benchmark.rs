@@ -559,7 +559,14 @@ mod runner {
     fn print_table(results: &[CaseResult]) {
         println!(
             "{:<24} {:<13} {:<22} {:>4} {:>10} {:>10} {:>10} {:>11}",
-            "Case", "Algorithm", "Dataset", "Jobs", "Solve(ms)", "Pred(ms)", "Total(ms)", "Mean RMSE"
+            "Case",
+            "Algorithm",
+            "Dataset",
+            "Jobs",
+            "Solve(ms)",
+            "Pred(ms)",
+            "Total(ms)",
+            "Mean RMSE"
         );
         println!("{}", "-".repeat(111));
         for r in results {
@@ -608,8 +615,8 @@ mod runner {
         // Pre-load and split required datasets once so dataset I/O is excluded from solve timing.
         let mut cache: HashMap<BenchmarkDataset, SplitData> = HashMap::new();
         for case in &selected {
-            if !cache.contains_key(&case.dataset) {
-                cache.insert(case.dataset, load_split(case.dataset)?);
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(case.dataset) {
+                slot.insert(load_split(case.dataset)?);
             }
         }
 
@@ -643,7 +650,5 @@ fn main() -> slim_gsgp::Result<()> {
 
 #[cfg(not(feature = "datasets"))]
 fn main() {
-    eprintln!(
-        "Enable the `datasets` feature (default) to run the RustSlimGSGP benchmark suite."
-    );
+    eprintln!("Enable the `datasets` feature (default) to run the RustSlimGSGP benchmark suite.");
 }

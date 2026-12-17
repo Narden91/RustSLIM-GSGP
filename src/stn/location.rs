@@ -234,11 +234,7 @@ fn write_expr_prefix(expr: &ExprNode, out: &mut String) {
 }
 
 /// Iteratively collects terminal feature indices and binary operator bits from `expr`.
-fn collect_features_and_ops(
-    expr: &ExprNode,
-    features: &mut BTreeSet<usize>,
-    op_mask: &mut u8,
-) {
+fn collect_features_and_ops(expr: &ExprNode, features: &mut BTreeSet<usize>, op_mask: &mut u8) {
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
         match node {
@@ -414,7 +410,12 @@ fn encode_structural(version: SlimVersion, event: &TrajectoryEvent) -> (String, 
     let total_features = base_features.union(&delta_features).count();
 
     let mut key = String::with_capacity(64);
-    let _ = write!(key, "S:{}|M={}|D={depth_bin}|B=", version.as_str(), event.size);
+    let _ = write!(
+        key,
+        "S:{}|M={}|D={depth_bin}|B=",
+        version.as_str(),
+        event.size
+    );
     write_usize_set(&base_features, &mut key);
     key.push_str("|T=");
     write_usize_set(&delta_features, &mut key);

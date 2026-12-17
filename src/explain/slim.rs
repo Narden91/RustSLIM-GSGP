@@ -6,13 +6,20 @@ use super::expr::{
     write_expr_tree_indented,
 };
 use super::{FormatOptions, SimplifyMode};
-use crate::algorithms::slim::{aggregate_slim_semantics, SlimBlock, SlimIndividual};
+use crate::algorithms::slim::{
+    accumulate_slice_in_place, aggregate_slim_semantics, SlimBlock, SlimIndividual,
+};
 use crate::fitness::evaluate_fitness;
 use crate::fs_io::save_json_atomic;
+use crate::functions::clamp_slice_in_place;
+use crate::stn::export::write_dot_escaped;
 use crate::tree::{ExprKey, ExprNode};
-use crate::types::{FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion};
+use crate::types::{
+    FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN,
+};
 use crate::utils::{check_matching_samples, check_n_features};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -73,21 +80,26 @@ pub struct FeatureUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockContribution {
     /// Fitness of the cumulative prefix model `blocks[0..=k]`.
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub cumulative_fitness: f64,
     /// Signed improvement gained by adding block `k` over `blocks[0..k]` (`None` for block 0).
     ///
     /// Positive values indicate that adding this block improved fitness
     /// (`prev - curr` when minimizing, `curr - prev` when maximizing).
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub marginal_improvement: Option<f64>,
     /// RMS prediction magnitude of block 0 (`rms(y_hat_0)`) or incremental prediction shift
     /// (`rms(y_hat_k - y_hat_{k-1})`) for delta blocks `k >= 1`.
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub step_output_rms: f64,
     /// Exact leave-one-block-out fitness with delta block `k` removed (`None` for block 0).
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub loo_fitness: Option<f64>,
     /// Signed fitness degradation caused by removing delta block `k` (`None` for block 0).
     ///
     /// Positive values indicate that removing this block worsens fitness (the block helps):
     /// `loo_fitness - full_fitness` when minimizing, `full_fitness - loo_fitness` when maximizing.
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub loo_fitness_degradation: Option<f64>,
 }
 
@@ -142,6 +154,7 @@ pub struct SlimExplanation {
     /// Optimization direction (`true` = minimize) when produced by [`explain_slim_on_data`].
     pub minimization: Option<bool>,
     /// Full-model fitness when produced by [`explain_slim_on_data`].
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub full_fitness: Option<f64>,
     /// Number of samples evaluated when produced by [`explain_slim_on_data`].
     pub n_samples: Option<usize>,
@@ -221,9 +234,7 @@ impl SlimExplanation {
             } else {
                 format!("{delta_prefix}{}", b.index)
             };
-            let ms_str = b
-                .ms
-                .map_or_else(|| "-".to_string(), |v| format_float(v, 4));
+            let ms_str = b.ms.map_or_else(|| "-".to_string(), |v| format_float(v, 4));
             let status = if b.is_degenerate {
                 "degenerate"
             } else {
@@ -334,6 +345,19 @@ fn require_blocks(ind: &SlimIndividual) -> Result<&[Arc<SlimBlock>]> {
     Ok(blocks)
 }
 
+/// Picks the block to render for `mode`, reusing `alg` (the algebraic simplification of `raw`).
+fn display_block<'a>(
+    raw: &'a SlimBlock,
+    alg: &'a SlimBlock,
+    mode: SimplifyMode,
+) -> Cow<'a, SlimBlock> {
+    match mode {
+        SimplifyMode::None => Cow::Borrowed(raw),
+        SimplifyMode::Algebraic => Cow::Borrowed(alg),
+        SimplifyMode::Exact => Cow::Owned(simplify_slim_block(raw, SimplifyMode::Exact)),
+    }
+}
+
 /// Simplifies all inner expression trees of a [`SlimBlock`] using `mode`.
 #[must_use]
 pub fn simplify_slim_block(block: &SlimBlock, mode: SimplifyMode) -> SlimBlock {
@@ -382,9 +406,7 @@ fn block_ms(block: &SlimBlock) -> Option<f64> {
 
 fn block_expr_node_count(block: &SlimBlock) -> usize {
     match block {
-        SlimBlock::Base(expr) | SlimBlock::OneTreeDelta { tree: expr, .. } => {
-            expr_node_count(expr)
-        }
+        SlimBlock::Base(expr) | SlimBlock::OneTreeDelta { tree: expr, .. } => expr_node_count(expr),
         SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
             expr_node_count(tree1).saturating_add(expr_node_count(tree2))
         }
@@ -778,15 +800,7 @@ pub fn format_slim_tree(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Resul
 
         let alg_block = simplify_slim_block(raw_block, SimplifyMode::Algebraic);
         let degenerate = is_block_degenerate(raw_block, &alg_block);
-        let disp_owned = match opts.simplify {
-            SimplifyMode::None | SimplifyMode::Algebraic => None,
-            SimplifyMode::Exact => Some(simplify_slim_block(raw_block, SimplifyMode::Exact)),
-        };
-        let disp_block: &SlimBlock = match opts.simplify {
-            SimplifyMode::None => raw_block.as_ref(),
-            SimplifyMode::Algebraic => &alg_block,
-            SimplifyMode::Exact => disp_owned.as_ref().unwrap_or(&alg_block),
-        };
+        let disp_block = display_block(raw_block, &alg_block, opts.simplify);
 
         let feats: Vec<usize> = block_feature_counts(raw_block).into_keys().collect();
         let feat_str = format_feature_list(&feats, opts);
@@ -813,10 +827,10 @@ pub fn format_slim_tree(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Resul
             );
         }
 
-        let formula = format_block_standalone_infix(disp_block, opts);
+        let formula = format_block_standalone_infix(&disp_block, opts);
         let _ = write!(out, "\n{child_prefix}formula: {formula}");
 
-        match disp_block {
+        match &*disp_block {
             SlimBlock::Base(expr) => {
                 let _ = write!(out, "\n{child_prefix}tree:\n");
                 write_expr_tree_indented(&mut out, expr, child_prefix, opts);
@@ -839,21 +853,7 @@ pub fn format_slim_tree(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Resul
 
 fn escape_dot_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\<"),
-            '>' => out.push_str("\\>"),
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '|' => out.push_str("\\|"),
-            _ => out.push(ch),
-        }
-    }
+    write_dot_escaped(s, &mut out, true);
     out
 }
 
@@ -947,15 +947,7 @@ pub fn to_slim_dot(
     for (idx, raw_block) in blocks.iter().enumerate() {
         let alg_block = simplify_slim_block(raw_block, SimplifyMode::Algebraic);
         let degenerate = is_block_degenerate(raw_block, &alg_block);
-        let disp_owned = match opts.simplify {
-            SimplifyMode::None | SimplifyMode::Algebraic => None,
-            SimplifyMode::Exact => Some(simplify_slim_block(raw_block, SimplifyMode::Exact)),
-        };
-        let disp_block: &SlimBlock = match opts.simplify {
-            SimplifyMode::None => raw_block.as_ref(),
-            SimplifyMode::Algebraic => &alg_block,
-            SimplifyMode::Exact => disp_owned.as_ref().unwrap_or(&alg_block),
-        };
+        let disp_block = display_block(raw_block, &alg_block, opts.simplify);
 
         let block_id = format!("b{idx}");
         let header = if idx == 0 {
@@ -965,9 +957,12 @@ pub fn to_slim_dot(
                 format!(", ms={}", format_float(m, opts.precision))
             });
             let deg_str = if degenerate { " [degenerate]" } else { "" };
-            format!("{delta_sym}{idx} [{}{ms_str}]{deg_str}", block_kind(raw_block))
+            format!(
+                "{delta_sym}{idx} [{}{ms_str}]{deg_str}",
+                block_kind(raw_block)
+            )
         };
-        let formula = format_block_standalone_infix(disp_block, opts);
+        let formula = format_block_standalone_infix(&disp_block, opts);
         let fill = if idx == 0 {
             "#78B7C9"
         } else if degenerate {
@@ -985,7 +980,7 @@ pub fn to_slim_dot(
         let _ = writeln!(out, "  root -> {block_id};");
 
         if expand_inner_trees {
-            match disp_block {
+            match &*disp_block {
                 SlimBlock::Base(expr) => {
                     write_dot_expr_tree(
                         &mut out,
@@ -1057,15 +1052,7 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
 
     for (idx, raw_block) in blocks.iter().enumerate() {
         let alg_block = simplify_slim_block(raw_block, SimplifyMode::Algebraic);
-        let disp_owned = match opts.simplify {
-            SimplifyMode::None | SimplifyMode::Algebraic => None,
-            SimplifyMode::Exact => Some(simplify_slim_block(raw_block, SimplifyMode::Exact)),
-        };
-        let disp_block: &SlimBlock = match opts.simplify {
-            SimplifyMode::None => raw_block.as_ref(),
-            SimplifyMode::Algebraic => &alg_block,
-            SimplifyMode::Exact => disp_owned.as_ref().unwrap_or(&alg_block),
-        };
+        let disp_block = display_block(raw_block, &alg_block, opts.simplify);
 
         let raw_expr_nodes = block_expr_node_count(raw_block);
         let simplified_expr_nodes = block_expr_node_count(&alg_block);
@@ -1085,8 +1072,15 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
             entry.2.push(idx);
         }
 
-        append_joined_block_infix(&mut full_formula, idx, n_blocks, model_op, disp_block, opts);
-        append_joined_block_latex(&mut full_latex, idx, n_blocks, model_op, disp_block, opts);
+        append_joined_block_infix(
+            &mut full_formula,
+            idx,
+            n_blocks,
+            model_op,
+            &disp_block,
+            opts,
+        );
+        append_joined_block_latex(&mut full_latex, idx, n_blocks, model_op, &disp_block, opts);
 
         block_exps.push(BlockExplanation {
             index: idx,
@@ -1098,37 +1092,39 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
             simplified_expr_nodes,
             is_degenerate: is_block_degenerate(raw_block, &alg_block),
             features: block_feat_indices,
-            formula: format_block_standalone_infix(disp_block, opts),
-            latex: format_block_standalone_latex(disp_block, opts),
-            inner_formulas: format_block_inner_formulas(disp_block, opts),
+            formula: format_block_standalone_infix(&disp_block, opts),
+            latex: format_block_standalone_latex(&disp_block, opts),
+            inner_formulas: format_block_inner_formulas(&disp_block, opts),
             contribution: None,
         });
     }
 
     let unique_features: Vec<usize> = feature_acc.keys().copied().collect();
-    let grand_total_features: usize = feature_acc
-        .values()
-        .fold(0usize, |acc, (b, d, _)| acc.saturating_add(*b).saturating_add(*d));
+    let grand_total_features: usize = feature_acc.values().fold(0usize, |acc, (b, d, _)| {
+        acc.saturating_add(*b).saturating_add(*d)
+    });
 
     let mut features: Vec<FeatureUsage> = feature_acc
         .into_iter()
-        .map(|(feature_index, (base_count, delta_count, blocks_present))| {
-            let total_count = base_count.saturating_add(delta_count);
-            let usage_share = if grand_total_features == 0 {
-                0.0
-            } else {
-                (total_count as f64) / (grand_total_features as f64)
-            };
-            FeatureUsage {
-                feature_index,
-                feature_name: feature_name(feature_index, opts).into_owned(),
-                base_count,
-                delta_count,
-                total_count,
-                blocks_present,
-                usage_share,
-            }
-        })
+        .map(
+            |(feature_index, (base_count, delta_count, blocks_present))| {
+                let total_count = base_count.saturating_add(delta_count);
+                let usage_share = if grand_total_features == 0 {
+                    0.0
+                } else {
+                    (total_count as f64) / (grand_total_features as f64)
+                };
+                FeatureUsage {
+                    feature_index,
+                    feature_name: feature_name(feature_index, opts).into_owned(),
+                    base_count,
+                    delta_count,
+                    total_count,
+                    blocks_present,
+                    usage_share,
+                }
+            },
+        )
         .collect();
 
     features.sort_by(|a, b| {
@@ -1231,9 +1227,16 @@ pub fn explain_slim_on_data(
     let mut cum_fitnesses = Vec::with_capacity(n_blocks);
     let mut step_rms = Vec::with_capacity(n_blocks);
     let mut prev_pred: Option<Vec<f64>> = None;
+    // Running unclamped left fold: the same operation order as `aggregate_slim_semantics` on
+    // each prefix, so every `y_hat` is bit-identical, at O(B * N) instead of O(B^2 * N).
+    let mut prefix_acc = refs[0].to_vec();
 
-    for k in 0..n_blocks {
-        let y_hat = aggregate_slim_semantics(&refs[..=k], operator);
+    for (k, &block_sem) in refs.iter().enumerate() {
+        if k > 0 {
+            accumulate_slice_in_place(&mut prefix_acc, block_sem, operator);
+        }
+        let mut y_hat = prefix_acc.clone();
+        clamp_slice_in_place(&mut y_hat, CLAMP_MIN, CLAMP_MAX);
         let fit = evaluate_fitness(metric, y, &y_hat);
         let rms = match &prev_pred {
             None => rms_slice(&y_hat),

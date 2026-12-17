@@ -191,7 +191,13 @@ fn save_slim_model_writes_all_five_artifacts_and_roundtrips() {
     let test_exp = explain_slim_on_data(&elite, &x_test, &y_test, &metric, true, &opts).unwrap();
 
     let paths = exp
-        .save_slim_model("synth_slim", &elite, Some(&train_exp), Some(&test_exp), &opts)
+        .save_slim_model(
+            "synth_slim",
+            &elite,
+            Some(&train_exp),
+            Some(&test_exp),
+            &opts,
+        )
         .unwrap();
 
     assert!(paths.model_json.is_file());
@@ -203,7 +209,10 @@ fn save_slim_model_writes_all_five_artifacts_and_roundtrips() {
     assert!(test_json_path.is_file());
 
     let reloaded = SlimIndividual::load_from_file(&paths.model_json).unwrap();
-    assert_eq!(reloaded.predict(&x_test).unwrap(), elite.predict(&x_test).unwrap());
+    assert_eq!(
+        reloaded.predict(&x_test).unwrap(),
+        elite.predict(&x_test).unwrap()
+    );
 
     let tree_txt = fs::read_to_string(&paths.tree_txt).unwrap();
     assert!(tree_txt.contains("SLIM-GSGP Model"));
@@ -281,8 +290,20 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
         total_generations: 4,
         events: vec![
             make_event(0, 1, vec![Arc::clone(&base)], 9.0, None),
-            make_event(1, 2, vec![Arc::clone(&base), Arc::clone(&delta1)], 7.0, None),
-            make_event(3, 1, vec![Arc::clone(&base), Arc::clone(&delta2)], 4.5, None),
+            make_event(
+                1,
+                2,
+                vec![Arc::clone(&base), Arc::clone(&delta1)],
+                7.0,
+                None,
+            ),
+            make_event(
+                3,
+                1,
+                vec![Arc::clone(&base), Arc::clone(&delta2)],
+                4.5,
+                None,
+            ),
         ],
     };
 
@@ -320,8 +341,8 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
     assert_eq!(r2[9], "");
     assert_eq!(r2[14], "1");
 
-    let summary = MetricsSummary::from_trajectories(&trajectories, "rmse", Some(12.0), Some(11.5))
-        .unwrap();
+    let summary =
+        MetricsSummary::from_trajectories(&trajectories, "rmse", Some(12.0), Some(11.5)).unwrap();
     assert_eq!(summary.runs.len(), 2);
     assert_eq!(summary.runs[0].inflate_count, 1);
     assert_eq!(summary.runs[0].deflate_count, 1);
@@ -391,9 +412,18 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
             config: BTreeMap::from([("n_iter".to_string(), json!(5))]),
         },
     );
-    manifest.artifacts.stn.push(exp.relative_path(&stn_paths.graph_json));
-    manifest.artifacts.metrics.push(exp.relative_path(&conv_csv));
-    manifest.artifacts.metrics.push(exp.relative_path(&summary_json));
+    manifest
+        .artifacts
+        .stn
+        .push(exp.relative_path(&stn_paths.graph_json));
+    manifest
+        .artifacts
+        .metrics
+        .push(exp.relative_path(&conv_csv));
+    manifest
+        .artifacts
+        .metrics
+        .push(exp.relative_path(&summary_json));
 
     let manifest_path = exp.save_manifest(&manifest).unwrap();
     let loaded_manifest: ExperimentManifest =
@@ -456,7 +486,8 @@ fn invalid_artifact_names_are_rejected_across_all_save_methods() {
     let mut builder = StnBuilder::new(LocationMode::Genotype);
     builder.add_trajectory(&traj).unwrap();
     let graph = builder.build().unwrap();
-    let summary = MetricsSummary::from_trajectories(&[traj.clone()], "rmse", None, None).unwrap();
+    let summary =
+        MetricsSummary::from_trajectories(std::slice::from_ref(&traj), "rmse", None, None).unwrap();
     let opts = FormatOptions::default();
 
     for bad_name in ["", "../escape", "a/b", "a\\b"] {
@@ -483,7 +514,7 @@ fn invalid_artifact_names_are_rejected_across_all_save_methods() {
         );
         assert!(
             matches!(
-                exp.save_trajectories_csv(bad_name, &[traj.clone()]),
+                exp.save_trajectories_csv(bad_name, std::slice::from_ref(&traj)),
                 Err(SlimError::InvalidInput(_))
             ),
             "save_trajectories_csv accepted '{bad_name}'"

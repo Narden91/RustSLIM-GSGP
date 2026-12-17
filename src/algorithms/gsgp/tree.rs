@@ -285,6 +285,12 @@ impl GsgpTree {
     }
 
     /// Evaluates the reconstructed GSGP DAG on feature matrix `x` using dense memoized traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::PredictionUnavailable`] if the tree was built without
+    /// reconstruction, or [`SlimError::ShapeMismatch`] / [`SlimError::InvalidInput`] if `x` has
+    /// the wrong number of columns.
     pub fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
         let mut scratch = EvalScratch::new();
         self.predict_with_scratch(x, &mut scratch)
@@ -307,8 +313,11 @@ impl GsgpTree {
 
     /// Evaluates cached training or testing semantics against `y` and stores the fitness.
     ///
+    /// # Errors
+    ///
     /// Returns [`SlimError::PredictionUnavailable`] if cached semantics are absent (for example,
-    /// after deserializing a saved model where cached semantics are skipped).
+    /// after deserializing a saved model where cached semantics are skipped), or
+    /// [`SlimError::ShapeMismatch`] if `y` and the cached semantics differ in length.
     pub fn evaluate(&mut self, metric: &FitnessMetric, y: &[f64], testing: bool) -> Result<f64> {
         let sem: &[f64] = if testing {
             self.test_semantics
@@ -349,11 +358,21 @@ impl GsgpTree {
     }
 
     /// Serializes the tree (flattening its shared DAG to a linear indexed table) atomically as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::Serialization`] on JSON encoding failure or [`SlimError::Io`] on
+    /// filesystem errors.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         save_json_atomic(path, self)
     }
 
     /// Loads a previously saved [`GsgpTree`] from JSON, reconstructing its shared DAG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::Io`] if the file cannot be read, or [`SlimError::Serialization`] if
+    /// the JSON is malformed or describes an invalid DAG.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         load_json(path)
     }
@@ -596,13 +615,7 @@ fn compute_dag_size(root: &Arc<GsgpNode>) -> (usize, usize) {
                 let (r1_depth, r1_nodes) = r1.depth_and_node_count();
                 let (r2_depth, r2_nodes) = r2.depth_and_node_count();
                 two_tree_mutation_size(
-                    sizes[p].0,
-                    sizes[p].1,
-                    r1_nodes,
-                    r1_depth,
-                    r2_nodes,
-                    r2_depth,
-                    *product,
+                    sizes[p].0, sizes[p].1, r1_nodes, r1_depth, r2_nodes, r2_depth, *product,
                 )
             }
             (GsgpNode::MutationOneTree { r1, product, .. }, DagParents::One(p)) => {
@@ -619,9 +632,7 @@ fn compute_dag_size(root: &Arc<GsgpNode>) -> (usize, usize) {
 
 #[inline]
 fn pop_or_alloc(recycled: &mut Vec<Vec<f64>>, n_rows: usize) -> Vec<f64> {
-    recycled
-        .pop()
-        .unwrap_or_else(|| Vec::with_capacity(n_rows))
+    recycled.pop().unwrap_or_else(|| Vec::with_capacity(n_rows))
 }
 
 #[inline]
@@ -1013,8 +1024,15 @@ mod tests {
 
         // Debug and PartialEq must finish in O(|DAG|) without exponential expansion.
         let dbg = format!("{tree:?}");
-        assert!(dbg.contains("dag_nodes: 81"), "unexpected Debug output: {dbg}");
-        assert!(dbg.len() < 2_000, "Debug output unexpectedly large: {}", dbg.len());
+        assert!(
+            dbg.contains("dag_nodes: 81"),
+            "unexpected Debug output: {dbg}"
+        );
+        assert!(
+            dbg.len() < 2_000,
+            "Debug output unexpectedly large: {}",
+            dbg.len()
+        );
 
         // sigmoid(0.0) == 0.5 => exact average of x0 and x1 at every layer.
         let root = tree.structure.as_ref().unwrap();
@@ -1028,7 +1046,11 @@ mod tests {
         );
 
         let json = serde_json::to_string(&tree).unwrap();
-        assert!(json.len() < 20_000, "DAG JSON unexpectedly large: {}", json.len());
+        assert!(
+            json.len() < 20_000,
+            "DAG JSON unexpectedly large: {}",
+            json.len()
+        );
         let restored: GsgpTree = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.dag_node_count(), 81);
         assert_eq!(restored, tree);

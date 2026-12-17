@@ -139,10 +139,13 @@ pub struct StnNode {
     /// Sorted set of group labels whose runs visited this location.
     pub groups: BTreeSet<String>,
     /// Best finite training fitness observed at this location (`NaN` if none were finite).
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub best_train_fitness: f64,
     /// Best finite test fitness observed at this location, if any run recorded test fitness.
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub best_test_fitness: Option<f64>,
     /// Visit-weighted mean finite training fitness across visits (`NaN` if none were finite).
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub mean_train_fitness: f64,
     /// Visit-weighted mean block count (`size`) across visits to this location.
     pub mean_size: f64,
@@ -178,6 +181,7 @@ pub struct StnEdge {
     /// Most frequent fitness [`EdgeDirection`] observed along this edge.
     pub dominant_direction: EdgeDirection,
     /// Mean finite training fitness change (`target - source`) across traversals of this edge.
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub mean_fitness_delta: f64,
 }
 
@@ -202,8 +206,10 @@ pub struct RunStnSummary {
     /// Number of emitted STN transitions before this run first reached a global best node, if reached.
     pub path_length_to_best: Option<usize>,
     /// Final recorded elite training fitness.
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub final_train_fitness: f64,
     /// Final recorded elite test fitness, if evaluated.
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub final_test_fitness: Option<f64>,
     /// Final recorded elite block count (`size`).
     pub final_size: usize,
@@ -225,6 +231,7 @@ pub struct StnMetrics {
     /// Number of nodes marked [`StnNode::is_shared`].
     pub n_shared: usize,
     /// Global best finite training fitness across all nodes (`NaN` if none were finite).
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub best_fitness: f64,
     /// Sum of `in_degree` across all nodes marked [`StnNode::is_best`].
     pub best_in_degree: usize,
@@ -445,7 +452,11 @@ impl StnBuilder {
             node.nodes_count_sum += event.nodes_count as f64 * wf;
             node.depth_sum += event.depth as f64 * wf;
             if event.train_fitness.is_finite() {
-                update_best(&mut node.best_train_fitness, event.train_fitness, minimization);
+                update_best(
+                    &mut node.best_train_fitness,
+                    event.train_fitness,
+                    minimization,
+                );
                 node.finite_fit_sum += event.train_fitness * wf;
                 node.finite_fit_weight = node.finite_fit_weight.saturating_add(w);
             }
@@ -470,8 +481,11 @@ impl StnBuilder {
                 edge.weight = edge.weight.saturating_add(1);
                 edge.groups.insert(traj.group.clone());
                 edge.transition_counts.increment(kind);
-                match classify_direction(prev_event.train_fitness, event.train_fitness, minimization)
-                {
+                match classify_direction(
+                    prev_event.train_fitness,
+                    event.train_fitness,
+                    minimization,
+                ) {
                     EdgeDirection::Improving => edge.improving = edge.improving.saturating_add(1),
                     EdgeDirection::Neutral => edge.neutral = edge.neutral.saturating_add(1),
                     EdgeDirection::Worsening => edge.worsening = edge.worsening.saturating_add(1),

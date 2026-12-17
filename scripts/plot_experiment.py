@@ -168,13 +168,15 @@ def paired_wilcoxon(a: Sequence[float], b: Sequence[float]) -> tuple[float, floa
 
 def fmt_p(p: float) -> str:
     if p < 1e-3:
-        return re.sub(r"e([+-])0+(\d)", r"e\1\2", f"{p:.1e}")
+        mant, exp = f"{p:.1e}".split("e")
+        # Mathtext exponent: Arial has no superscript minus glyph.
+        return f"{mant}$\\times 10^{{{int(exp)}}}$"
     return f"{p:.3f}" if p < 0.01 else f"{p:.2f}"
 
 
 def short_group_label(group: str) -> str:
     m = re.search(r"p_inflate\s*=\s*([0-9.]+)", group)
-    return f"p_inflate = {m.group(1)}" if m else group
+    return f"P(inflate) = {m.group(1)}" if m else group
 
 
 def _block_formula_lines(block: dict[str, Any]) -> list[str]:
@@ -407,7 +409,7 @@ def plot_explainability(
     ax_b1.axvline(0.5, color="#C8CFD6", lw=0.75, ls="--", zorder=1)
     if mean_test is not None:
         ax_b1.axhline(mean_test, color="#666C73", lw=1.0, ls=":", zorder=1.5)
-        ax_b1.text(xs[-1] + 0.25, mean_test + (max(test_cum) - min(test_cum)) * 0.045, f"Predict train mean: {mean_test:.2f}{usfx}",
+        ax_b1.text(xs[-1] + 0.25, mean_test + (max(test_cum) - min(test_cum)) * 0.045, f"Predicting the training mean: {mean_test:.2f}{usfx}",
                    fontsize=6.1, style="italic", color=MUTED, ha="right", va="bottom")
 
     ax_b1.plot(xs, test_cum, color=strokes[0], lw=1.55, ls="-", marker="o", ms=4.5, mfc=colors[0], mec="#222222", mew=0.55, label=f"Held-out Test {mlbl} (n = {n_test})", zorder=4)
@@ -507,7 +509,7 @@ def plot_genotype_stn(
     fig = plt.figure(figsize=figsize(venue, column, aspect=0.81), constrained_layout=False)
     _fig_header(fig, title, subtitle)
     leg_items = [("o", 5.2, colors[0], 0.6, short0), ("o", 5.2, colors[3], 0.6, short1), ("o", 5.2, colors[2], 0.6, "Shared (both)"),
-                 ("s", 5.0, "white", 0.8, "Start"), ("^", 5.5, "white", 0.8, "End"), ("*", 7.2, "white", 0.8, "Global Best"), ("o", 4.2, "white", 0.8, "Standard")]
+                 ("s", 5.0, "white", 0.8, "Start"), ("^", 5.5, "white", 0.8, "End"), ("*", 7.2, "white", 0.8, "Best model"), ("o", 4.2, "white", 0.8, "Other")]
     fig.legend(handles=[Line2D([0], [0], marker=m, ls="none", ms=ms, mfc=fc, mec="#1A1A1A", mew=ew, label=lb) for m, ms, fc, ew, lb in leg_items],
                loc="upper center", bbox_to_anchor=(0.5, 0.916), ncol=7, frameon=True, facecolor="#FAFBFC", edgecolor=RULE,
                columnspacing=1.0, handletextpad=0.35, borderpad=0.42, fontsize=6.1)
@@ -516,7 +518,7 @@ def plot_genotype_stn(
     gs_b = fig.add_gridspec(3, 1, hspace=0.50, left=0.715, right=0.985, top=0.780, bottom=0.095)
     ax_b = [fig.add_subplot(gs_b[i]) for i in range(3)]
     mode_lbl = str(graph.get("mode", "Genotype"))
-    _panel_head(fig, 0.012, 0.828, "a", f"{'Exact Genotype STN' if mode_lbl == 'Genotype' else mode_lbl + ' STN'} ({metrics['n_nodes']:,} nodes, {metrics['n_edges']:,} edges, {metrics['n_shared']:,} shared)")
+    _panel_head(fig, 0.012, 0.828, "a", f"{'Genotype network' if mode_lbl == 'Genotype' else mode_lbl + ' network'} ({metrics['n_nodes']:,} nodes, {metrics['n_edges']:,} edges, {metrics['n_shared']:,} shared)")
 
     nodes, edges = graph["nodes"], graph["edges"]
     coords, node_col = {}, {}
@@ -546,12 +548,12 @@ def plot_genotype_stn(
     y_pad, step_x = (y_max - y_min) * 0.11, (10 if x_max >= 25 else 5)
     ax_a.set(xlim=(-1.8, x_max + max(3.5, x_max * 0.05)),
              ylim=(y_max + y_pad, max(0.0, y_min - y_pad * 1.15)) if graph.get("minimization", True) else (y_min - y_pad, y_max + y_pad),
-             xlabel="Model size (blocks; ±0.24 regime offset)", ylabel=f"Train RMSE ({unit}, ↑ better)" if unit else "Train RMSE (↑ better)")
+             xlabel="Model size (blocks; groups shifted ±0.24)", ylabel=f"Train RMSE ({unit}, ↑ better)" if unit else "Train RMSE (↑ better)")
     ax_a.set_xticks([1] + list(range(step_x, int(math.ceil(x_max / step_x) * step_x) + 1, step_x)))
 
     if train_base is not None:
         ax_a.axhline(train_base, color="#666C73", lw=1.0, ls="--", zorder=1.5)
-        ax_a.text(x_max + 2.0, train_base - (y_max - y_min) * 0.018, f"Predict train mean: {train_base:.2f}", fontsize=6.0, style="italic", color=MUTED, ha="right", va="bottom")
+        ax_a.text(x_max + 2.0, train_base - (y_max - y_min) * 0.018, f"Predicting the training mean: {train_base:.2f}", fontsize=6.0, style="italic", color=MUTED, ha="right", va="bottom")
 
     best_nodes = [n for n in nodes if n["is_best"]]
     if best_nodes:
@@ -561,7 +563,7 @@ def plot_genotype_stn(
         b_det = f"{round(bn['mean_size'])} blocks · Train {bn['best_train_fitness']:.2f}" + (f" · Test {btest:.2f}" if btest is not None else "")
         tx = max(12.0, bx - x_max * 0.32) if bx > x_max * 0.4 else bx + x_max * 0.25
         ty = by - (y_max - y_min) * (0.055 if graph.get("minimization", True) else -0.055)
-        ax_a.annotate(math_safe(f"Global Best ★ ({bgrp})\n{b_det}"), xy=(bx, by), xytext=(tx, ty), fontsize=5.9, fontweight="bold", color=INK,
+        ax_a.annotate(math_safe(f"Best model ★ ({bgrp})\n{b_det}"), xy=(bx, by), xytext=(tx, ty), fontsize=5.9, fontweight="bold", color=INK,
                       ha="center", va="center", bbox=dict(boxstyle="round,pad=0.32", facecolor="white", edgecolor=node_col[bn["id"]], lw=0.9),
                       arrowprops=dict(arrowstyle="->", color="#222222", lw=0.85, shrinkA=2, shrinkB=6), zorder=7)
 
@@ -581,8 +583,8 @@ def plot_genotype_stn(
     n_imp = sum(1 for e in edges if e.get("dominant_direction") == "Improving")
     n_wors = sum(1 for e in edges if e.get("dominant_direction") == "Worsening")
     n_sh_start = sum(1 for n in nodes if n["is_start"] and n["is_shared"])
-    note = math_safe(f"elitism = {'true' if cfg.get('elitism', True) else 'false'}: {n_imp:,}/{metrics['n_edges']:,} improving edges ({n_wors:,} worsening)\n"
-                     f"{n_sh_start} shared gen-0 starts at M = 1 · node area ∝ √visits")
+    note = math_safe(f"Elitism {'on' if cfg.get('elitism', True) else 'off'}: {n_imp:,} of {metrics['n_edges']:,} edges improve ({n_wors:,} worsen)\n"
+                     f"{n_sh_start} shared generation-0 starts at size 1 · node area ∝ √visits")
     ax_a.text(0.975, 0.035, note, transform=ax_a.transAxes, fontsize=5.45, color=MUTED, ha="right", va="bottom",
               bbox=dict(boxstyle="round,pad=0.34", facecolor="#FAFBFC", edgecolor=RULE, lw=0.6), zorder=7)
 
@@ -591,7 +593,7 @@ def plot_genotype_stn(
     for idx, (ptitle, ylabel, v0, v1, pval, base) in enumerate([
         ("Deflate transitions (%)", "Share (%)", defl0, defl1, p_d, None),
         ("Final model size (blocks)", "Blocks", sz0, sz1, p_s, None),
-        ("Held-out Test RMSE", unit or "RMSE", tst0, tst1, p_t, test_base),
+        ("Test RMSE", unit or "RMSE", tst0, tst1, p_t, test_base),
     ]):
         ax = ax_b[idx]
         ax.set_title(ptitle, fontsize=6.9, fontweight="bold", loc="left", pad=3.5)
@@ -609,8 +611,8 @@ def plot_genotype_stn(
         ax.set(ylim=(max(0.0, lo_v - 0.18 * span) if idx < 2 else lo_v - 0.18 * span, hi_v + 0.36 * span), xlim=(-0.48, 1.48))
         if base is not None:
             ax.axhline(base, color="#666C73", lw=0.95, ls="--", zorder=1.5)
-            ax.text(-0.42, base - 0.04 * span, f"Predict train mean: {base:.2f}", fontsize=5.6, style="italic", color=MUTED, ha="left", va="top")
-        ax.text(0.97, 0.95, f"Wilcoxon p = {fmt_p(pval)}", transform=ax.transAxes, fontsize=5.8, color=MUTED, ha="right", va="top",
+            ax.text(-0.42, base - 0.04 * span, f"Predicting the training mean: {base:.2f}", fontsize=5.6, style="italic", color=MUTED, ha="left", va="top")
+        ax.text(0.97, 0.95, f"p = {fmt_p(pval)}", transform=ax.transAxes, fontsize=5.8, color=MUTED, ha="right", va="top",
                 bbox=dict(boxstyle="round,pad=0.24", facecolor="white", edgecolor=RULE, lw=0.55, alpha=0.95), zorder=6)
         ax.set_xticks([0, 1])
         ax.set_xticklabels([] if idx < 2 else [f"{short0}\n(n = {len(v0)})", f"{short1}\n(n = {len(v1)})"], fontsize=6.1)
@@ -678,7 +680,7 @@ def plot_convergence(
         title = f"{series[0]['short']} reduces {fit_short} from {np.nanmedian(series[0]['fit'][:, 0]):.2f} to {np.nanmedian(series[0]['fit'][:, -1]):.2f} over {max_gen} generations ({np.nanmedian(series[0]['size'][:, -1]):.0f} blocks)"
 
     n_str = str(series[0]["n_seeds"]) if len({s["n_seeds"] for s in series}) == 1 else "/".join(str(s["n_seeds"]) for s in series)
-    subtitle = f"{display_ds} ({meta.get('split', '70/30')}, n = {n_str} seeds per regime, 0–{max_gen} generations) · Bold = median (solid vs dashed), band = IQR (25th–75th), faint = individual seeds"
+    subtitle = f"{display_ds} ({meta.get('split', '70/30')}, n = {n_str} seeds per group, 0–{max_gen} generations) · Bold = median (solid vs dashed), band = IQR (25th–75th), faint = individual seeds"
 
     fig = plt.figure(figsize=figsize(venue, column, aspect=0.45), constrained_layout=False)
     _fig_header(fig, title, subtitle, y_title=0.975, y_sub=0.905, fs_t=8.4, fs_s=6.0)
@@ -714,7 +716,7 @@ def plot_convergence(
         ax.set_xticks(xticks)
         ax.spines["bottom"].set_bounds(0.0, float(max_gen))
         if ref is not None:
-            ax.text(max_gen * 0.99, ref + 0.025 * span, f"Predict train mean: {ref:.2f}", fontsize=5.8, style="italic", color=MUTED, ha="right", va="bottom")
+            ax.text(max_gen * 0.99, ref + 0.025 * span, f"Predicting the training mean: {ref:.2f}", fontsize=5.8, style="italic", color=MUTED, ha="right", va="bottom")
         for (_, lbl, col), ny in zip(ends, _nudge_positions([e[0] for e in ends], 0.16 * span, lo_y, hi_y + 0.06 * span)):
             ax.text(max_gen + max_gen * 0.03, ny, lbl, fontsize=5.8, fontweight="bold", color=col, ha="left", va="center")
 
@@ -778,7 +780,7 @@ def write_captions_md(
                 f"**Draft caption.** **{info['title']}.** Exact Genotype Search Trajectory Network (STN) and paired per-seed comparison "
                 f"on {info['dataset']} ({info['split']} split, n_train = {info['n_train']}, n_test = {info['n_test']}, n = {info['n_paired']} paired seeds). "
                 f"**a**, Merged Genotype STN ({info['n_nodes']:,} nodes, {info['n_edges']:,} directed edges, {info['n_shared']:,} shared nodes, "
-                f"{info['n_shared_starts']} shared generation-0 starts at M = 1); node area scales with √visits, color encodes regime, "
+                f"{info['n_shared_starts']} shared generation-0 starts at M = 1); node area scales with √visits, color encodes group,"
                 f"and shape encodes Ochoa role (square = Start, triangle = End, star = Global Best, circle = Standard). "
                 f"**b**, Per-seed distributions (points with median and 25th–75th IQR boxes; diagonal hatch on {g1} for greyscale legibility) "
                 f"compared with two-sided paired Wilcoxon signed-rank tests (`zero_method=\"zsplit\"`): deflate share {d0:.1f}% vs {d1:.1f}% ({_w_note(sd, pd, td)}), "

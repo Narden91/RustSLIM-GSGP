@@ -387,7 +387,9 @@ mod tests {
 
         let mut uncached_1t = GpPopulation::new(gen0_inds.clone());
         let mut uncached_4t = GpPopulation::new(gen0_inds.clone());
-        uncached_1t.evaluate_with_pool(&metric, &x, &y, None).unwrap();
+        uncached_1t
+            .evaluate_with_pool(&metric, &x, &y, None)
+            .unwrap();
         uncached_4t
             .evaluate_with_pool(&metric, &x, &y, pool4.as_deref())
             .unwrap();
@@ -477,10 +479,7 @@ mod tests {
             eval_calls_4t.load(Ordering::Relaxed) - calls_before_disabled_4t,
             2
         );
-        assert_eq!(
-            disabled_1t.fit[0].to_bits(),
-            disabled_4t.fit[0].to_bits()
-        );
+        assert_eq!(disabled_1t.fit[0].to_bits(), disabled_4t.fit[0].to_bits());
         assert_eq!(disabled_1t.fit[0].to_bits(), uncached_1t.fit[0].to_bits());
 
         for i in 0..cached_1t.len() {
@@ -488,8 +487,14 @@ mod tests {
             assert_eq!(uncached_4t.fit[i].to_bits(), ref_bits);
             assert_eq!(cached_1t.fit[i].to_bits(), ref_bits);
             assert_eq!(cached_4t.fit[i].to_bits(), ref_bits);
-            assert_eq!(cached_1t.individuals[i].fitness.unwrap().to_bits(), ref_bits);
-            assert_eq!(cached_4t.individuals[i].fitness.unwrap().to_bits(), ref_bits);
+            assert_eq!(
+                cached_1t.individuals[i].fitness.unwrap().to_bits(),
+                ref_bits
+            );
+            assert_eq!(
+                cached_4t.individuals[i].fitness.unwrap().to_bits(),
+                ref_bits
+            );
         }
 
         // Gen 1: surviving elite, two cached exprs, one novel small expr, and the uncached bloated expr.

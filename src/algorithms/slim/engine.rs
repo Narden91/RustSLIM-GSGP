@@ -173,12 +173,8 @@ fn plan_deflate<R: Rng>(
     rng: &mut R,
 ) -> OffspringPlan {
     let cfg = ctx.config;
-    let p_idx = tournament_select_index(
-        &population.fit,
-        cfg.tournament_size,
-        cfg.minimization,
-        rng,
-    );
+    let p_idx =
+        tournament_select_index(&population.fit, cfg.tournament_size, cfg.minimization, rng);
     let parent = &population.individuals[p_idx];
     if parent.size == 1 {
         if cfg.copy_parent {
@@ -201,12 +197,8 @@ fn plan_inflate<R: Rng>(
     rng: &mut R,
 ) -> OffspringPlan {
     let cfg = ctx.config;
-    let p_idx = tournament_select_index(
-        &population.fit,
-        cfg.tournament_size,
-        cfg.minimization,
-        rng,
-    );
+    let p_idx =
+        tournament_select_index(&population.fit, cfg.tournament_size, cfg.minimization, rng);
     let parent = &population.individuals[p_idx];
     let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
 
@@ -238,6 +230,9 @@ fn plan_offspring<R: Rng>(
     }
 }
 
+/// A random tree and its training semantics, ready for insertion into the semantics cache.
+type CacheEntry = (ExprNode, Arc<Vec<f64>>);
+
 /// Resolves a cached semantic vector or evaluates `tree` and emits a new cache entry.
 fn resolve_cached_tree(
     tree: &ExprNode,
@@ -245,7 +240,7 @@ fn resolve_cached_tree(
     logistic: bool,
     x_train: &Matrix,
     scratch: &mut EvalScratch,
-) -> Result<(Arc<Vec<f64>>, Option<(ExprNode, Arc<Vec<f64>>)>)> {
+) -> Result<(Arc<Vec<f64>>, Option<CacheEntry>)> {
     if let Some(sem) = cached {
         return Ok((sem, None));
     }
@@ -277,9 +272,7 @@ fn eval_train_delta_block(
         } => {
             if !cache_has_room {
                 let sem = match (cached_t1, cached_t2) {
-                    (Some(s1), Some(s2)) => {
-                        two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator)
-                    }
+                    (Some(s1), Some(s2)) => two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator),
                     (Some(s1), None) => {
                         let mut sig2 = tree2.eval_logistic_with_scratch(x_train, scratch)?;
                         combine_two_sigs_rhs_mut(&s1, &mut sig2, *ms, *operator);
@@ -296,13 +289,12 @@ fn eval_train_delta_block(
             }
 
             let (s1, u1) = resolve_cached_tree(tree1, cached_t1, true, x_train, scratch)?;
-            let (s2, u2) = if cached_t2.is_none()
-                && ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2)
-            {
-                (Arc::clone(&s1), None)
-            } else {
-                resolve_cached_tree(tree2, cached_t2, true, x_train, scratch)?
-            };
+            let (s2, u2) =
+                if cached_t2.is_none() && ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2) {
+                    (Arc::clone(&s1), None)
+                } else {
+                    resolve_cached_tree(tree2, cached_t2, true, x_train, scratch)?
+                };
             let sem = two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator);
             let update = match (u1, u2) {
                 (None, None) => CacheUpdate::None,
@@ -396,9 +388,7 @@ where
             .iter()
             .map(|&i| population.individuals[i].clone())
             .collect();
-        let best_ref = elites
-            .first()
-            .unwrap_or(&population.individuals[best_idx]);
+        let best_ref = elites.first().unwrap_or(&population.individuals[best_idx]);
         let test_fit = eval_elite_test_fitness(ctx, best_ref, &mut out.test_scratch)?;
         let fit = best_ref.fitness.unwrap_or(f64::NAN);
         let nodes = best_ref.nodes_count;
@@ -423,7 +413,13 @@ where
         report,
         &population.fit,
         |_| population.semantic_diversity_with_pool(ctx.pool),
-        || population.individuals.iter().map(|i| i.nodes_count).collect(),
+        || {
+            population
+                .individuals
+                .iter()
+                .map(|i| i.nodes_count)
+                .collect()
+        },
     )?;
 
     let best_ref = final_elite
@@ -446,7 +442,13 @@ fn initialize_generation_zero<R: Rng>(
 ) -> Result<(SlimPopulation, f64)> {
     let cfg = ctx.config;
     let start = Instant::now();
-    let init_trees = initialize_trees(cfg.initializer, cfg.pop_size, cfg.init_depth, &ctx.spec, rng);
+    let init_trees = initialize_trees(
+        cfg.initializer,
+        cfg.pop_size,
+        cfg.init_depth,
+        &ctx.spec,
+        rng,
+    );
     let population = SlimPopulation::initialize_and_evaluate(
         init_trees,
         (ctx.x_train, ctx.y_train),
@@ -659,8 +661,13 @@ where
 
     let (mut population, gen0_timing) =
         initialize_generation_zero(&ctx, &mut evo.scratch_pool, &mut rng)?;
-    let (mut elites, mut final_elite) =
-        finalize_generation(&ctx, &population, (0, gen0_timing), &mut out, &mut on_generation)?;
+    let (mut elites, mut final_elite) = finalize_generation(
+        &ctx,
+        &population,
+        (0, gen0_timing),
+        &mut out,
+        &mut on_generation,
+    )?;
 
     for generation in 1..=config.n_iter {
         let (next_pop, gen_timing) =
@@ -817,7 +824,11 @@ mod tests {
         };
         let mut rng = ChaCha8Rng::seed_from_u64(19);
 
-        let base_expr = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let base_expr = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
         let cfg = SlimConfig {
             slim_version: SlimVersion::MulAbs,
             init_depth: 3,
@@ -842,7 +853,10 @@ mod tests {
             .unwrap();
         assert_eq!(p1.size, 2);
         assert_eq!(p1.nodes_collection.len(), 2);
-        assert_eq!(p1.nodes_count, p1.nodes_collection.iter().sum::<usize>() + 1);
+        assert_eq!(
+            p1.nodes_count,
+            p1.nodes_collection.iter().sum::<usize>() + 1
+        );
         assert_eq!(
             p1.predict(&x_train).unwrap(),
             p1.aggregated_train_semantics().unwrap()
@@ -934,33 +948,60 @@ mod tests {
 
             let mut no_recon_cfg = base_cfg.clone();
             no_recon_cfg.reconstruct = false;
-            let no_recon_1t =
-                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &no_recon_cfg).unwrap();
+            let no_recon_1t = slim(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &no_recon_cfg,
+            )
+            .unwrap();
 
             // Active CSV logging triggers per-generation elite test evaluation via predict();
             // verify it matches lazy final evaluation bit-for-bit and writes settings with algo/verbose.
-            let tag = version.as_str().replace('*', "_mul_").replace('+', "_plus_");
+            let tag = version
+                .as_str()
+                .replace('*', "_mul_")
+                .replace('+', "_plus_");
             let log_basic_path = dir.join(format!("{tag}_basic.csv"));
             let mut logged_basic_cfg = base_cfg.clone();
             logged_basic_cfg.log_path = Some(log_basic_path.clone());
             logged_basic_cfg.log_level = LogLevel::Basic;
             logged_basic_cfg.verbose = false;
-            let logged_1t =
-                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &logged_basic_cfg).unwrap();
+            let logged_1t = slim(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &logged_basic_cfg,
+            )
+            .unwrap();
 
             let log_full_1t_path = dir.join(format!("{tag}_full_1t.csv"));
             let log_full_4t_path = dir.join(format!("{tag}_full_4t.csv"));
             let mut full_1t_cfg = base_cfg.clone();
             full_1t_cfg.log_path = Some(log_full_1t_path.clone());
             full_1t_cfg.log_level = LogLevel::Full;
-            let full_1t =
-                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &full_1t_cfg).unwrap();
+            let full_1t = slim(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &full_1t_cfg,
+            )
+            .unwrap();
 
             let mut full_4t_cfg = full_1t_cfg;
             full_4t_cfg.log_path = Some(log_full_4t_path.clone());
             full_4t_cfg.n_jobs = 4;
-            let full_4t =
-                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &full_4t_cfg).unwrap();
+            let full_4t = slim(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &full_4t_cfg,
+            )
+            .unwrap();
 
             assert_eq!(
                 recon_1t.fitness.unwrap().to_bits(),
@@ -972,7 +1013,10 @@ mod tests {
                 recon_4t.test_fitness.unwrap().to_bits(),
                 "{version}: 1t vs 4t test fitness"
             );
-            assert_eq!(recon_1t.blocks, recon_4t.blocks, "{version}: 1t vs 4t blocks");
+            assert_eq!(
+                recon_1t.blocks, recon_4t.blocks,
+                "{version}: 1t vs 4t blocks"
+            );
 
             assert_eq!(
                 recon_1t.fitness.unwrap().to_bits(),
@@ -996,7 +1040,10 @@ mod tests {
                 logged_1t.test_fitness.unwrap().to_bits(),
                 "{version}: logged per-gen vs lazy test fitness"
             );
-            assert_eq!(recon_1t.blocks, logged_1t.blocks, "{version}: logged vs unlogged blocks");
+            assert_eq!(
+                recon_1t.blocks, logged_1t.blocks,
+                "{version}: logged vs unlogged blocks"
+            );
             assert_eq!(
                 full_1t.test_fitness.unwrap().to_bits(),
                 full_4t.test_fitness.unwrap().to_bits(),
@@ -1028,7 +1075,10 @@ mod tests {
             for (l1, l4) in f1_lines.iter().zip(f4_lines.iter()) {
                 let c1: Vec<&str> = l1.split(',').collect();
                 let c4: Vec<&str> = l4.split(',').collect();
-                assert_eq!(c1[10], c4[10], "{version}: 1t vs 4t semantic diversity mismatch");
+                assert_eq!(
+                    c1[10], c4[10],
+                    "{version}: 1t vs 4t semantic diversity mismatch"
+                );
                 assert_eq!(c1[11], c4[11], "{version}: 1t vs 4t fit_std mismatch");
             }
 
@@ -1079,8 +1129,7 @@ mod tests {
                 ..SlimConfig::default()
             };
 
-            let base =
-                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &base_cfg).unwrap();
+            let base = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &base_cfg).unwrap();
 
             let mut snaps_1t = Vec::new();
             let obs_1t = slim_with_observer(
@@ -1160,10 +1209,7 @@ mod tests {
                 "elitism={elitism}: 4t test fitness"
             );
             assert_eq!(obs_4t.blocks, base.blocks);
-            assert_eq!(
-                snaps_1t, snaps_4t,
-                "elitism={elitism}: 1t vs 4t snapshots"
-            );
+            assert_eq!(snaps_1t, snaps_4t, "elitism={elitism}: 1t vs 4t snapshots");
 
             // When record_test is false (and verbose/logging off), per-gen test fitness is skipped.
             let mut no_test_snaps = Vec::new();

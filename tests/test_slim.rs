@@ -315,7 +315,11 @@ fn test_slim_all_six_versions_predict_matches_cached_semantics_and_test_fitness(
             .unwrap_or_else(|e| panic!("{version} failed: {e}"));
 
         assert_eq!(elite.version, version);
-        assert!(elite.depth <= 15, "{version} exceeded max_depth: {}", elite.depth);
+        assert!(
+            elite.depth <= 15,
+            "{version} exceeded max_depth: {}",
+            elite.depth
+        );
         assert_eq!(
             elite.nodes_count,
             elite.nodes_collection.iter().sum::<usize>() + (elite.size - 1)
@@ -427,7 +431,14 @@ fn test_slim_copy_parent_modes_and_max_depth_options() {
         seed: 29,
         ..SlimConfig::default()
     };
-    let unbounded = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_unbounded).unwrap();
+    let unbounded = slim(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &cfg_unbounded,
+    )
+    .unwrap();
     assert_eq!(unbounded.size, 13);
     assert!(unbounded.depth > 12);
     assert_vec_close(
@@ -549,15 +560,37 @@ fn test_slim_csv_logging_levels_1_to_4_and_noop() {
         log_level: LogLevel::None,
         ..fast_config()
     };
-    slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_none_level).unwrap();
+    slim(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &cfg_none_level,
+    )
+    .unwrap();
     assert!(!noop_path.exists());
     assert!(!dir.join("should_not_exist_settings.csv").exists());
 
     // 2. Levels 1..=4 produce exact column counts and settings CSV.
     let cases = [
-        (LogLevel::Basic, 11usize, "level1.csv", "level1_settings.csv"),
-        (LogLevel::Diversity, 13usize, "level2.csv", "level2_settings.csv"),
-        (LogLevel::Population, 13usize, "level3.csv", "level3_settings.csv"),
+        (
+            LogLevel::Basic,
+            11usize,
+            "level1.csv",
+            "level1_settings.csv",
+        ),
+        (
+            LogLevel::Diversity,
+            13usize,
+            "level2.csv",
+            "level2_settings.csv",
+        ),
+        (
+            LogLevel::Population,
+            13usize,
+            "level3.csv",
+            "level3_settings.csv",
+        ),
         (LogLevel::Full, 15usize, "level4.csv", "level4_settings.csv"),
     ];
 
@@ -583,7 +616,11 @@ fn test_slim_csv_logging_levels_1_to_4_and_noop() {
         assert_eq!(lines.len(), cfg.n_iter + 1);
 
         let first_cols: Vec<&str> = lines[0].split(',').collect();
-        assert_eq!(first_cols.len(), expected_cols, "level {level:?} column count");
+        assert_eq!(
+            first_cols.len(),
+            expected_cols,
+            "level {level:?} column count"
+        );
         assert_eq!(first_cols[0], "SLIM*SIG1");
         let run_id = first_cols[1];
         assert_eq!(first_cols[2], "synth_reg");
@@ -596,10 +633,20 @@ fn test_slim_csv_logging_levels_1_to_4_and_noop() {
             assert!(std.is_finite() && std >= 0.0);
         }
         if matches!(level, LogLevel::Population | LogLevel::Full) {
-            let nodes_col = if level == LogLevel::Population { 10 } else { 12 };
+            let nodes_col = if level == LogLevel::Population {
+                10
+            } else {
+                12
+            };
             let fits_col = nodes_col + 1;
-            assert_eq!(first_cols[nodes_col].split_whitespace().count(), cfg.pop_size);
-            assert_eq!(first_cols[fits_col].split_whitespace().count(), cfg.pop_size);
+            assert_eq!(
+                first_cols[nodes_col].split_whitespace().count(),
+                cfg.pop_size
+            );
+            assert_eq!(
+                first_cols[fits_col].split_whitespace().count(),
+                cfg.pop_size
+            );
         }
 
         let settings_text = fs::read_to_string(&settings_path).expect("settings CSV exists");
@@ -675,15 +722,17 @@ fn test_slim_custom_binarized_rmse_and_maximization_r2() {
     };
     let r2_elite = slim(&xr_tr, &yr_tr, Some(&xr_te), Some(&yr_te), &cfg_r2).unwrap();
     let r2_preds = r2_elite.predict(&xr_te).unwrap();
-    assert!(
-        (r2_score(&yr_te, &r2_preds) - r2_elite.test_fitness.unwrap()).abs() <= 1e-10
-    );
+    assert!((r2_score(&yr_te, &r2_preds) - r2_elite.test_fitness.unwrap()).abs() <= 1e-10);
 }
 
 #[test]
 fn test_slim_initializers_and_elitism_false() {
     let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
-    for init in [InitializerKind::Rhh, InitializerKind::Grow, InitializerKind::Full] {
+    for init in [
+        InitializerKind::Rhh,
+        InitializerKind::Grow,
+        InitializerKind::Full,
+    ] {
         let cfg = SlimConfig {
             initializer: init,
             elitism: false,
@@ -729,13 +778,14 @@ fn test_slim_ppb_sanity() {
 
     let elite = slim(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
     let val_preds = elite.predict(&x_val).unwrap();
-    assert!(
-        (rmse(&y_val, &val_preds) - elite.test_fitness.unwrap()).abs() <= 1e-10
-    );
+    assert!((rmse(&y_val, &val_preds) - elite.test_fitness.unwrap()).abs() <= 1e-10);
 
     let test_preds = elite.predict(&x_test).unwrap();
     let test_rmse = rmse(&y_test, &test_preds);
-    assert!(test_rmse.is_finite() && test_rmse < 100.0, "unexpected ppb RMSE: {test_rmse}");
+    assert!(
+        test_rmse.is_finite() && test_rmse < 100.0,
+        "unexpected ppb RMSE: {test_rmse}"
+    );
 
     // Deterministic check on PPB.
     let elite2 = slim(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
@@ -932,4 +982,3 @@ fn test_slim_regressions_extreme_ms_builders_population_predict_and_settings_sch
 
     let _ = fs::remove_dir_all(&dir);
 }
-

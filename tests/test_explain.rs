@@ -263,7 +263,10 @@ fn test_expr_formatting_precedence_pdiv_latex_and_tree() {
     let div_expr = bin(FunctionOp::Divide, x0.clone(), x1.clone());
     assert_eq!(format_expr_infix(&div_expr, &unicode_opts), "x0 ⊘ x1");
     assert_eq!(format_expr_infix(&div_expr, &ascii_opts), "pdiv(x0, x1)");
-    assert_eq!(format_expr_latex(&div_expr, &unicode_opts), "x_0 \\oslash x_1");
+    assert_eq!(
+        format_expr_latex(&div_expr, &unicode_opts),
+        "x_0 \\oslash x_1"
+    );
     assert!(!format_expr_infix(&div_expr, &unicode_opts).contains('/'));
     assert!(!format_expr_infix(&div_expr, &ascii_opts).contains('/'));
     assert!(!format_expr_latex(&div_expr, &unicode_opts).contains('/'));
@@ -293,10 +296,7 @@ fn test_expr_formatting_precedence_pdiv_latex_and_tree() {
         x0.clone(),
         bin(FunctionOp::Divide, x1.clone(), x2.clone()),
     );
-    assert_eq!(
-        format_expr_infix(&mul_div, &unicode_opts),
-        "x0 · (x1 ⊘ x2)"
-    );
+    assert_eq!(format_expr_infix(&mul_div, &unicode_opts), "x0 · (x1 ⊘ x2)");
     assert_eq!(
         format_expr_infix(&mul_div, &ascii_opts),
         "x0 * pdiv(x1, x2)"
@@ -356,8 +356,16 @@ fn test_expr_formatting_precedence_pdiv_latex_and_tree() {
 
 #[test]
 fn test_all_six_slim_variants_snapshots_and_numerical_wrapper_parity() {
-    let base_expr = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(1.0));
-    let t1 = bin(FunctionOp::Divide, ExprNode::Terminal(0), ExprNode::Terminal(1));
+    let base_expr = bin(
+        FunctionOp::Add,
+        ExprNode::Terminal(0),
+        ExprNode::Constant(1.0),
+    );
+    let t1 = bin(
+        FunctionOp::Divide,
+        ExprNode::Terminal(0),
+        ExprNode::Terminal(1),
+    );
     let t2 = ExprNode::Terminal(1);
 
     let unicode_opts = FormatOptions::default();
@@ -760,14 +768,19 @@ fn test_explain_slim_on_data_exact_loo_and_cumulative_parity() {
         operator: SlimOperator::Sum,
         sigmoid: true,
     };
-    let ind_r2 = SlimIndividual::try_from_blocks(
-        SlimVersion::PlusSig1,
-        vec![base, b_helpful, b_zero_ms],
+    let ind_r2 =
+        SlimIndividual::try_from_blocks(SlimVersion::PlusSig1, vec![base, b_helpful, b_zero_ms])
+            .unwrap();
+    let r2_metric = FitnessMetric::from(FitnessKind::R2);
+    let exp_r2 = explain_slim_on_data(
+        &ind_r2,
+        &x,
+        &y,
+        &r2_metric,
+        false,
+        &FormatOptions::default(),
     )
     .unwrap();
-    let r2_metric = FitnessMetric::from(FitnessKind::R2);
-    let exp_r2 = explain_slim_on_data(&ind_r2, &x, &y, &r2_metric, false, &FormatOptions::default())
-        .unwrap();
     let c0 = exp_r2.blocks[0].contribution.as_ref().unwrap();
     let c1 = exp_r2.blocks[1].contribution.as_ref().unwrap();
     assert_eq!(
@@ -836,7 +849,10 @@ fn test_explain_slim_on_data_exact_loo_and_cumulative_parity() {
     assert_eq!(parsed.version, exp_elite.version);
     assert_eq!(parsed.formula, exp_elite.formula);
     assert_eq!(parsed.latex, exp_elite.latex);
-    assert_eq!(parsed.complexity.total_nodes, exp_elite.complexity.total_nodes);
+    assert_eq!(
+        parsed.complexity.total_nodes,
+        exp_elite.complexity.total_nodes
+    );
     assert_eq!(parsed.blocks.len(), exp_elite.blocks.len());
     assert!(
         (parsed.full_fitness.unwrap() - exp_elite.full_fitness.unwrap()).abs() <= 1e-15,
@@ -987,10 +1003,18 @@ fn test_depth_1000_linear_chain_stack_safety() {
     )
     .unwrap();
 
-    assert!(!format_slim_formula(&deep_ind, &unicode_opts).unwrap().is_empty());
-    assert!(!format_slim_latex(&deep_ind, &unicode_opts).unwrap().is_empty());
-    assert!(!format_slim_tree(&deep_ind, &unicode_opts).unwrap().is_empty());
-    assert!(!to_slim_dot(&deep_ind, &unicode_opts, true).unwrap().is_empty());
+    assert!(!format_slim_formula(&deep_ind, &unicode_opts)
+        .unwrap()
+        .is_empty());
+    assert!(!format_slim_latex(&deep_ind, &unicode_opts)
+        .unwrap()
+        .is_empty());
+    assert!(!format_slim_tree(&deep_ind, &unicode_opts)
+        .unwrap()
+        .is_empty());
+    assert!(!to_slim_dot(&deep_ind, &unicode_opts, true)
+        .unwrap()
+        .is_empty());
     let exp = explain_slim(&deep_ind, &unicode_opts).unwrap();
     assert_eq!(exp.complexity.n_blocks, 2);
 }
@@ -1006,7 +1030,11 @@ fn test_dot_adversarial_feature_name_escaping() {
     let base = bin(
         FunctionOp::Add,
         ExprNode::Terminal(0),
-        bin(FunctionOp::Divide, ExprNode::Terminal(1), ExprNode::Terminal(2)),
+        bin(
+            FunctionOp::Divide,
+            ExprNode::Terminal(1),
+            ExprNode::Terminal(2),
+        ),
     );
     let ind = SlimIndividual::try_from_blocks(
         SlimVersion::PlusSig1,
@@ -1101,8 +1129,8 @@ fn test_explain_error_handling() {
     // 3. n_features mismatch matches SlimIndividual::predict error exactly.
     let x_wrong_cols = Matrix::from_rows(&[vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
     let pred_err = ind.predict(&x_wrong_cols).unwrap_err();
-    let explain_err = explain_slim_on_data(&ind, &x_wrong_cols, &[1.0, 2.0], &metric, true, &opts)
-        .unwrap_err();
+    let explain_err =
+        explain_slim_on_data(&ind, &x_wrong_cols, &[1.0, 2.0], &metric, true, &opts).unwrap_err();
     assert_eq!(explain_err, pred_err);
 
     // 4. Out-of-bounds terminal index returns InvalidInput.

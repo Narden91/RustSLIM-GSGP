@@ -28,7 +28,10 @@ const fn dot_edge_style(kind: TransitionKind) -> &'static str {
     }
 }
 
-fn write_dot_escaped(text: &str, out: &mut String) {
+/// Appends `text` to `out` escaped for a quoted DOT string.
+///
+/// `record_label` also escapes the characters that are special in record-shaped node labels.
+pub(crate) fn write_dot_escaped(text: &str, out: &mut String, record_label: bool) {
     for ch in text.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -36,6 +39,10 @@ fn write_dot_escaped(text: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '<' | '>' | '{' | '}' | '|' if record_label => {
+                out.push('\\');
+                out.push(ch);
+            }
             _ => out.push(ch),
         }
     }
@@ -87,14 +94,14 @@ impl StnGraph {
 
         for node in &self.nodes {
             out.push_str("  \"");
-            write_dot_escaped(&node.id, &mut out);
+            write_dot_escaped(&node.id, &mut out, false);
             out.push_str("\" [label=\"");
-            write_dot_escaped(&node.label, &mut out);
+            write_dot_escaped(&node.label, &mut out, false);
             out.push_str("\\nfit=");
             write_compact_f64(node.best_train_fitness, &mut out);
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                ", v={}\", shape={}];\n",
+                ", v={}\", shape={}];",
                 node.visits,
                 dot_node_shape(node.role)
             );
@@ -102,12 +109,12 @@ impl StnGraph {
 
         for edge in &self.edges {
             out.push_str("  \"");
-            write_dot_escaped(&edge.source, &mut out);
+            write_dot_escaped(&edge.source, &mut out, false);
             out.push_str("\" -> \"");
-            write_dot_escaped(&edge.target, &mut out);
-            let _ = write!(
+            write_dot_escaped(&edge.target, &mut out, false);
+            let _ = writeln!(
                 out,
-                "\" [label=\"w={}\", style={}];\n",
+                "\" [label=\"w={}\", style={}];",
                 edge.weight,
                 dot_edge_style(edge.dominant_transition)
             );
@@ -125,7 +132,7 @@ mod tests {
     #[test]
     fn dot_escaping_handles_quotes_backslashes_and_newlines() {
         let mut buf = String::new();
-        write_dot_escaped("a\"b\\c\nd\re\tf", &mut buf);
+        write_dot_escaped("a\"b\\c\nd\re\tf", &mut buf, false);
         assert_eq!(buf, r#"a\"b\\c\nd\re\tf"#);
     }
 }

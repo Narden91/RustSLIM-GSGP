@@ -185,8 +185,16 @@ mod tests {
     fn serde_json_roundtrip_and_deep_trees() {
         let tree = bin(
             FunctionOp::Divide,
-            bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.5)),
-            bin(FunctionOp::Subtract, ExprNode::Terminal(1), ExprNode::Constant(-1.0)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(2.5),
+            ),
+            bin(
+                FunctionOp::Subtract,
+                ExprNode::Terminal(1),
+                ExprNode::Constant(-1.0),
+            ),
         );
         let json = serde_json::to_string(&tree).unwrap();
         let decoded: ExprNode = serde_json::from_str(&json).unwrap();

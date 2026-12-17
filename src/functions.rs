@@ -1,9 +1,17 @@
 //! Scalar and vectorized mathematical primitives used by GP, GSGP, and SLIM-GSGP.
 
-use crate::types::FunctionOp;
+use crate::types::{FunctionOp, CLAMP_MAX, CLAMP_MIN};
 
 /// Denominator magnitude threshold below which protected division returns `1.0`.
 pub const PROTECTED_DIV_THRESHOLD: f64 = 0.001;
+
+/// Returns `true` when protected division divides by `x2` instead of returning `1.0`.
+///
+/// A `NaN` denominator is not safe, because `NaN > threshold` is `false`.
+#[inline(always)]
+pub(crate) fn is_safe_divisor(x2: f64) -> bool {
+    x2.abs() > PROTECTED_DIV_THRESHOLD
+}
 
 /// Protected scalar division matching Python `slim_gsgp.utils.utils.protected_div`.
 ///
@@ -11,7 +19,7 @@ pub const PROTECTED_DIV_THRESHOLD: f64 = 0.001;
 #[inline]
 #[must_use]
 pub fn protected_div_scalar(x1: f64, x2: f64) -> f64 {
-    let ok = x2.abs() > PROTECTED_DIV_THRESHOLD;
+    let ok = is_safe_divisor(x2);
     let num = if ok { x1 } else { 1.0 };
     let den = if ok { x2 } else { 1.0 };
     num / den
@@ -27,6 +35,12 @@ pub fn apply_op_scalar(op: FunctionOp, x1: f64, x2: f64) -> f64 {
         FunctionOp::Multiply => x1 * x2,
         FunctionOp::Divide => protected_div_scalar(x1, x2),
     }
+}
+
+/// Applies a binary GP operator to two scalars and clamps like `ExprNode::eval`.
+#[inline]
+pub(crate) fn apply_op_scalar_clamped(op: FunctionOp, x1: f64, x2: f64) -> f64 {
+    apply_op_scalar(op, x1, x2).clamp(CLAMP_MIN, CLAMP_MAX)
 }
 
 /// Clamps a scalar value to `[lower, upper]`, propagating `NaN`.
@@ -84,8 +98,7 @@ pub fn sigmoid(x: f64) -> f64 {
 pub(crate) fn sigmoid_slice_in_place(vals: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
             unsafe {
@@ -252,7 +265,10 @@ mod tests {
         assert_eq!(protected_div_scalar(f64::INFINITY, 0.0), 1.0);
         assert!(protected_div_scalar(f64::NAN, 2.0).is_nan());
         assert_eq!(protected_div_scalar(5.0, f64::INFINITY), 0.0);
-        assert_eq!(protected_div_scalar(5.0, f64::NEG_INFINITY).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(
+            protected_div_scalar(5.0, f64::NEG_INFINITY).to_bits(),
+            (-0.0_f64).to_bits()
+        );
         assert!((protected_div_scalar(1.0, 0.002) - 500.0).abs() < 1e-12);
     }
 

@@ -10,7 +10,7 @@
 //!   following Hu, Ochoa & Banzhaf (2023) to support cross-variant merging.
 //! - [`LocationMode::Structural`]: variant-tagged block/depth/feature/operator skeleton.
 
-mod export;
+pub(crate) mod export;
 mod graph;
 mod location;
 mod trajectory;

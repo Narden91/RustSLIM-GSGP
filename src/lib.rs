@@ -98,8 +98,8 @@ pub mod utils;
 pub use algorithms::{gp, gsgp, slim};
 
 pub use experiment::{
-    ArtifactIndex, DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary,
-    RunMetricRow, SavedModelPaths, SavedStnPaths, EXPERIMENT_SCHEMA_VERSION,
+    ArtifactIndex, DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary, RunMetricRow,
+    SavedModelPaths, SavedStnPaths, EXPERIMENT_SCHEMA_VERSION,
 };
 pub use explain::{
     explain_slim, explain_slim_on_data, format_slim_formula, format_slim_latex, format_slim_tree,

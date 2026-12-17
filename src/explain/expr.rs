@@ -1,17 +1,11 @@
 //! Iterative simplification, formatting, and structural analysis for [`ExprNode`] trees.
 
 use super::{FormatOptions, SimplifyMode};
-use crate::functions::{apply_op_scalar, PROTECTED_DIV_THRESHOLD};
+use crate::functions::{apply_op_scalar_clamped, is_safe_divisor};
 use crate::tree::{ExprKey, ExprNode};
 use crate::types::{FunctionOp, CLAMP_MAX, CLAMP_MIN};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-
-/// Applies a binary operator to two scalar constants with exact `ExprNode::eval` clamping.
-#[inline]
-fn apply_op_scalar_clamped(op: FunctionOp, a: f64, b: f64) -> f64 {
-    apply_op_scalar(op, a, b).clamp(CLAMP_MIN, CLAMP_MAX)
-}
 
 #[inline]
 fn is_already_clamped(node: &ExprNode) -> bool {
@@ -37,9 +31,7 @@ fn simplify_binary(
     }
 
     // 2. Protected division by |c| <= 0.001 or NaN always yields 1.0 for every left operand.
-    if op == FunctionOp::Divide
-        && matches!(right, ExprNode::Constant(c) if !(c.abs() > PROTECTED_DIV_THRESHOLD))
-    {
+    if op == FunctionOp::Divide && matches!(right, ExprNode::Constant(c) if !is_safe_divisor(c)) {
         return (ExprNode::Constant(1.0), false);
     }
 
@@ -179,9 +171,7 @@ pub fn simplify_expr(expr: &ExprNode, mode: SimplifyMode) -> ExprNode {
         }
     }
 
-    values
-        .pop()
-        .map_or_else(|| expr.clone(), |(node, _)| node)
+    values.pop().map_or_else(|| expr.clone(), |(node, _)| node)
 }
 
 fn trim_decimal_zeros(s: &mut String) {
@@ -257,13 +247,17 @@ pub(super) fn format_float_latex(val: f64, precision: usize) -> String {
     }
 }
 
+/// Returns the user-supplied name for feature `idx`, ignoring missing or empty entries.
+fn named_feature<'a>(idx: usize, opts: &FormatOptions<'a>) -> Option<&'a str> {
+    opts.feature_names
+        .and_then(|names| names.get(idx))
+        .copied()
+        .filter(|name| !name.is_empty())
+}
+
 /// Returns the display name for feature `idx`, falling back to `x{idx}`.
 pub(super) fn feature_name<'a>(idx: usize, opts: &FormatOptions<'a>) -> Cow<'a, str> {
-    if let Some(&name) = opts
-        .feature_names
-        .and_then(|names| names.get(idx))
-        .filter(|name| !name.is_empty())
-    {
+    if let Some(name) = named_feature(idx, opts) {
         return Cow::Borrowed(name);
     }
     Cow::Owned(format!("x{idx}"))
@@ -291,11 +285,7 @@ fn escape_latex_text(s: &str) -> String {
 
 /// Returns the LaTeX math representation for feature `idx`.
 pub(super) fn feature_name_latex(idx: usize, opts: &FormatOptions<'_>) -> String {
-    if let Some(&name) = opts
-        .feature_names
-        .and_then(|names| names.get(idx))
-        .filter(|name| !name.is_empty())
-    {
+    if let Some(name) = named_feature(idx, opts) {
         return format!("\\mathrm{{{}}}", escape_latex_text(name));
     }
     if idx < 10 {
@@ -371,11 +361,18 @@ fn needs_parens_right(
 
 /// Formats an already-simplified [`ExprNode`] as a precedence-aware infix string.
 pub(super) fn format_expr_infix_raw(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
+    format_expr_raw(expr, opts, false)
+}
+
+/// Shared paren-stack traversal; `latex` selects LaTeX tokens instead of plain infix text.
+fn format_expr_raw(expr: &ExprNode, opts: &FormatOptions<'_>, latex: bool) -> String {
     enum Step<'a> {
         Node(&'a ExprNode),
         Lit(&'static str),
     }
 
+    // LaTeX always uses infix division precedence; plain text does so only with unicode `⊘`.
+    let infix_div = latex || opts.unicode;
     let mut out = String::new();
     let mut stack = Vec::with_capacity(64);
     stack.push(Step::Node(expr));
@@ -384,47 +381,48 @@ pub(super) fn format_expr_infix_raw(expr: &ExprNode, opts: &FormatOptions<'_>) -
         match step {
             Step::Lit(s) => out.push_str(s),
             Step::Node(node) => match node {
+                ExprNode::Terminal(idx) if latex => out.push_str(&feature_name_latex(*idx, opts)),
                 ExprNode::Terminal(idx) => out.push_str(&feature_name(*idx, opts)),
+                ExprNode::Constant(c) if latex => {
+                    out.push_str(&format_float_latex(*c, opts.precision));
+                }
                 ExprNode::Constant(c) => out.push_str(&format_float(*c, opts.precision)),
                 ExprNode::Binary { op, left, right } => {
-                    if *op == FunctionOp::Divide && !opts.unicode {
+                    if !latex && *op == FunctionOp::Divide && !opts.unicode {
                         out.push_str("pdiv(");
                         stack.push(Step::Lit(")"));
                         stack.push(Step::Node(right));
                         stack.push(Step::Lit(", "));
                         stack.push(Step::Node(left));
-                    } else {
-                        let op_str = match op {
-                            FunctionOp::Add => " + ",
-                            FunctionOp::Subtract => " - ",
-                            FunctionOp::Multiply => {
-                                if opts.unicode {
-                                    " · "
-                                } else {
-                                    " * "
-                                }
-                            }
-                            FunctionOp::Divide => " ⊘ ",
-                        };
-                        let wrap_left = needs_parens_left(*op, left, opts.unicode);
-                        let wrap_right =
-                            needs_parens_right(*op, right, opts.unicode, false, opts.precision);
+                        continue;
+                    }
+                    let op_str = match (op, latex) {
+                        (FunctionOp::Add, _) => " + ",
+                        (FunctionOp::Subtract, _) => " - ",
+                        (FunctionOp::Multiply, true) => " \\cdot ",
+                        (FunctionOp::Multiply, false) if opts.unicode => " · ",
+                        (FunctionOp::Multiply, false) => " * ",
+                        (FunctionOp::Divide, true) => " \\oslash ",
+                        (FunctionOp::Divide, false) => " ⊘ ",
+                    };
+                    let wrap_left = needs_parens_left(*op, left, infix_div);
+                    let wrap_right =
+                        needs_parens_right(*op, right, infix_div, latex, opts.precision);
 
-                        if wrap_right {
-                            stack.push(Step::Lit(")"));
-                        }
-                        stack.push(Step::Node(right));
-                        if wrap_right {
-                            stack.push(Step::Lit("("));
-                        }
-                        stack.push(Step::Lit(op_str));
-                        if wrap_left {
-                            stack.push(Step::Lit(")"));
-                        }
-                        stack.push(Step::Node(left));
-                        if wrap_left {
-                            stack.push(Step::Lit("("));
-                        }
+                    if wrap_right {
+                        stack.push(Step::Lit(")"));
+                    }
+                    stack.push(Step::Node(right));
+                    if wrap_right {
+                        stack.push(Step::Lit("("));
+                    }
+                    stack.push(Step::Lit(op_str));
+                    if wrap_left {
+                        stack.push(Step::Lit(")"));
+                    }
+                    stack.push(Step::Node(left));
+                    if wrap_left {
+                        stack.push(Step::Lit("("));
                     }
                 }
             },
@@ -450,52 +448,7 @@ pub fn format_expr_infix(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
 
 /// Formats an already-simplified [`ExprNode`] as a LaTeX math expression.
 pub(super) fn format_expr_latex_raw(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
-    enum Step<'a> {
-        Node(&'a ExprNode),
-        Lit(&'static str),
-    }
-
-    let mut out = String::new();
-    let mut stack = Vec::with_capacity(64);
-    stack.push(Step::Node(expr));
-
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Lit(s) => out.push_str(s),
-            Step::Node(node) => match node {
-                ExprNode::Terminal(idx) => out.push_str(&feature_name_latex(*idx, opts)),
-                ExprNode::Constant(c) => out.push_str(&format_float_latex(*c, opts.precision)),
-                ExprNode::Binary { op, left, right } => {
-                    let op_str = match op {
-                        FunctionOp::Add => " + ",
-                        FunctionOp::Subtract => " - ",
-                        FunctionOp::Multiply => " \\cdot ",
-                        FunctionOp::Divide => " \\oslash ",
-                    };
-                    let wrap_left = needs_parens_left(*op, left, true);
-                    let wrap_right = needs_parens_right(*op, right, true, true, opts.precision);
-
-                    if wrap_right {
-                        stack.push(Step::Lit(")"));
-                    }
-                    stack.push(Step::Node(right));
-                    if wrap_right {
-                        stack.push(Step::Lit("("));
-                    }
-                    stack.push(Step::Lit(op_str));
-                    if wrap_left {
-                        stack.push(Step::Lit(")"));
-                    }
-                    stack.push(Step::Node(left));
-                    if wrap_left {
-                        stack.push(Step::Lit("("));
-                    }
-                }
-            },
-        }
-    }
-
-    out
+    format_expr_raw(expr, opts, true)
 }
 
 /// Formats an [`ExprNode`] iteratively as a LaTeX mathematical expression.

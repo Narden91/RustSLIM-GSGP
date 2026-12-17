@@ -538,7 +538,10 @@ mod tests {
                 changed += 1;
             }
         }
-        assert!(changed > 0, "max_depth == Some(2) mutation must not be a no-op");
+        assert!(
+            changed > 0,
+            "max_depth == Some(2) mutation must not be a no-op"
+        );
     }
 
     #[test]
@@ -574,10 +577,8 @@ mod tests {
         let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![6.0, 7.0]]).unwrap();
         let y_test = vec![11.0, 13.0];
 
-        let dir = std::env::temp_dir().join(format!(
-            "slim_gsgp_gp_lazy_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("slim_gsgp_gp_lazy_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let log_path = dir.join("gp.csv");
 

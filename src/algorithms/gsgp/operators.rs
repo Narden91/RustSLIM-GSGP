@@ -47,7 +47,12 @@ pub(super) fn geometric_crossover_semantics_into(
     out: &mut Vec<f64>,
 ) {
     let len = parent1.len();
-    assert_same_len("geometric_crossover_semantics", len, parent2.len(), "parent2");
+    assert_same_len(
+        "geometric_crossover_semantics",
+        len,
+        parent2.len(),
+        "parent2",
+    );
     assert_same_len(
         "geometric_crossover_semantics",
         len,
@@ -343,8 +348,18 @@ pub(super) fn apply_two_tree_in_place(
     product: bool,
 ) {
     let len = parent.len();
-    assert_same_len("apply_two_tree_in_place", len, r1_logistic.len(), "r1_logistic");
-    assert_same_len("apply_two_tree_in_place", len, r2_logistic.len(), "r2_logistic");
+    assert_same_len(
+        "apply_two_tree_in_place",
+        len,
+        r1_logistic.len(),
+        "r1_logistic",
+    );
+    assert_same_len(
+        "apply_two_tree_in_place",
+        len,
+        r2_logistic.len(),
+        "r2_logistic",
+    );
     if product {
         for ((p, &r1), &r2) in parent.iter_mut().zip(r1_logistic).zip(r2_logistic) {
             *p = prod_two_tree_step(*p, r1, r2, ms);
@@ -442,8 +457,18 @@ pub(super) fn apply_two_tree_and_eval(
     metric: &PreparedMetric<'_>,
 ) -> (Vec<f64>, f64) {
     let len = parent.len();
-    assert_same_len("apply_two_tree_and_eval", len, r1_logistic.len(), "r1_logistic");
-    assert_same_len("apply_two_tree_and_eval", len, r2_logistic.len(), "r2_logistic");
+    assert_same_len(
+        "apply_two_tree_and_eval",
+        len,
+        r1_logistic.len(),
+        "r1_logistic",
+    );
+    assert_same_len(
+        "apply_two_tree_and_eval",
+        len,
+        r2_logistic.len(),
+        "r2_logistic",
+    );
     if product {
         eval_tiled_output(len, y_true, metric, |start, end, out| {
             out.extend(
@@ -755,10 +780,7 @@ mod tests {
             two_tree_mutation_size(10, 3, 4, 5, 2, 4, false),
             (10 + 4 + 2 + 6, 9)
         );
-        assert_eq!(
-            two_tree_mutation_size(10, 12, 4, 2, 2, 3, false),
-            (22, 13)
-        );
+        assert_eq!(two_tree_mutation_size(10, 12, 4, 2, 2, 3, false), (22, 13));
         // ProductTwoTrees: +8 nodes, max(p+1, r1+5, r2+5)
         assert_eq!(
             two_tree_mutation_size(10, 3, 4, 5, 2, 4, true),

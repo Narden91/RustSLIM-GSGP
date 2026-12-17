@@ -364,30 +364,44 @@ mod tests {
         // Verify ScratchPool maps identically across sequential/parallel modes and reuses buffers.
         let mut sp = ScratchPool::<Vec<usize>>::new();
         let seq = sp
-            .try_map(items.clone(), None, || Vec::with_capacity(16), |s, v| {
-                s.clear();
-                s.push(v);
-                Ok(s[0] + 1)
-            })
+            .try_map(
+                items.clone(),
+                None,
+                || Vec::with_capacity(16),
+                |s, v| {
+                    s.clear();
+                    s.push(v);
+                    Ok(s[0] + 1)
+                },
+            )
             .unwrap();
         let par = sp
-            .try_map(items.clone(), pool.as_deref(), || Vec::with_capacity(16), |s, v| {
-                s.clear();
-                s.push(v);
-                Ok(s[0] + 1)
-            })
+            .try_map(
+                items.clone(),
+                pool.as_deref(),
+                || Vec::with_capacity(16),
+                |s, v| {
+                    s.clear();
+                    s.push(v);
+                    Ok(s[0] + 1)
+                },
+            )
             .unwrap();
         assert_eq!(seq, par);
 
         let mut unit_pool = ScratchPool::<()>::new();
-        let err_res: Result<Vec<usize>> =
-            unit_pool.try_map(items, pool.as_deref(), || (), |_, v| {
+        let err_res: Result<Vec<usize>> = unit_pool.try_map(
+            items,
+            pool.as_deref(),
+            || (),
+            |_, v| {
                 if v == 17 {
                     Err(SlimError::InvalidInput("hit 17".into()))
                 } else {
                     Ok(v)
                 }
-            });
+            },
+        );
         assert!(err_res.is_err());
     }
 }

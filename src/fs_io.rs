@@ -27,7 +27,7 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<()> {
 /// Parent directories are created immediately before opening the temporary file.
 /// If writing, syncing, or renaming fails, the temporary file is removed before
 /// returning the error so no partial target or stale `.tmp` file is left behind.
-pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     ensure_parent_dir(path)?;
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -101,6 +101,22 @@ pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Appends `field` to `buf`, quoting it per RFC 4180 when it holds a comma, quote or line break.
+pub(crate) fn push_csv_escaped(buf: &mut String, field: &str) {
+    if field.contains([',', '"', '\n', '\r']) {
+        buf.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                buf.push('"');
+            }
+            buf.push(ch);
+        }
+        buf.push('"');
+    } else {
+        buf.push_str(field);
+    }
+}
+
 /// Lossless JSON serde adapter for `Option<f64>` preserving `NaN` and `±Infinity`.
 pub(crate) mod opt_f64_serde {
     use serde::de::{self, Unexpected, Visitor};
@@ -126,9 +142,7 @@ pub(crate) mod opt_f64_serde {
     }
 
     /// Deserializes `null`, any JSON number, or `"NaN"` / `"Infinity"` / `"-Infinity"`.
-    pub(crate) fn deserialize<'de, D>(
-        deserializer: D,
-    ) -> std::result::Result<Option<f64>, D::Error>
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -182,6 +196,22 @@ pub(crate) mod opt_f64_serde {
         }
 
         deserializer.deserialize_any(OptF64Visitor)
+    }
+}
+
+/// Lossless JSON serde adapter for `f64` preserving `NaN` and `±Infinity`.
+///
+/// Writes the same format as [`opt_f64_serde`]. Reads `null`, which older files contain for
+/// non-finite values, back as `NaN`.
+pub(crate) mod f64_serde {
+    use serde::{Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        super::opt_f64_serde::serialize(&Some(*value), serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        Ok(super::opt_f64_serde::deserialize(deserializer)?.unwrap_or(f64::NAN))
     }
 }
 

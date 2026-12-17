@@ -13,10 +13,7 @@ pub(super) const MAX_DELTA_DEPTH_OVERHEAD: usize = 5;
 mod finite_f64_serde {
     use serde::{de, ser, Deserialize, Deserializer, Serializer};
 
-    pub(super) fn serialize<S>(
-        value: &f64,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -92,9 +89,7 @@ impl SlimBlock {
                     SlimOperator::Sum => (2usize, 4usize),
                     SlimOperator::Mul => (3usize, 6usize),
                 };
-                let depth = d1
-                    .saturating_add(extra_d)
-                    .max(d2.saturating_add(extra_d));
+                let depth = d1.saturating_add(extra_d).max(d2.saturating_add(extra_d));
                 let nodes = n1.saturating_add(n2).saturating_add(extra_n);
                 (depth, nodes)
             }
@@ -205,7 +200,7 @@ impl SlimBlock {
 
 /// Applies `acc[i] = acc[i] op rhs[i]` elementwise for [`SlimOperator::Sum`] or [`SlimOperator::Mul`].
 #[inline]
-pub(super) fn accumulate_slice_in_place(acc: &mut [f64], rhs: &[f64], operator: SlimOperator) {
+pub(crate) fn accumulate_slice_in_place(acc: &mut [f64], rhs: &[f64], operator: SlimOperator) {
     debug_assert_eq!(acc.len(), rhs.len());
     match operator {
         SlimOperator::Sum => {
@@ -715,10 +710,18 @@ mod tests {
     #[test]
     fn block_depth_and_nodes_match_all_six_variants() {
         // t1: depth 2, nodes 3; t2: depth 3, nodes 5
-        let t1 = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0));
+        let t1 = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(2.0),
+        );
         let t2 = bin(
             FunctionOp::Multiply,
-            bin(FunctionOp::Subtract, ExprNode::Terminal(1), ExprNode::Terminal(0)),
+            bin(
+                FunctionOp::Subtract,
+                ExprNode::Terminal(1),
+                ExprNode::Terminal(0),
+            ),
             ExprNode::Constant(3.0),
         );
         assert_eq!((t1.depth(), t1.node_count()), (2, 3));
@@ -810,7 +813,10 @@ mod tests {
             sigmoid: true,
         };
         let mut val = serde_json::to_value(&valid_one).unwrap();
-        assert_eq!(serde_json::from_value::<SlimBlock>(val.clone()).unwrap(), valid_one);
+        assert_eq!(
+            serde_json::from_value::<SlimBlock>(val.clone()).unwrap(),
+            valid_one
+        );
 
         val["OneTreeDelta"]["ms"] = serde_json::json!(null);
         assert!(serde_json::from_value::<SlimBlock>(val.clone()).is_err());
@@ -882,9 +888,23 @@ mod tests {
             let mut b1_vec = vec![0.0; n];
             let mut b2_vec = vec![0.0; n];
             for i in 0..n {
-                b0_vec[i] = if i % 53 == 0 { 1e11 } else if i % 53 == 1 { -1e11 } else { raw1[i] };
-                b1_vec[i] = if i % 53 <= 1 { 20.0 } else { raw2[i] * 0.25 + 1.0 };
-                b2_vec[i] = if i % 53 <= 1 { 0.25 } else { 0.5 + (i % 7) as f64 * 0.1 };
+                b0_vec[i] = if i % 53 == 0 {
+                    1e11
+                } else if i % 53 == 1 {
+                    -1e11
+                } else {
+                    raw1[i]
+                };
+                b1_vec[i] = if i % 53 <= 1 {
+                    20.0
+                } else {
+                    raw2[i] * 0.25 + 1.0
+                };
+                b2_vec[i] = if i % 53 <= 1 {
+                    0.25
+                } else {
+                    0.5 + (i % 7) as f64 * 0.1
+                };
             }
             let b0 = Arc::new(b0_vec);
             let b1 = Arc::new(b1_vec);

@@ -264,7 +264,21 @@ mod tests {
         // Shuffled populations with repeated values and NaNs
         let mut rng = ChaCha8Rng::seed_from_u64(2026);
         let mut pool = vec![
-            1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 5.0, -1.0, -1.0, f64::NAN, f64::NAN, 0.0, -0.0,
+            1.0,
+            1.0,
+            2.0,
+            2.0,
+            2.0,
+            3.0,
+            4.0,
+            4.0,
+            5.0,
+            -1.0,
+            -1.0,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+            -0.0,
         ];
         for _ in 0..25 {
             pool.shuffle(&mut rng);

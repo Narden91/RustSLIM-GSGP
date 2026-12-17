@@ -10,7 +10,7 @@
 
 use crate::algorithms::slim::SlimIndividual;
 use crate::explain::{format_slim_tree, to_slim_dot, FormatOptions, SlimExplanation};
-use crate::fs_io::{save_json_atomic, write_atomic};
+use crate::fs_io::{push_csv_escaped, save_json_atomic, write_atomic};
 use crate::stn::{classify_transition, RunTrajectory, StnGraph, TransitionKind};
 use crate::types::{Result, SlimError};
 use serde::{Deserialize, Serialize};
@@ -99,8 +99,10 @@ pub struct RunMetricRow {
     /// Random seed initializing this run.
     pub seed: u64,
     /// Final recorded elite training fitness.
+    #[serde(with = "crate::fs_io::f64_serde")]
     pub train_fitness: f64,
     /// Final recorded elite held-out test fitness, if test evaluation was active.
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub test_fitness: Option<f64>,
     /// Final elite block count (`SlimIndividual::size`).
     pub final_size: usize,
@@ -124,8 +126,10 @@ pub struct MetricsSummary {
     /// Optimization direction (`true` minimizes fitness, `false` maximizes fitness).
     pub minimization: bool,
     /// Optional training baseline fitness (for example, constant train-mean RMSE).
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub baseline_train: Option<f64>,
     /// Optional held-out test baseline fitness (for example, constant train-mean RMSE).
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub baseline_test: Option<f64>,
     /// Per-run metric rows in the exact order provided.
     pub runs: Vec<RunMetricRow>,
@@ -345,9 +349,9 @@ impl ExperimentDir {
             "group,run_label,seed,train_fitness,test_fitness,final_size,final_nodes,final_depth,inflate_count,deflate_count,deflate_share\n",
         );
         for row in &summary.runs {
-            write_csv_str(&mut csv, &row.group);
+            push_csv_escaped(&mut csv, &row.group);
             csv.push(',');
-            write_csv_str(&mut csv, &row.run_label);
+            push_csv_escaped(&mut csv, &row.run_label);
             let _ = write!(csv, ",{},", row.seed);
             write_csv_f64(&mut csv, row.train_fitness);
             csv.push(',');
@@ -458,9 +462,9 @@ impl ExperimentDir {
             "group,run_label,seed,n_unique_nodes,n_transitions,compression_ratio,reached_best,path_length_to_best,final_train_fitness,final_test_fitness,final_size,final_nodes_count,inflate,deflate,branch_switch,base_change\n",
         );
         for run in &graph.metrics.per_run {
-            write_csv_str(&mut csv, &run.group);
+            push_csv_escaped(&mut csv, &run.group);
             csv.push(',');
-            write_csv_str(&mut csv, &run.run_label);
+            push_csv_escaped(&mut csv, &run.run_label);
             let _ = write!(
                 csv,
                 ",{},{},{},",
@@ -555,9 +559,9 @@ impl ExperimentDir {
                     ev_idx += 1;
                 }
                 let ev = &traj.events[ev_idx];
-                write_csv_str(&mut csv, &traj.group);
+                push_csv_escaped(&mut csv, &traj.group);
                 csv.push(',');
-                write_csv_str(&mut csv, &traj.run_label);
+                push_csv_escaped(&mut csv, &traj.run_label);
                 let _ = write!(csv, ",{},{},", traj.seed, gen);
                 write_csv_f64(&mut csv, ev.train_fitness);
                 csv.push(',');
@@ -589,22 +593,6 @@ fn validate_artifact_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_csv_str(out: &mut String, value: &str) {
-    if value.contains([',', '"', '\n', '\r']) {
-        out.push('"');
-        for ch in value.chars() {
-            if ch == '"' {
-                out.push_str("\"\"");
-            } else {
-                out.push(ch);
-            }
-        }
-        out.push('"');
-    } else {
-        out.push_str(value);
-    }
-}
-
 fn write_csv_f64(out: &mut String, value: f64) {
     if value == 0.0 {
         out.push('0');
@@ -628,7 +616,16 @@ mod tests {
         assert!(validate_artifact_name("concrete_slim").is_ok());
         assert!(validate_artifact_name("heating-v1.2").is_ok());
 
-        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "foo..bar", "C:file"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "foo..bar",
+            "C:file",
+        ] {
             assert!(
                 matches!(validate_artifact_name(bad), Err(SlimError::InvalidInput(_))),
                 "expected InvalidInput for '{bad}'"
@@ -637,17 +634,17 @@ mod tests {
     }
 
     #[test]
-    fn write_csv_str_follows_rfc4180_escaping() {
+    fn push_csv_escaped_follows_rfc4180_escaping() {
         let mut buf = String::new();
-        write_csv_str(&mut buf, "plain_text");
+        push_csv_escaped(&mut buf, "plain_text");
         assert_eq!(buf, "plain_text");
 
         buf.clear();
-        write_csv_str(&mut buf, "SLIM+SIG2, \"high\"");
+        push_csv_escaped(&mut buf, "SLIM+SIG2, \"high\"");
         assert_eq!(buf, "\"SLIM+SIG2, \"\"high\"\"\"");
 
         buf.clear();
-        write_csv_str(&mut buf, "line1\nline2");
+        push_csv_escaped(&mut buf, "line1\nline2");
         assert_eq!(buf, "\"line1\nline2\"");
     }
 }

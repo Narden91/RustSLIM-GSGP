@@ -142,6 +142,11 @@ impl Default for GsgpConfig {
 
 impl GsgpConfig {
     /// Validates dataset shapes, finiteness, and all GSGP hyperparameters before running evolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] for
+    /// invalid data, and [`crate::SlimError::InvalidConfig`] for an out-of-range hyperparameter.
     pub fn validate(
         &self,
         x_train: &Matrix,

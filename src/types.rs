@@ -13,7 +13,10 @@ pub const CLAMP_MAX: f64 = 1e12;
 pub type Result<T> = std::result::Result<T, SlimError>;
 
 /// Errors returned by configuration validation, data loading, evolution, or I/O.
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a `_` case.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SlimError {
     /// Invalid input data or argument value.
     InvalidInput(String),
@@ -924,9 +927,15 @@ mod tests {
 
         // Single-row and single-column fast paths.
         let one_row = Matrix::from_rows(&[vec![1.0, 2.0, 3.0]]).unwrap();
-        assert_eq!(one_row, Matrix::from_row_major(1, 3, &[1.0, 2.0, 3.0]).unwrap());
+        assert_eq!(
+            one_row,
+            Matrix::from_row_major(1, 3, &[1.0, 2.0, 3.0]).unwrap()
+        );
         let one_col = Matrix::from_rows(&[vec![1.0], vec![2.0], vec![3.0]]).unwrap();
-        assert_eq!(one_col, Matrix::from_row_major(3, 1, &[1.0, 2.0, 3.0]).unwrap());
+        assert_eq!(
+            one_col,
+            Matrix::from_row_major(3, 1, &[1.0, 2.0, 3.0]).unwrap()
+        );
     }
 
     #[test]
@@ -962,7 +971,10 @@ mod tests {
         );
         assert_eq!(FitnessMetric::Builtin(FitnessKind::Mae).to_string(), "mae");
 
-        assert_eq!("RHH".parse::<InitializerKind>().unwrap(), InitializerKind::Rhh);
+        assert_eq!(
+            "RHH".parse::<InitializerKind>().unwrap(),
+            InitializerKind::Rhh
+        );
         assert_eq!(InitializerKind::Full.to_string(), "full");
 
         assert_eq!(SlimOperator::Sum.to_string(), "sum");

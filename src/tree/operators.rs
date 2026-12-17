@@ -1,9 +1,11 @@
 use super::init::{create_grow_random_tree, random_leaf};
+use super::node::RECURSIVE_DEPTH_LIMIT;
 use super::{ExprNode, TreeSpec};
 use crate::types::FunctionOp;
 use rand::Rng;
 
-const RECURSIVE_DEPTH_LIMIT: usize = 32;
+/// A child tree paired with its exact depth.
+type TreeWithDepth = (ExprNode, usize);
 
 /// Subtree crossover between two GP trees.
 ///
@@ -12,11 +14,7 @@ const RECURSIVE_DEPTH_LIMIT: usize = 32;
 /// positions (intentionally fixing Python `random_subtree`'s right-subtree bias and
 /// `substitute_subtree`'s duplicate-subtree aliasing).
 #[must_use]
-pub fn crossover_trees<R: Rng>(
-    t1: &ExprNode,
-    t2: &ExprNode,
-    rng: &mut R,
-) -> (ExprNode, ExprNode) {
+pub fn crossover_trees<R: Rng>(t1: &ExprNode, t2: &ExprNode, rng: &mut R) -> (ExprNode, ExprNode) {
     if !t1.is_compound() || !t2.is_compound() {
         return (t1.clone(), t2.clone());
     }
@@ -90,15 +88,7 @@ pub fn mutate_tree_node<R: Rng>(
     while let Some(frame) = frames.pop() {
         match frame {
             Frame::Clone(node) => values.push(node.clone()),
-            Frame::Build(op) => {
-                let right = values.pop().expect("right child built");
-                let left = values.pop().expect("left child built");
-                values.push(ExprNode::Binary {
-                    op,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                });
-            }
+            Frame::Build(op) => ExprNode::push_built_binary(&mut values, op),
             Frame::Visit(node, depth_left) => {
                 let ExprNode::Binary { op, left, right } = node else {
                     values.push(random_leaf(spec, rng));
@@ -160,15 +150,7 @@ pub fn prune_tree<R: Rng>(
 
     while let Some(frame) = frames.pop() {
         match frame {
-            Frame::Build(op) => {
-                let right = values.pop().expect("right child built");
-                let left = values.pop().expect("left child built");
-                values.push(ExprNode::Binary {
-                    op,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                });
-            }
+            Frame::Build(op) => ExprNode::push_built_binary(&mut values, op),
             Frame::Visit(node, depth_left) => match node {
                 ExprNode::Terminal(i) => values.push(ExprNode::Terminal(*i)),
                 ExprNode::Constant(c) => values.push(ExprNode::Constant(*c)),
@@ -189,12 +171,12 @@ pub fn prune_tree<R: Rng>(
     values.pop().expect("pruned root node")
 }
 
-/// Returns `(node_depth_1based, subtree_depth)` for the node at preorder `target_idx` in a
-/// single iterative read-only traversal without cloning.
+/// Returns the 1-based depth of the node at preorder `target_idx` in a single iterative
+/// read-only traversal without cloning.
 ///
-/// Returns `(0, 0)` if `target_idx` is out of bounds.
+/// Returns `0` if `target_idx` is out of bounds.
 #[must_use]
-pub(crate) fn preorder_node_info(tree: &ExprNode, target_idx: usize) -> (usize, usize) {
+pub(crate) fn preorder_node_depth(tree: &ExprNode, target_idx: usize) -> usize {
     let mut remaining = target_idx;
     let mut cur = tree;
     let mut cur_depth = 1usize;
@@ -204,7 +186,7 @@ pub(crate) fn preorder_node_info(tree: &ExprNode, target_idx: usize) -> (usize, 
 
     loop {
         if remaining == 0 {
-            return (cur_depth, cur.depth());
+            return cur_depth;
         }
         remaining -= 1;
         if let ExprNode::Binary { left, right, .. } = cur {
@@ -226,7 +208,7 @@ pub(crate) fn preorder_node_info(tree: &ExprNode, target_idx: usize) -> (usize, 
             small_len -= 1;
             (cur, cur_depth) = small[small_len];
         } else {
-            return (0, 0);
+            return 0;
         }
     }
 }
@@ -297,7 +279,10 @@ pub(crate) fn depth_if_replaced(
 /// Samples `(idx1, idx2)` identically to [`crossover_trees`] on each retry. Only clones `c1`
 /// when `d1 <= max_depth`, and only clones `c2` when `d2 <= max_depth` and either `need_second`
 /// is `true` or `c1` exceeded `max_depth`. Returns `None` if all `max_retries` fail.
+///
+/// `n1` and `n2` are the callers' cached node counts, passed in to skip a full tree walk.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
 pub(crate) fn crossover_trees_bounded<R: Rng>(
     p1: &ExprNode,
     n1: usize,
@@ -307,7 +292,7 @@ pub(crate) fn crossover_trees_bounded<R: Rng>(
     need_second: bool,
     max_retries: usize,
     rng: &mut R,
-) -> Option<(Option<(ExprNode, usize)>, Option<(ExprNode, usize)>)> {
+) -> Option<(Option<TreeWithDepth>, Option<TreeWithDepth>)> {
     debug_assert_eq!(n1, p1.node_count());
     debug_assert_eq!(n2, p2.node_count());
 
@@ -331,8 +316,12 @@ pub(crate) fn crossover_trees_bounded<R: Rng>(
     for _ in 0..max_retries {
         let idx1 = rng.gen_range(1..n1);
         let idx2 = rng.gen_range(1..n2);
-        let sub1 = p1.subtree_at(idx1).expect("non-root index within p1 bounds");
-        let sub2 = p2.subtree_at(idx2).expect("non-root index within p2 bounds");
+        let sub1 = p1
+            .subtree_at(idx1)
+            .expect("non-root index within p1 bounds");
+        let sub2 = p2
+            .subtree_at(idx2)
+            .expect("non-root index within p2 bounds");
         let d1 = depth_if_replaced(p1, idx1, sub2.depth());
         let d2 = depth_if_replaced(p2, idx2, sub1.depth());
         let ok1 = d1 <= max_depth;
@@ -360,7 +349,7 @@ pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
     spec: &TreeSpec<'_>,
     max_retries: usize,
     rng: &mut R,
-) -> Option<(ExprNode, usize)> {
+) -> Option<TreeWithDepth> {
     debug_assert_eq!(parent_nodes, parent.node_count());
 
     if max_retries == 0 {
@@ -373,7 +362,7 @@ pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
         } else {
             rng.gen_range(1..parent_nodes)
         };
-        let (node_depth, _) = preorder_node_info(parent, target_idx);
+        let node_depth = preorder_node_depth(parent, target_idx);
         let rem = if node_depth == 0 || node_depth > max_depth {
             0
         } else {
@@ -514,15 +503,7 @@ impl ExprNode {
                         }
                     }
                 }
-                Frame::Build(op) => {
-                    let right = values.pop().expect("right child built");
-                    let left = values.pop().expect("left child built");
-                    values.push(Self::Binary {
-                        op,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    });
-                }
+                Frame::Build(op) => Self::push_built_binary(&mut values, op),
             }
         }
 
@@ -564,17 +545,29 @@ mod tests {
 
         // Leaf short-circuit.
         let leaf = ExprNode::Terminal(0);
-        let compound = bin(FunctionOp::Add, ExprNode::Terminal(1), ExprNode::Terminal(2));
+        let compound = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(1),
+            ExprNode::Terminal(2),
+        );
         assert_eq!(
             crossover_trees(&leaf, &compound, &mut rng),
             (leaf.clone(), compound.clone())
         );
 
         // Duplicate subtrees must not alias during swap.
-        let dup1 = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(0));
+        let dup1 = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(0),
+        );
         let dup2 = bin(
             FunctionOp::Multiply,
-            bin(FunctionOp::Subtract, ExprNode::Terminal(1), ExprNode::Constant(3.0)),
+            bin(
+                FunctionOp::Subtract,
+                ExprNode::Terminal(1),
+                ExprNode::Constant(3.0),
+            ),
             ExprNode::Terminal(2),
         );
         let total = dup1.node_count() + dup2.node_count();
@@ -623,10 +616,8 @@ mod tests {
             let mutated = mutate_tree_node(&base, 5, &spec, &mut rng);
             assert_eq!(mutated.depth(), base.depth());
             assert_eq!(mutated.node_count(), base.node_count());
-            if let (
-                ExprNode::Binary { op: op0, .. },
-                ExprNode::Binary { op: op1, .. },
-            ) = (&base, &mutated)
+            if let (ExprNode::Binary { op: op0, .. }, ExprNode::Binary { op: op1, .. }) =
+                (&base, &mutated)
             {
                 if op0 != op1 {
                     saw_root_op_change = true;
@@ -658,7 +649,11 @@ mod tests {
         // Single-function spec leaves op unchanged when branch 0 runs.
         let single_fn = [FunctionOp::Add];
         let single_spec = default_spec(&single_fn, &consts, 0.0);
-        let small = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let small = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
         for _ in 0..20 {
             let mutated = mutate_tree_node(&small, 3, &single_spec, &mut rng);
             assert_eq!(mutated.depth(), 2);
@@ -696,7 +691,11 @@ mod tests {
         assert!(!pruned0.is_compound());
 
         // Shallow trees (including constants at target_depth) are unchanged.
-        let shallow = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0));
+        let shallow = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(2.0),
+        );
         assert_eq!(prune_tree(&shallow, 2, &spec, &mut rng), shallow);
         assert_eq!(prune_tree(&shallow, 5, &spec, &mut rng), shallow);
     }
@@ -762,14 +761,26 @@ mod tests {
         let mut left_skewed = ExprNode::Terminal(0);
         let mut right_skewed = ExprNode::Terminal(1);
         for i in 0..8 {
-            left_skewed = bin(FunctionOp::Subtract, left_skewed, ExprNode::Constant(i as f64));
-            right_skewed = bin(FunctionOp::Divide, ExprNode::Constant(i as f64), right_skewed);
+            left_skewed = bin(
+                FunctionOp::Subtract,
+                left_skewed,
+                ExprNode::Constant(i as f64),
+            );
+            right_skewed = bin(
+                FunctionOp::Divide,
+                ExprNode::Constant(i as f64),
+                right_skewed,
+            );
         }
         let grow = create_grow_random_tree(5, &spec, true, &mut rng);
         let leaf = ExprNode::Constant(42.0);
         let replacements = [
             ExprNode::Terminal(2),
-            bin(FunctionOp::Multiply, ExprNode::Terminal(3), ExprNode::Constant(-7.0)),
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(3),
+                ExprNode::Constant(-7.0),
+            ),
             create_full_random_tree(4, &spec, &mut rng),
         ];
 
@@ -783,12 +794,11 @@ mod tests {
                     "subtree_at mismatch at idx={idx}"
                 );
 
-                let (node_depth, sub_depth) = preorder_node_info(tree, idx);
-                if let Some(sub_node) = sub {
+                let node_depth = preorder_node_depth(tree, idx);
+                if sub.is_some() {
                     assert!(node_depth >= 1);
-                    assert_eq!(sub_depth, sub_node.depth());
                 } else {
-                    assert_eq!((node_depth, sub_depth), (0, 0));
+                    assert_eq!(node_depth, 0);
                 }
 
                 for replacement in &replacements {
@@ -871,13 +881,24 @@ mod tests {
         }
 
         // Bounded subtree mutation at max_depth == 2 replaces leaves cleanly instead of no-oping.
-        let depth2 = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let depth2 = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
         let mut mut_rng = ChaCha8Rng::seed_from_u64(77);
         let mut saw_change = false;
         for _ in 0..30 {
-            let (cand, d) =
-                mutate_tree_subtree_bounded(&depth2, depth2.node_count(), 2, 2, &spec, 1, &mut mut_rng)
-                    .expect("depth-2 bounded mutation should succeed on first try");
+            let (cand, d) = mutate_tree_subtree_bounded(
+                &depth2,
+                depth2.node_count(),
+                2,
+                2,
+                &spec,
+                1,
+                &mut mut_rng,
+            )
+            .expect("depth-2 bounded mutation should succeed on first try");
             assert_eq!(d, cand.depth());
             assert!(d <= 2);
             if cand != depth2 {
@@ -906,17 +927,24 @@ mod tests {
         let pruned = prune_tree(&deep1, 5000, &spec, &mut rng);
         assert_eq!(pruned.depth(), 5000);
         let (c1, c2) = crossover_trees(&deep1, &deep2, &mut rng);
-        assert_eq!(c1.node_count() + c2.node_count(), deep1.node_count() + deep2.node_count());
-        let (d, sd) = preorder_node_info(&deep1, 3000);
-        assert!(d >= 1 && sd >= 1);
+        assert_eq!(
+            c1.node_count() + c2.node_count(),
+            deep1.node_count() + deep2.node_count()
+        );
+        assert!(preorder_node_depth(&deep1, 3000) >= 1);
         assert_eq!(
             depth_if_replaced(&deep1, 3000, 1),
-            deep1.replace_subtree_at(3000, ExprNode::Constant(0.0)).depth()
+            deep1
+                .replace_subtree_at(3000, ExprNode::Constant(0.0))
+                .depth()
         );
         // Replacing the rightmost leaf after traversing past RECURSIVE_DEPTH_LIMIT in left branch.
         let last_idx = deep1.node_count() - 1;
         let replaced_right = deep1.replace_subtree_at(last_idx, ExprNode::Constant(99.0));
-        assert_eq!(replaced_right.subtree_at(last_idx), Some(&ExprNode::Constant(99.0)));
+        assert_eq!(
+            replaced_right.subtree_at(last_idx),
+            Some(&ExprNode::Constant(99.0))
+        );
         assert_eq!(replaced_right.depth(), deep1.depth());
     }
 }

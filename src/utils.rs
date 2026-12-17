@@ -203,10 +203,7 @@ pub(crate) fn validate_probability(name: &str, value: f64) -> Result<()> {
 }
 
 /// Rejects contradictory optimization directions for built-in metrics.
-pub(crate) fn validate_fitness_direction(
-    metric: &FitnessMetric,
-    minimization: bool,
-) -> Result<()> {
+pub(crate) fn validate_fitness_direction(metric: &FitnessMetric, minimization: bool) -> Result<()> {
     if matches!(metric, FitnessMetric::Builtin(FitnessKind::R2)) && minimization {
         return Err(SlimError::InvalidConfig(
             "R2 is a maximization metric; set minimization = false".into(),
@@ -275,7 +272,7 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
     check_finite_slice("y_train", v.y_train)?;
 
     match (v.x_test, v.y_test) {
-        (Some(x_test), Some(y_test)) => {
+        (Some(x_test), y_test) => {
             if x_test.n_cols() != v.x_train.n_cols() {
                 return Err(SlimError::ShapeMismatch {
                     expected: format!(
@@ -285,21 +282,13 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
                     actual: format!("{} columns", x_test.n_cols()),
                 });
             }
-            check_matching_samples(x_test, y_test)?;
-            check_finite_matrix("x_test", x_test)?;
-            check_finite_slice("y_test", y_test)?;
-        }
-        (Some(x_test), None) => {
-            if x_test.n_cols() != v.x_train.n_cols() {
-                return Err(SlimError::ShapeMismatch {
-                    expected: format!(
-                        "x_test with {} columns matching x_train",
-                        v.x_train.n_cols()
-                    ),
-                    actual: format!("{} columns", x_test.n_cols()),
-                });
+            if let Some(y_test) = y_test {
+                check_matching_samples(x_test, y_test)?;
             }
             check_finite_matrix("x_test", x_test)?;
+            if let Some(y_test) = y_test {
+                check_finite_slice("y_test", y_test)?;
+            }
         }
         (None, Some(_)) => {
             return Err(SlimError::InvalidInput(
@@ -347,9 +336,7 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
         ));
     }
     if v.n_jobs == 0 {
-        return Err(SlimError::InvalidConfig(
-            "n_jobs must be at least 1".into(),
-        ));
+        return Err(SlimError::InvalidConfig("n_jobs must be at least 1".into()));
     }
     if v.tournament_size < 2 {
         return Err(SlimError::InvalidConfig(
@@ -415,7 +402,9 @@ pub fn build_thread_pool(n_jobs: usize) -> Result<Option<rayon::ThreadPool>> {
         .build()
         .map(Some)
         .map_err(|err| {
-            SlimError::InvalidConfig(format!("failed to build thread pool ({n_jobs} jobs): {err}"))
+            SlimError::InvalidConfig(format!(
+                "failed to build thread pool ({n_jobs} jobs): {err}"
+            ))
         })
 }
 
@@ -423,9 +412,7 @@ pub fn build_thread_pool(n_jobs: usize) -> Result<Option<rayon::ThreadPool>> {
 /// or `Err(SlimError::InvalidConfig)` for `n_jobs == 0`.
 pub(crate) fn cached_thread_pool(n_jobs: usize) -> Result<Option<Arc<rayon::ThreadPool>>> {
     if n_jobs == 0 {
-        return Err(SlimError::InvalidConfig(
-            "n_jobs must be at least 1".into(),
-        ));
+        return Err(SlimError::InvalidConfig("n_jobs must be at least 1".into()));
     }
     if n_jobs == 1 {
         return Ok(None);
@@ -443,7 +430,9 @@ pub(crate) fn cached_thread_pool(n_jobs: usize) -> Result<Option<Arc<rayon::Thre
         .num_threads(n_jobs)
         .build()
         .map_err(|err| {
-            SlimError::InvalidConfig(format!("failed to build thread pool ({n_jobs} jobs): {err}"))
+            SlimError::InvalidConfig(format!(
+                "failed to build thread pool ({n_jobs} jobs): {err}"
+            ))
         })?;
     let pool = Arc::new(built);
 
@@ -508,11 +497,11 @@ mod tests {
         assert_eq!(y_te.len(), 2);
 
         // In sample_matrix(10, 2), col 0 equals row_idx * 2 == y[row_idx]
-        for r in 0..x_tr.n_rows() {
-            assert_eq!(x_tr.get(r, 0), y_tr[r]);
+        for (r, &yv) in y_tr.iter().enumerate() {
+            assert_eq!(x_tr.get(r, 0), yv);
         }
-        for r in 0..x_te.n_rows() {
-            assert_eq!(x_te.get(r, 0), y_te[r]);
+        for (r, &yv) in y_te.iter().enumerate() {
+            assert_eq!(x_te.get(r, 0), yv);
         }
 
         assert!(train_test_split(&x, &[1.0, 2.0], 0.2, true, 0).is_err());
@@ -733,15 +722,17 @@ mod tests {
         assert!(validate_ms_bounds(1.0, 0.0).is_err());
         assert!(validate_ms_bounds(0.0, f64::NAN).is_err());
 
-        assert!(validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::Rmse), true).is_ok());
-        assert!(validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::R2), false).is_ok());
+        assert!(
+            validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::Rmse), true).is_ok()
+        );
+        assert!(
+            validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::R2), false).is_ok()
+        );
         assert!(matches!(
             validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::R2), true),
             Err(SlimError::InvalidConfig(_))
         ));
-        assert!(
-            validate_fitness_direction(&FitnessMetric::custom("c", |_, _| 0.0), true).is_ok()
-        );
+        assert!(validate_fitness_direction(&FitnessMetric::custom("c", |_, _| 0.0), true).is_ok());
     }
 
     #[test]
@@ -766,8 +757,12 @@ mod tests {
             Err(SlimError::InvalidConfig(_))
         ));
         assert!(cached_thread_pool(1).unwrap().is_none());
-        let cached_a = cached_thread_pool(2).unwrap().expect("expected cached pool");
-        let cached_b = cached_thread_pool(2).unwrap().expect("expected cached pool");
+        let cached_a = cached_thread_pool(2)
+            .unwrap()
+            .expect("expected cached pool");
+        let cached_b = cached_thread_pool(2)
+            .unwrap()
+            .expect("expected cached pool");
         assert_eq!(cached_a.current_num_threads(), 2);
         assert!(Arc::ptr_eq(&cached_a, &cached_b));
     }

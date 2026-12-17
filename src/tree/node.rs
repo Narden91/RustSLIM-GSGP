@@ -1,11 +1,12 @@
 use crate::fitness::{PreparedMetric, TiledFitnessAcc};
-use crate::functions::{sigmoid, sigmoid_slice_in_place, PROTECTED_DIV_THRESHOLD};
+use crate::functions::{apply_op_scalar_clamped, is_safe_divisor, sigmoid, sigmoid_slice_in_place};
 use crate::types::{FunctionOp, Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
 const TILE: usize = 256;
-const RECURSIVE_DEPTH_LIMIT: usize = 32;
+/// Recursion depth after which tree walkers switch to an explicit heap stack.
+pub(super) const RECURSIVE_DEPTH_LIMIT: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 enum FastEval {
@@ -225,6 +226,17 @@ impl ExprNode {
         }
     }
 
+    /// Pops two built children (right on top) and pushes their `op` parent, for iterative rebuilds.
+    pub(super) fn push_built_binary(values: &mut Vec<Self>, op: FunctionOp) {
+        let right = values.pop().expect("right child built");
+        let left = values.pop().expect("left child built");
+        values.push(Self::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        });
+    }
+
     #[cold]
     fn clone_iterative(&self) -> Self {
         enum Frame<'a> {
@@ -247,15 +259,7 @@ impl ExprNode {
                         frames.push(Frame::Visit(left));
                     }
                 },
-                Frame::Build(op) => {
-                    let right = values.pop().expect("right child built");
-                    let left = values.pop().expect("left child built");
-                    values.push(Self::Binary {
-                        op,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    });
-                }
+                Frame::Build(op) => Self::push_built_binary(&mut values, op),
             }
         }
 
@@ -612,9 +616,9 @@ impl ExprNode {
         if let Some(fast) = try_fast_eval(self, x.n_cols())? {
             return match fast {
                 FastEval::Col(col) => Ok(metric.evaluate(y_true, x.col(col))),
-                FastEval::Const(c) => {
-                    Ok(eval_const_prepared_fitness(c, y_true, metric, scratch, pred_buf))
-                }
+                FastEval::Const(c) => Ok(eval_const_prepared_fitness(
+                    c, y_true, metric, scratch, pred_buf,
+                )),
                 FastEval::ColCol(..) | FastEval::ColConst(..) | FastEval::ConstCol(..) => {
                     scratch.ensure_tile_stack(1);
                     let mut acc = TiledFitnessAcc::new(metric);
@@ -639,9 +643,9 @@ impl ExprNode {
 
         match compile_program(self, x.n_cols(), scratch)? {
             CompiledPlan::Col(col) => Ok(metric.evaluate(y_true, x.col(col))),
-            CompiledPlan::Const(c) => {
-                Ok(eval_const_prepared_fitness(c, y_true, metric, scratch, pred_buf))
-            }
+            CompiledPlan::Const(c) => Ok(eval_const_prepared_fitness(
+                c, y_true, metric, scratch, pred_buf,
+            )),
             CompiledPlan::Program { max_stack } => {
                 scratch.ensure_tile_stack(max_stack);
                 let mut acc = TiledFitnessAcc::new(metric);
@@ -870,7 +874,7 @@ fn try_fast_eval(node: &ExprNode, n_cols: usize) -> Result<Option<FastEval>> {
             }
             (ExprNode::Terminal(c), ExprNode::Constant(b)) => {
                 validate_terminal(*c, n_cols)?;
-                if *op == FunctionOp::Divide && !(b.abs() > PROTECTED_DIV_THRESHOLD) {
+                if *op == FunctionOp::Divide && !is_safe_divisor(*b) {
                     Ok(Some(FastEval::Const(1.0)))
                 } else {
                     Ok(Some(FastEval::ColConst(*op, *c, *b)))
@@ -977,7 +981,8 @@ fn compile_program(
     }
 
     scratch.ops.clear();
-    let root_val = compile_node_bounded(root, n_cols, 0, &mut scratch.ops, &mut scratch.compile_vals)?;
+    let root_val =
+        compile_node_bounded(root, n_cols, 0, &mut scratch.ops, &mut scratch.compile_vals)?;
 
     match root_val {
         CompileVal::Const(c) => Ok(CompiledPlan::Const(c)),
@@ -1061,7 +1066,7 @@ fn combine_compiled(
             CompileVal::Const(apply_op_scalar_clamped(op, a, b))
         }
         (CompileVal::Col(c), CompileVal::Const(b)) => {
-            if op == FunctionOp::Divide && !(b.abs() > PROTECTED_DIV_THRESHOLD) {
+            if op == FunctionOp::Divide && !is_safe_divisor(b) {
                 return CompileVal::Const(1.0);
             }
             let ops_start = ops.len();
@@ -1079,7 +1084,7 @@ fn combine_compiled(
             CompileVal::Stack { ops_start }
         }
         (CompileVal::Stack { ops_start }, CompileVal::Const(b)) => {
-            if op == FunctionOp::Divide && !(b.abs() > PROTECTED_DIV_THRESHOLD) {
+            if op == FunctionOp::Divide && !is_safe_divisor(b) {
                 ops.truncate(ops_start);
                 return CompileVal::Const(1.0);
             }
@@ -1130,13 +1135,7 @@ fn compute_max_stack(ops: &[RpnOp]) -> usize {
     max_stack
 }
 
-fn eval_tile(
-    ops: &[RpnOp],
-    x: &Matrix,
-    start: usize,
-    len: usize,
-    tile_stack: &mut [[f64; TILE]],
-) {
+fn eval_tile(ops: &[RpnOp], x: &Matrix, start: usize, len: usize, tile_stack: &mut [[f64; TILE]]) {
     debug_assert!(len <= TILE);
     let end = start + len;
     let mut sp = 0usize;
@@ -1192,16 +1191,6 @@ fn eval_tile(
     debug_assert_eq!(sp, 1);
 }
 
-#[inline]
-fn apply_op_scalar_clamped(op: FunctionOp, a: f64, b: f64) -> f64 {
-    match op {
-        FunctionOp::Add => clamp_add(a, b),
-        FunctionOp::Subtract => clamp_sub(a, b),
-        FunctionOp::Multiply => clamp_mul(a, b),
-        FunctionOp::Divide => clamp_div(a, b),
-    }
-}
-
 #[inline(always)]
 fn clamp_add(a: f64, b: f64) -> f64 {
     (a + b).clamp(CLAMP_MIN, CLAMP_MAX)
@@ -1220,7 +1209,7 @@ fn clamp_mul(a: f64, b: f64) -> f64 {
 /// Branchless protected division with clamping so LLVM auto-vectorizes into packed `divpd`/`vdivpd`.
 #[inline(always)]
 fn clamp_div(a: f64, b: f64) -> f64 {
-    let ok = b.abs() > PROTECTED_DIV_THRESHOLD;
+    let ok = is_safe_divisor(b);
     let num = if ok { a } else { 1.0 };
     let den = if ok { b } else { 1.0 };
     (num / den).clamp(CLAMP_MIN, CLAMP_MAX)
@@ -1228,7 +1217,7 @@ fn clamp_div(a: f64, b: f64) -> f64 {
 
 #[inline(always)]
 fn clamp_div_valid_rhs(a: f64, b: f64) -> f64 {
-    debug_assert!(b.abs() > PROTECTED_DIV_THRESHOLD);
+    debug_assert!(is_safe_divisor(b));
     (a / b).clamp(CLAMP_MIN, CLAMP_MAX)
 }
 
@@ -1253,12 +1242,7 @@ fn map_lhs_slice_rhs_mut(lhs: &[f64], rhs: &mut [f64], f: impl Fn(f64, f64) -> f
 }
 
 #[inline(always)]
-fn map_slice_slice_into(
-    lhs: &[f64],
-    rhs: &[f64],
-    out: &mut [f64],
-    f: impl Fn(f64, f64) -> f64,
-) {
+fn map_slice_slice_into(lhs: &[f64], rhs: &[f64], out: &mut [f64], f: impl Fn(f64, f64) -> f64) {
     let n = out.len().min(lhs.len()).min(rhs.len());
     let lhs = &lhs[..n];
     let rhs = &rhs[..n];
@@ -1423,7 +1407,11 @@ mod tests {
 
         let nested = bin(
             FunctionOp::Add,
-            bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(0),
+                ExprNode::Terminal(1),
+            ),
             ExprNode::Constant(-1.0),
         );
         assert_eq!(nested.depth_and_node_count(), (3, 5));
@@ -1440,26 +1428,51 @@ mod tests {
     fn eval_arithmetic_and_protected_div() {
         let x = sample_matrix();
 
-        assert_eq!(ExprNode::Terminal(0).eval(&x).unwrap(), vec![2.0, -3.0, 10.0]);
-        assert_eq!(ExprNode::Constant(5.0).eval(&x).unwrap(), vec![5.0, 5.0, 5.0]);
+        assert_eq!(
+            ExprNode::Terminal(0).eval(&x).unwrap(),
+            vec![2.0, -3.0, 10.0]
+        );
+        assert_eq!(
+            ExprNode::Constant(5.0).eval(&x).unwrap(),
+            vec![5.0, 5.0, 5.0]
+        );
 
-        let add = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let add = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
         assert_eq!(add.eval(&x).unwrap(), vec![6.0, -3.0, 10.0005]);
 
-        let sub = bin(FunctionOp::Subtract, ExprNode::Terminal(0), ExprNode::Constant(1.0));
+        let sub = bin(
+            FunctionOp::Subtract,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(1.0),
+        );
         assert_eq!(sub.eval(&x).unwrap(), vec![1.0, -4.0, 9.0]);
 
         // Ensure all operand combinations preserve operand order for non-commutative ops.
         let sub_borrowed_owned = bin(
             FunctionOp::Subtract,
             ExprNode::Terminal(0),
-            bin(FunctionOp::Add, ExprNode::Terminal(1), ExprNode::Constant(1.0)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(1),
+                ExprNode::Constant(1.0),
+            ),
         );
-        assert_eq!(sub_borrowed_owned.eval(&x).unwrap(), vec![-3.0, -4.0, 8.9995]);
+        assert_eq!(
+            sub_borrowed_owned.eval(&x).unwrap(),
+            vec![-3.0, -4.0, 8.9995]
+        );
 
         let div_owned_borrowed = bin(
             FunctionOp::Divide,
-            bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(2.0),
+            ),
             ExprNode::Terminal(1),
         );
         assert_eq!(div_owned_borrowed.eval(&x).unwrap(), vec![1.0, 1.0, 1.0]);
@@ -1467,7 +1480,11 @@ mod tests {
         let div_borrowed_owned = bin(
             FunctionOp::Divide,
             ExprNode::Terminal(0),
-            bin(FunctionOp::Add, ExprNode::Terminal(1), ExprNode::Constant(2.0)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(1),
+                ExprNode::Constant(2.0),
+            ),
         );
         assert_eq!(
             div_borrowed_owned.eval(&x).unwrap(),
@@ -1475,7 +1492,11 @@ mod tests {
         );
 
         // Protected division: |rhs| > 0.001 divides; <= 0.001 yields 1.0.
-        let div = bin(FunctionOp::Divide, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let div = bin(
+            FunctionOp::Divide,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
         assert_eq!(div.eval(&x).unwrap(), vec![0.5, 1.0, 1.0]);
 
         // Exact boundary |rhs| == 0.001 must yield 1.0.
@@ -1487,7 +1508,11 @@ mod tests {
     #[test]
     fn eval_out_of_bounds_terminal_errors() {
         let x = sample_matrix();
-        let bad = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(2));
+        let bad = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(2),
+        );
         assert!(matches!(bad.eval(&x), Err(SlimError::InvalidInput(_))));
 
         // Even inside a constant-folded protected division, OOB terminals must still error.
@@ -1496,20 +1521,31 @@ mod tests {
             ExprNode::Terminal(9),
             ExprNode::Constant(0.0),
         );
-        assert!(matches!(bad_folded.eval(&x), Err(SlimError::InvalidInput(_))));
+        assert!(matches!(
+            bad_folded.eval(&x),
+            Err(SlimError::InvalidInput(_))
+        ));
     }
 
     #[test]
     fn eval_clamps_every_binary_node() {
         let x = Matrix::from_rows(&[vec![1e9, -1e9]]).unwrap();
         // 1e9 * 1e9 = 1e18 -> clamped at intermediate node to 1e12, then - 1e12 = 0.0.
-        let mul = bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(0));
+        let mul = bin(
+            FunctionOp::Multiply,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(0),
+        );
         assert_eq!(mul.eval(&x).unwrap(), vec![CLAMP_MAX]);
 
         let sub_back = bin(FunctionOp::Subtract, mul, ExprNode::Constant(CLAMP_MAX));
         assert_eq!(sub_back.eval(&x).unwrap(), vec![0.0]);
 
-        let neg_mul = bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let neg_mul = bin(
+            FunctionOp::Multiply,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
         assert_eq!(neg_mul.eval(&x).unwrap(), vec![CLAMP_MIN]);
     }
 
@@ -1529,7 +1565,11 @@ mod tests {
     fn format_tuple_indented_debug_and_display() {
         let tree = bin(
             FunctionOp::Multiply,
-            bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(2.0),
+            ),
             ExprNode::Constant(-1.0),
         );
         assert_eq!(
@@ -1690,15 +1730,37 @@ mod tests {
         let mut rows = Vec::with_capacity(270);
         for rep in 0..30 {
             for r in &base_rows {
-                let scale = if rep == 0 { 1.0 } else { 1.0 + rep as f64 * 0.01 };
+                let scale = if rep == 0 {
+                    1.0
+                } else {
+                    1.0 + rep as f64 * 0.01
+                };
                 rows.push(vec![r[0] * scale, r[1]]);
             }
         }
         let x = Matrix::from_rows(&rows).unwrap();
 
-        let owned_l = || bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(1.5));
-        let owned_r = || bin(FunctionOp::Multiply, ExprNode::Terminal(1), ExprNode::Constant(2.0));
-        let scalar_a = || bin(FunctionOp::Subtract, ExprNode::Constant(7.0), ExprNode::Constant(2.0));
+        let owned_l = || {
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(1.5),
+            )
+        };
+        let owned_r = || {
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(1),
+                ExprNode::Constant(2.0),
+            )
+        };
+        let scalar_a = || {
+            bin(
+                FunctionOp::Subtract,
+                ExprNode::Constant(7.0),
+                ExprNode::Constant(2.0),
+            )
+        };
         let scalar_small = || ExprNode::Constant(0.0005);
         let scalar_neg_zero = || ExprNode::Constant(-0.0);
         let scalar_nan = || ExprNode::Constant(f64::NAN);
@@ -1710,20 +1772,47 @@ mod tests {
 
         for &op in &ops {
             let cases = [
-                ("Scalar op Scalar", bin(op, scalar_a(), ExprNode::Constant(3.0))),
+                (
+                    "Scalar op Scalar",
+                    bin(op, scalar_a(), ExprNode::Constant(3.0)),
+                ),
                 ("Scalar op SmallScalar", bin(op, scalar_a(), scalar_small())),
-                ("Scalar op NegZero", bin(op, ExprNode::Constant(1.0), scalar_neg_zero())),
-                ("Scalar op NaN", bin(op, ExprNode::Constant(1.0), scalar_nan())),
-                ("Scalar op Slice", bin(op, scalar_a(), ExprNode::Terminal(1))),
-                ("Const op Slice (3-node)", bin(op, ExprNode::Constant(5.0), ExprNode::Terminal(1))),
-                ("Slice op Scalar", bin(op, ExprNode::Terminal(0), ExprNode::Constant(3.0))),
-                ("Slice op SmallScalar", bin(op, ExprNode::Terminal(0), scalar_small())),
+                (
+                    "Scalar op NegZero",
+                    bin(op, ExprNode::Constant(1.0), scalar_neg_zero()),
+                ),
+                (
+                    "Scalar op NaN",
+                    bin(op, ExprNode::Constant(1.0), scalar_nan()),
+                ),
+                (
+                    "Scalar op Slice",
+                    bin(op, scalar_a(), ExprNode::Terminal(1)),
+                ),
+                (
+                    "Const op Slice (3-node)",
+                    bin(op, ExprNode::Constant(5.0), ExprNode::Terminal(1)),
+                ),
+                (
+                    "Slice op Scalar",
+                    bin(op, ExprNode::Terminal(0), ExprNode::Constant(3.0)),
+                ),
+                (
+                    "Slice op SmallScalar",
+                    bin(op, ExprNode::Terminal(0), scalar_small()),
+                ),
                 ("Slice op NaN", bin(op, ExprNode::Terminal(0), scalar_nan())),
                 ("Scalar op Owned", bin(op, scalar_a(), owned_r())),
-                ("Owned op Scalar", bin(op, owned_l(), ExprNode::Constant(3.0))),
+                (
+                    "Owned op Scalar",
+                    bin(op, owned_l(), ExprNode::Constant(3.0)),
+                ),
                 ("Owned op SmallScalar", bin(op, owned_l(), scalar_small())),
                 ("Owned op NaN", bin(op, owned_l(), scalar_nan())),
-                ("Slice op Slice", bin(op, ExprNode::Terminal(0), ExprNode::Terminal(1))),
+                (
+                    "Slice op Slice",
+                    bin(op, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+                ),
                 ("Owned op Slice", bin(op, owned_l(), ExprNode::Terminal(1))),
                 ("Slice op Owned", bin(op, ExprNode::Terminal(0), owned_r())),
                 ("Owned op Owned", bin(op, owned_l(), owned_r())),
@@ -1741,21 +1830,35 @@ mod tests {
                 tree.eval_into(&x, &mut scratch, &mut out).unwrap();
                 let via_log = tree.eval_logistic(&x).unwrap();
                 let via_log_scratch = tree.eval_logistic_with_scratch(&x, &mut scratch).unwrap();
-                tree.eval_logistic_into(&x, &mut scratch, &mut out_log).unwrap();
+                tree.eval_logistic_into(&x, &mut scratch, &mut out_log)
+                    .unwrap();
 
                 assert_bits_eq(&via_eval, &expected, &format!("{label} eval"));
-                assert_bits_eq(&via_scratch, &expected, &format!("{label} eval_with_scratch"));
+                assert_bits_eq(
+                    &via_scratch,
+                    &expected,
+                    &format!("{label} eval_with_scratch"),
+                );
                 assert_bits_eq(&out, &expected, &format!("{label} eval_into"));
                 assert_bits_eq(&via_log, &via_log_scratch, &format!("{label} log parity"));
                 assert_bits_eq(&via_log, &out_log, &format!("{label} log_into parity"));
-                assert_close_or_nan(&via_log, &expected_log, 2e-15, &format!("{label} eval_logistic"));
+                assert_close_or_nan(
+                    &via_log,
+                    &expected_log,
+                    2e-15,
+                    &format!("{label} eval_logistic"),
+                );
             }
         }
 
         // Verify constant folding on pure-constant trees compiles to Const without touching tiles.
         let const_tree = bin(
             FunctionOp::Multiply,
-            bin(FunctionOp::Add, ExprNode::Constant(1e9), ExprNode::Constant(1e9)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Constant(1e9),
+                ExprNode::Constant(1e9),
+            ),
             ExprNode::Constant(1e9),
         );
         let mut fold_scratch = EvalScratch::new();
@@ -1771,8 +1874,16 @@ mod tests {
         let x = sample_matrix();
         let tree = bin(
             FunctionOp::Subtract,
-            bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1)),
-            bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Terminal(1),
+            ),
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(2.0),
+            ),
         );
 
         let mut scratch = EvalScratch::new();
@@ -1812,12 +1923,28 @@ mod tests {
         let trees = [
             ExprNode::Constant(3.25),
             ExprNode::Terminal(0),
-            bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1)),
-            bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
-            bin(FunctionOp::Subtract, ExprNode::Constant(4.5), ExprNode::Terminal(1)),
+            bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Terminal(1),
+            ),
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(2.0),
+            ),
             bin(
                 FunctionOp::Subtract,
-                bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
+                ExprNode::Constant(4.5),
+                ExprNode::Terminal(1),
+            ),
+            bin(
+                FunctionOp::Subtract,
+                bin(
+                    FunctionOp::Multiply,
+                    ExprNode::Terminal(0),
+                    ExprNode::Constant(2.0),
+                ),
                 ExprNode::Terminal(1),
             ),
         ];
@@ -1913,9 +2040,16 @@ mod tests {
             deep_b = bin(FunctionOp::Add, deep_b, ExprNode::Constant(i as f64));
             let c_overflow = if i == 0 { -1.0 } else { i as f64 };
             let c_small = if i == 199 { -1.0 } else { i as f64 };
-            deep_diff_overflow =
-                bin(FunctionOp::Add, deep_diff_overflow, ExprNode::Constant(c_overflow));
-            deep_diff_small = bin(FunctionOp::Add, deep_diff_small, ExprNode::Constant(c_small));
+            deep_diff_overflow = bin(
+                FunctionOp::Add,
+                deep_diff_overflow,
+                ExprNode::Constant(c_overflow),
+            );
+            deep_diff_small = bin(
+                FunctionOp::Add,
+                deep_diff_small,
+                ExprNode::Constant(c_small),
+            );
         }
         let ka = ExprKey(deep_a);
         let kb = ExprKey(deep_b);

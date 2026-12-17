@@ -69,7 +69,13 @@ fn test_gp_invalid_configs_and_shapes() {
     ));
     let x_wrong_cols = Matrix::from_rows(&[vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
     assert!(matches!(
-        gp(&x_train, &y_train, Some(&x_wrong_cols), Some(&y_test), &base),
+        gp(
+            &x_train,
+            &y_train,
+            Some(&x_wrong_cols),
+            Some(&y_test),
+            &base
+        ),
         Err(SlimError::ShapeMismatch { .. })
     ));
     assert!(matches!(
@@ -83,27 +89,84 @@ fn test_gp_invalid_configs_and_shapes() {
 
     // Config errors
     let bad_configs = [
-        GpConfig { pop_size: 0, ..base.clone() },
-        GpConfig { n_iter: 0, ..base.clone() },
-        GpConfig { init_depth: 1, ..base.clone() },
-        GpConfig { prob_const: 1.5, ..base.clone() },
-        GpConfig { prob_const: -0.1, ..base.clone() },
-        GpConfig { prob_const: f64::NAN, ..base.clone() },
-        GpConfig { p_xo: 1.1, ..base.clone() },
-        GpConfig { p_xo: -0.2, ..base.clone() },
-        GpConfig { p_xo: f64::NAN, ..base.clone() },
-        GpConfig { init_depth: 5, max_depth: Some(4), ..base.clone() },
-        GpConfig { n_jobs: 0, ..base.clone() },
-        GpConfig { tournament_size: 1, ..base.clone() },
-        GpConfig { elitism: true, n_elites: 0, ..base.clone() },
-        GpConfig { elitism: true, n_elites: 11, ..base.clone() },
-        GpConfig { tree_functions: vec![], ..base.clone() },
-        GpConfig { tree_constants: vec![], ..base.clone() },
-        GpConfig { tree_constants: vec![1.0, f64::INFINITY], ..base.clone() },
+        GpConfig {
+            pop_size: 0,
+            ..base.clone()
+        },
+        GpConfig {
+            n_iter: 0,
+            ..base.clone()
+        },
+        GpConfig {
+            init_depth: 1,
+            ..base.clone()
+        },
+        GpConfig {
+            prob_const: 1.5,
+            ..base.clone()
+        },
+        GpConfig {
+            prob_const: -0.1,
+            ..base.clone()
+        },
+        GpConfig {
+            prob_const: f64::NAN,
+            ..base.clone()
+        },
+        GpConfig {
+            p_xo: 1.1,
+            ..base.clone()
+        },
+        GpConfig {
+            p_xo: -0.2,
+            ..base.clone()
+        },
+        GpConfig {
+            p_xo: f64::NAN,
+            ..base.clone()
+        },
+        GpConfig {
+            init_depth: 5,
+            max_depth: Some(4),
+            ..base.clone()
+        },
+        GpConfig {
+            n_jobs: 0,
+            ..base.clone()
+        },
+        GpConfig {
+            tournament_size: 1,
+            ..base.clone()
+        },
+        GpConfig {
+            elitism: true,
+            n_elites: 0,
+            ..base.clone()
+        },
+        GpConfig {
+            elitism: true,
+            n_elites: 11,
+            ..base.clone()
+        },
+        GpConfig {
+            tree_functions: vec![],
+            ..base.clone()
+        },
+        GpConfig {
+            tree_constants: vec![],
+            ..base.clone()
+        },
+        GpConfig {
+            tree_constants: vec![1.0, f64::INFINITY],
+            ..base.clone()
+        },
     ];
     for cfg in &bad_configs {
         assert!(
-            matches!(gp(&x_train, &y_train, None, None, cfg), Err(SlimError::InvalidConfig(_))),
+            matches!(
+                gp(&x_train, &y_train, None, None, cfg),
+                Err(SlimError::InvalidConfig(_))
+            ),
             "expected InvalidConfig for {cfg:?}"
         );
     }
@@ -329,14 +392,19 @@ fn test_gp_csv_logging_levels_1_to_4_and_none() {
                 assert!(fit_std.is_finite() && fit_std >= 0.0);
             }
             if matches!(level, LogLevel::Population | LogLevel::Full) {
-                let nodes_col = if level == LogLevel::Population { 10 } else { 12 };
+                let nodes_col = if level == LogLevel::Population {
+                    10
+                } else {
+                    12
+                };
                 let fits_col = nodes_col + 1;
                 assert_eq!(cols[nodes_col].split_whitespace().count(), pop_size);
                 assert_eq!(cols[fits_col].split_whitespace().count(), pop_size);
             }
         }
 
-        let settings_content = fs::read_to_string(&settings_path).expect("settings CSV should exist");
+        let settings_content =
+            fs::read_to_string(&settings_path).expect("settings CSV should exist");
         let settings_lines: Vec<&str> = settings_content.lines().collect();
         assert_eq!(settings_lines.len(), 1);
         assert!(settings_lines[0].starts_with(&format!("{run_id},")));
@@ -379,7 +447,11 @@ fn test_gp_save_and_load_roundtrip() {
     parsed["depth"] = serde_json::json!(9999);
     parsed["node_count"] = serde_json::json!(1);
     let corrupt_path = dir.join("nested").join("corrupt_meta.json");
-    fs::write(&corrupt_path, serde_json::to_string_pretty(&parsed).unwrap()).unwrap();
+    fs::write(
+        &corrupt_path,
+        serde_json::to_string_pretty(&parsed).unwrap(),
+    )
+    .unwrap();
 
     let repaired = GpIndividual::load_from_file(&corrupt_path).unwrap();
     let _ = fs::remove_dir_all(&dir);
@@ -467,7 +539,10 @@ fn test_gp_ppb_regression_sanity() {
         "elitism must keep train RMSE non-increasing: {train_rmse} > {}",
         early.fitness.unwrap()
     );
-    assert!(train_rmse.is_finite() && train_rmse < 35.0, "train_rmse={train_rmse}");
+    assert!(
+        train_rmse.is_finite() && train_rmse < 35.0,
+        "train_rmse={train_rmse}"
+    );
     assert!(val_rmse.is_finite(), "val_rmse={val_rmse}");
     assert!(test_rmse.is_finite(), "test_rmse={test_rmse}");
     assert!(elite.depth <= 15);

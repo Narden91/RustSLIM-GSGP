@@ -287,8 +287,22 @@ fn test_gsgp_n_jobs_parallelism_matches_single_threaded_exactly() {
             ..cfg_single.clone()
         };
 
-        let r1 = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_single).unwrap();
-        let r4 = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_parallel).unwrap();
+        let r1 = gsgp(
+            &x_train,
+            &y_train,
+            Some(&x_test),
+            Some(&y_test),
+            &cfg_single,
+        )
+        .unwrap();
+        let r4 = gsgp(
+            &x_train,
+            &y_train,
+            Some(&x_test),
+            Some(&y_test),
+            &cfg_parallel,
+        )
+        .unwrap();
 
         assert_eq!(r1.fitness, r4.fitness);
         assert_eq!(r1.test_fitness, r4.test_fitness);
@@ -330,7 +344,12 @@ fn test_gsgp_all_mutators_and_crossover_predict_matches_semantics() {
             let pred_test = elite.predict(&x_test).unwrap();
 
             let label = format!("{mutator:?} (p_xo={p_xo})");
-            assert_slices_close(&pred_train, &elite.train_semantics, 1e-10, &format!("{label} train"));
+            assert_slices_close(
+                &pred_train,
+                &elite.train_semantics,
+                1e-10,
+                &format!("{label} train"),
+            );
             assert_slices_close(
                 &pred_test,
                 elite.test_semantics.as_deref().unwrap(),
@@ -508,7 +527,11 @@ fn test_gsgp_csv_logging_levels_0_to_4() {
 
         let csv_content = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = csv_content.lines().collect();
-        assert_eq!(lines.len(), n_iter + 1, "{stem}: expected gen 0..=n_iter rows");
+        assert_eq!(
+            lines.len(),
+            n_iter + 1,
+            "{stem}: expected gen 0..=n_iter rows"
+        );
 
         let mut run_id = String::new();
         for (gen, line) in lines.iter().enumerate() {
@@ -568,7 +591,11 @@ fn test_gsgp_modes_maximization_custom_metric_initializers_and_pop_size_1() {
     assert!(custom_elite.test_fitness.is_none());
 
     // All three initializers.
-    for initializer in [InitializerKind::Rhh, InitializerKind::Grow, InitializerKind::Full] {
+    for initializer in [
+        InitializerKind::Rhh,
+        InitializerKind::Grow,
+        InitializerKind::Full,
+    ] {
         let init_cfg = GsgpConfig {
             initializer,
             ..base_fast_config()
@@ -650,8 +677,7 @@ fn test_gsgp_ppb_sanity_and_reproducibility() {
     let dataset = load_ppb().unwrap();
     let (x_train, x_temp, y_train, y_temp) =
         train_test_split(&dataset.x, &dataset.y, 0.4, true, 0).unwrap();
-    let (x_val, x_test, y_val, y_test) =
-        train_test_split(&x_temp, &y_temp, 0.5, true, 0).unwrap();
+    let (x_val, x_test, y_val, y_test) = train_test_split(&x_temp, &y_temp, 0.5, true, 0).unwrap();
 
     let cfg = GsgpConfig {
         dataset_name: "ppb".to_string(),

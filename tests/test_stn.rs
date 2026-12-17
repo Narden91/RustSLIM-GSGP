@@ -68,12 +68,7 @@ fn base_block(expr: ExprNode) -> Arc<SlimBlock> {
     Arc::new(SlimBlock::Base(expr))
 }
 
-fn two_tree_delta(
-    t1: ExprNode,
-    t2: ExprNode,
-    ms: f64,
-    operator: SlimOperator,
-) -> Arc<SlimBlock> {
+fn two_tree_delta(t1: ExprNode, t2: ExprNode, ms: f64, operator: SlimOperator) -> Arc<SlimBlock> {
     Arc::new(SlimBlock::TwoTreeDelta {
         tree1: t1,
         tree2: t2,
@@ -278,7 +273,10 @@ fn test_classify_transition_all_four_kinds() {
 
     // Inflate: exact single-block append (even across fresh Arcs and -0.0 normalization).
     assert_eq!(
-        classify_transition(&[Arc::clone(&b0)], &[Arc::clone(&b0_neg_zero), Arc::clone(&d1)]),
+        classify_transition(
+            &[Arc::clone(&b0)],
+            &[Arc::clone(&b0_neg_zero), Arc::clone(&d1)]
+        ),
         TransitionKind::Inflate
     );
     assert_eq!(
@@ -731,6 +729,27 @@ fn test_synthetic_ochoa_metrics_dot_and_json_roundtrip() {
     let disk_json = fs::read_to_string(&path).unwrap();
     assert_eq!(disk_json, json);
     let _ = fs::remove_dir_all(&dir);
+
+    // Non-finite fitness values must survive a JSON roundtrip instead of failing on `null`.
+    let mut non_finite = graph.clone();
+    non_finite.nodes[0].best_train_fitness = f64::NAN;
+    non_finite.nodes[0].mean_train_fitness = f64::NAN;
+    non_finite.nodes[0].best_test_fitness = Some(f64::INFINITY);
+    non_finite.edges[0].mean_fitness_delta = f64::NEG_INFINITY;
+    non_finite.metrics.best_fitness = f64::NAN;
+    non_finite.metrics.per_run[0].final_train_fitness = f64::INFINITY;
+    let nf_json = non_finite.to_json_pretty().unwrap();
+    let nf_parsed: StnGraph = serde_json::from_str(&nf_json).unwrap();
+    assert!(nf_parsed.nodes[0].best_train_fitness.is_nan());
+    assert!(nf_parsed.nodes[0].mean_train_fitness.is_nan());
+    assert_eq!(nf_parsed.nodes[0].best_test_fitness, Some(f64::INFINITY));
+    assert_eq!(nf_parsed.edges[0].mean_fitness_delta, f64::NEG_INFINITY);
+    assert!(nf_parsed.metrics.best_fitness.is_nan());
+    assert_eq!(
+        nf_parsed.metrics.per_run[0].final_train_fitness,
+        f64::INFINITY
+    );
+    assert_eq!(nf_parsed.to_json_pretty().unwrap(), nf_json);
 }
 
 #[test]
@@ -753,7 +772,14 @@ fn test_self_loops_and_maximization_mode() {
         minimization: false,
         total_generations: 4,
         events: vec![
-            make_event(0, 1, vec![Arc::clone(&b0)], 0.50, None, Some(vec![1.231, f64::NAN, f64::INFINITY])),
+            make_event(
+                0,
+                1,
+                vec![Arc::clone(&b0)],
+                0.50,
+                None,
+                Some(vec![1.231, f64::NAN, f64::INFINITY]),
+            ),
             make_event(
                 1,
                 1,
@@ -762,7 +788,14 @@ fn test_self_loops_and_maximization_mode() {
                 None,
                 Some(vec![1.234, f64::NAN, f64::INFINITY]),
             ),
-            make_event(2, 1, vec![Arc::clone(&b0)], 0.90, None, Some(vec![2.50, 0.0, f64::NEG_INFINITY])),
+            make_event(
+                2,
+                1,
+                vec![Arc::clone(&b0)],
+                0.90,
+                None,
+                Some(vec![2.50, 0.0, f64::NEG_INFINITY]),
+            ),
             make_event(
                 3,
                 1,
@@ -799,7 +832,10 @@ fn test_self_loops_and_maximization_mode() {
     b_loops.add_trajectory(&traj).unwrap();
     let g_loops = b_loops.build().unwrap();
     assert_eq!(g_loops.metrics.n_edges, 3);
-    assert!(g_loops.edges.iter().any(|e| e.source == "n0" && e.target == "n0"));
+    assert!(g_loops
+        .edges
+        .iter()
+        .any(|e| e.source == "n0" && e.target == "n0"));
     assert_eq!(g_loops.metrics.per_run[0].path_length_to_best, Some(2));
 }
 
@@ -841,7 +877,14 @@ fn test_stn_error_handling() {
 
     // Zero hold_len rejected.
     let zero_hold = RunTrajectory {
-        events: vec![make_event(0, 0, vec![base_block(ExprNode::Terminal(0))], 1.0, None, None)],
+        events: vec![make_event(
+            0,
+            0,
+            vec![base_block(ExprNode::Terminal(0))],
+            1.0,
+            None,
+            None,
+        )],
         ..empty_traj.clone()
     };
     assert!(matches!(

@@ -72,15 +72,28 @@ fn test_parity_gp_tree_eval_clamping_metadata_and_representation() {
         FunctionOp::Add,
         bin(
             FunctionOp::Multiply,
-            bin(FunctionOp::Subtract, ExprNode::Terminal(0), ExprNode::Constant(-1.0)),
-            bin(FunctionOp::Divide, ExprNode::Terminal(1), ExprNode::Terminal(2)),
+            bin(
+                FunctionOp::Subtract,
+                ExprNode::Terminal(0),
+                ExprNode::Constant(-1.0),
+            ),
+            bin(
+                FunctionOp::Divide,
+                ExprNode::Terminal(1),
+                ExprNode::Terminal(2),
+            ),
         ),
         ExprNode::Constant(2.0),
     );
     let ind1 = GpIndividual::from_expr(tree1);
 
     let expected_eval1 = [11.0, 1.0, 4.5, 3.0, 4877.0, 5.25];
-    assert_slice_close(&ind1.predict(&x_gp).unwrap(), &expected_eval1, 1e-12, "gp_tree1");
+    assert_slice_close(
+        &ind1.predict(&x_gp).unwrap(),
+        &expected_eval1,
+        1e-12,
+        "gp_tree1",
+    );
     assert_eq!(ind1.depth, 4);
     assert_eq!(ind1.node_count, 9);
     assert_eq!(
@@ -113,7 +126,11 @@ fn test_parity_gp_tree_eval_clamping_metadata_and_representation() {
 
     let tree2 = bin(
         FunctionOp::Add,
-        bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+        bin(
+            FunctionOp::Multiply,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        ),
         ExprNode::Constant(3.0),
     );
     let ind2 = GpIndividual::from_expr(tree2);
@@ -132,7 +149,11 @@ fn test_parity_gp_tree_eval_clamping_metadata_and_representation() {
 
     let tree3 = bin(
         FunctionOp::Subtract,
-        bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+        bin(
+            FunctionOp::Multiply,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        ),
         ExprNode::Constant(5.0),
     );
     let ind3 = GpIndividual::from_expr(tree3);
@@ -163,7 +184,12 @@ fn test_parity_all_six_fitness_metrics() {
         1e-14,
         "signed_errors",
     );
-    assert_close(r2_score(&y_true, &y_pred), 0.9536340852130326, 1e-14, "r2_score");
+    assert_close(
+        r2_score(&y_true, &y_pred),
+        0.9536340852130326,
+        1e-14,
+        "r2_score",
+    );
 }
 
 #[test]
@@ -202,10 +228,26 @@ fn test_parity_gsgp_mutators_and_crossover() {
     let x = gsgp_slim_matrix();
     let ms = 0.37_f64;
 
-    let p1 = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0));
-    let p2 = bin(FunctionOp::Multiply, ExprNode::Terminal(1), ExprNode::Constant(-1.0));
-    let r1 = bin(FunctionOp::Subtract, ExprNode::Terminal(2), ExprNode::Terminal(0));
-    let r2 = bin(FunctionOp::Divide, ExprNode::Terminal(0), ExprNode::Terminal(1));
+    let p1 = bin(
+        FunctionOp::Add,
+        ExprNode::Terminal(0),
+        ExprNode::Constant(2.0),
+    );
+    let p2 = bin(
+        FunctionOp::Multiply,
+        ExprNode::Terminal(1),
+        ExprNode::Constant(-1.0),
+    );
+    let r1 = bin(
+        FunctionOp::Subtract,
+        ExprNode::Terminal(2),
+        ExprNode::Terminal(0),
+    );
+    let r2 = bin(
+        FunctionOp::Divide,
+        ExprNode::Terminal(0),
+        ExprNode::Terminal(1),
+    );
 
     let p1_sem = p1.eval(&x).unwrap();
     let p2_sem = p2.eval(&x).unwrap();
@@ -248,7 +290,12 @@ fn test_parity_gsgp_mutators_and_crossover() {
         2,
     );
     assert_slice_close(&sem_std2, &expected_std2, 1e-12, "gsgp_std2_sem");
-    assert_slice_close(&tree_std2.predict(&x).unwrap(), &expected_std2, 1e-12, "gsgp_std2_predict");
+    assert_slice_close(
+        &tree_std2.predict(&x).unwrap(),
+        &expected_std2,
+        1e-12,
+        "gsgp_std2_predict",
+    );
 
     // 2. standard_one_tree_geometric_mutation
     // Rust GsgpTree::predict matches Python's training semantics (fixing Python Tree.predict's
@@ -272,7 +319,12 @@ fn test_parity_gsgp_mutators_and_crossover() {
         2,
     );
     assert_slice_close(&sem_std1, &expected_std1, 1e-12, "gsgp_std1_sem");
-    assert_slice_close(&tree_std1.predict(&x).unwrap(), &expected_std1, 1e-12, "gsgp_std1_predict");
+    assert_slice_close(
+        &tree_std1.predict(&x).unwrap(),
+        &expected_std1,
+        1e-12,
+        "gsgp_std1_predict",
+    );
 
     // 3. product_two_trees_geometric_mutation
     let expected_prod2 = [
@@ -295,7 +347,12 @@ fn test_parity_gsgp_mutators_and_crossover() {
         2,
     );
     assert_slice_close(&sem_prod2, &expected_prod2, 1e-12, "gsgp_prod2_sem");
-    assert_slice_close(&tree_prod2.predict(&x).unwrap(), &expected_prod2, 1e-12, "gsgp_prod2_predict");
+    assert_slice_close(
+        &tree_prod2.predict(&x).unwrap(),
+        &expected_prod2,
+        1e-12,
+        "gsgp_prod2_predict",
+    );
 
     // 4. product_one_trees_geometric_mutation
     let expected_prod1 = [
@@ -317,7 +374,12 @@ fn test_parity_gsgp_mutators_and_crossover() {
         2,
     );
     assert_slice_close(&sem_prod1, &expected_prod1, 1e-12, "gsgp_prod1_sem");
-    assert_slice_close(&tree_prod1.predict(&x).unwrap(), &expected_prod1, 1e-12, "gsgp_prod1_predict");
+    assert_slice_close(
+        &tree_prod1.predict(&x).unwrap(),
+        &expected_prod1,
+        1e-12,
+        "gsgp_prod1_predict",
+    );
 
     // 5. geometric_crossover
     let expected_xo = [
@@ -338,7 +400,12 @@ fn test_parity_gsgp_mutators_and_crossover() {
         5,
     );
     assert_slice_close(&sem_xo, &expected_xo, 1e-12, "gsgp_xo_sem");
-    assert_slice_close(&tree_xo.predict(&x).unwrap(), &expected_xo, 1e-12, "gsgp_xo_predict");
+    assert_slice_close(
+        &tree_xo.predict(&x).unwrap(),
+        &expected_xo,
+        1e-12,
+        "gsgp_xo_predict",
+    );
 }
 
 #[test]
@@ -351,21 +418,41 @@ fn test_parity_all_six_slim_variants() {
 
     let b0 = bin(
         FunctionOp::Add,
-        bin(FunctionOp::Multiply, ExprNode::Terminal(0), ExprNode::Constant(2.0)),
+        bin(
+            FunctionOp::Multiply,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(2.0),
+        ),
         ExprNode::Terminal(1),
     );
-    let t1a = bin(FunctionOp::Subtract, ExprNode::Terminal(1), ExprNode::Terminal(2));
+    let t1a = bin(
+        FunctionOp::Subtract,
+        ExprNode::Terminal(1),
+        ExprNode::Terminal(2),
+    );
     let t1b = bin(
         FunctionOp::Divide,
         ExprNode::Terminal(0),
-        bin(FunctionOp::Add, ExprNode::Terminal(2), ExprNode::Constant(3.0)),
+        bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(2),
+            ExprNode::Constant(3.0),
+        ),
     );
     let t2a = bin(
         FunctionOp::Multiply,
-        bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(-1.0)),
+        bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(-1.0),
+        ),
         ExprNode::Terminal(2),
     );
-    let t2b = bin(FunctionOp::Add, ExprNode::Terminal(1), ExprNode::Constant(4.0));
+    let t2b = bin(
+        FunctionOp::Add,
+        ExprNode::Terminal(1),
+        ExprNode::Constant(4.0),
+    );
 
     struct SlimGolden {
         version: SlimVersion,
@@ -517,7 +604,10 @@ fn test_parity_all_six_slim_variants() {
             ind.depth_collection, case.depth_collection,
             "{label} depth_collection mismatch"
         );
-        assert_eq!(ind.nodes_count, case.nodes_count, "{label} nodes_count mismatch");
+        assert_eq!(
+            ind.nodes_count, case.nodes_count,
+            "{label} nodes_count mismatch"
+        );
         assert_eq!(
             ind.nodes_collection, case.nodes_collection,
             "{label} nodes_collection mismatch"

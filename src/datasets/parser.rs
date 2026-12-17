@@ -30,6 +30,14 @@ pub struct DelimitedOptions {
 /// is set, the first non-blank line is skipped. When `opts.drop_first_col` is set,
 /// column 0 of each data row is discarded before parsing numeric values. The final
 /// remaining column becomes `y`, and all preceding columns form `x`.
+///
+/// Fields must be plain numbers. Quoted fields such as `"1.5"` are not unquoted and fail to
+/// parse.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Parse`] for a non-numeric or non-finite field, a ragged row, or input
+/// with no data rows.
 pub fn load_delimited_str(content: &str, opts: DelimitedOptions) -> Result<Dataset> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let start_col = usize::from(opts.drop_first_col);
@@ -66,7 +74,13 @@ pub fn load_delimited_str(content: &str, opts: DelimitedOptions) -> Result<Datas
                 x_flat.reserve(cap);
             }
         }
-        parse_row_into(&fields[start_col..], line_no, start_col, &mut x_flat, &mut y)?;
+        parse_row_into(
+            &fields[start_col..],
+            line_no,
+            start_col,
+            &mut x_flat,
+            &mut y,
+        )?;
     }
 
     let total_cols =
@@ -132,7 +146,9 @@ fn parse_row_into(
     y: &mut Vec<f64>,
 ) -> Result<()> {
     let Some((&target_field, feature_fields)) = numeric_fields.split_last() else {
-        return Err(SlimError::Parse(format!("line {line_no}: empty numeric row")));
+        return Err(SlimError::Parse(format!(
+            "line {line_no}: empty numeric row"
+        )));
     };
     for (offset, &field) in feature_fields.iter().enumerate() {
         x_flat.push(parse_finite_f64(field, line_no, start_col + offset + 1)?);
@@ -166,7 +182,8 @@ mod tests {
 
     #[test]
     fn parse_csv_with_header_and_crlf_and_blank_lines() {
-        let input = "\u{feff}\r\n  x0, x1, y  \r\n\r\n1.0, 2.5, 10.0\r\n  -3.5 , 4.0 , 20.5  \r\n\r\n";
+        let input =
+            "\u{feff}\r\n  x0, x1, y  \r\n\r\n1.0, 2.5, 10.0\r\n  -3.5 , 4.0 , 20.5  \r\n\r\n";
         let ds = load_delimited_str(
             input,
             DelimitedOptions {
@@ -333,7 +350,10 @@ mod tests {
     #[test]
     fn load_csv_and_delimited_file_roundtrip_and_missing_io_error() {
         let mut path: PathBuf = std::env::temp_dir();
-        path.push(format!("slim_gsgp_datasets_test_{}.csv", std::process::id()));
+        path.push(format!(
+            "slim_gsgp_datasets_test_{}.csv",
+            std::process::id()
+        ));
         std::fs::write(&path, "f0,f1,y\n1.5,2.5,3.5\n4.5,5.5,6.5\n").expect("write temp csv");
 
         let ds = load_csv_file(&path, true).expect("load_csv_file should succeed");
@@ -365,6 +385,9 @@ mod tests {
         assert_eq!(ws_ds.y, vec![30.0, 60.0]);
 
         let missing = Path::new("definitely_nonexistent_slim_gsgp_dataset_file.csv");
-        assert!(matches!(load_csv_file(missing, true), Err(SlimError::Io(_))));
+        assert!(matches!(
+            load_csv_file(missing, true),
+            Err(SlimError::Io(_))
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use crate::fs_io::{ensure_parent_dir, read_bounded};
+use crate::fs_io::{ensure_parent_dir, push_csv_escaped, read_bounded};
 use crate::types::{LogLevel, Result, SlimError};
 use serde::Serialize;
 use std::ffi::OsString;
@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-pub use crate::fs_io::write_atomic;
+use crate::fs_io::write_atomic;
 
 /// Run metadata written as the first three columns of every logged CSV row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,21 +127,6 @@ pub fn settings_log_path(log_path: &Path) -> PathBuf {
     match log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => parent.join(file_name),
         None => PathBuf::from(file_name),
-    }
-}
-
-fn push_csv_escaped(buf: &mut String, field: &str) {
-    if field.contains([',', '"', '\n', '\r']) {
-        buf.push('"');
-        for ch in field.chars() {
-            if ch == '"' {
-                buf.push('"');
-            }
-            buf.push(ch);
-        }
-        buf.push('"');
-    } else {
-        buf.push_str(field);
     }
 }
 
@@ -318,10 +303,13 @@ fn parse_csv_rows(content: &str) -> Result<Vec<Vec<String>>> {
 ///
 /// When `experiment_id` is `None`, removes all rows sharing the last row's `run_id`.
 /// Files larger than 256 MiB are rejected with [`SlimError::InvalidInput`].
+///
+/// The file is read, filtered, and atomically replaced. Do not call this while a run is
+/// still logging to `log_path`: rows appended after the read are lost.
 pub fn drop_experiment_from_logger(experiment_id: Option<&str>, log_path: &Path) -> Result<()> {
     let raw = read_bounded(log_path, "log file")?;
-    let content = String::from_utf8(raw)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let content =
+        String::from_utf8(raw).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
     let rows = parse_csv_rows(&content)?;
     if rows.is_empty() {
@@ -732,7 +720,10 @@ mod tests {
 
         // Creates parent directories and new file cleanly with no leftover .tmp files
         write_atomic(&path, b"first version\nline 2\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "first version\nline 2\n");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "first version\nline 2\n"
+        );
         assert_eq!(count_tmp_files(&nested), 0);
 
         // Atomically replaces existing file with shorter and longer payloads
@@ -740,7 +731,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "short\n");
         assert_eq!(count_tmp_files(&nested), 0);
 
-        write_atomic(&path, b"much longer replacement payload for atomic rename\n").unwrap();
+        write_atomic(
+            &path,
+            b"much longer replacement payload for atomic rename\n",
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "much longer replacement payload for atomic rename\n"

@@ -262,12 +262,7 @@ fn finish_euclid(sq: f64, a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-fn compute_row_block(
-    i0: usize,
-    unique_vecs: &[&[f64]],
-    weights: &[usize],
-    dim: usize,
-) -> f64 {
+fn compute_row_block(i0: usize, unique_vecs: &[&[f64]], weights: &[usize], dim: usize) -> f64 {
     let m = unique_vecs.len();
     let rb = (m - 1 - i0).min(4);
     let mut block_sum = 0.0_f64;
@@ -325,12 +320,12 @@ fn compute_row_block(
             k_start = k_end;
         }
 
-        for jj in 0..j_len {
+        for (jj, sq_j) in sq[..j_len].iter().enumerate() {
             let j = j_start + jj;
             let wj = weights[j] as f64;
-            for r in 0..rb {
+            for (r, &sq_jr) in sq_j[..rb].iter().enumerate() {
                 let i = i0 + r;
-                let d = finish_euclid(sq[jj][r], unique_vecs[i], unique_vecs[j]);
+                let d = finish_euclid(sq_jr, unique_vecs[i], unique_vecs[j]);
                 block_sum += ((weights[i] as f64) * wj) * d;
             }
         }
@@ -340,9 +335,10 @@ fn compute_row_block(
     block_sum
 }
 
-fn dedup_sem_vectors<'a>(
-    sem_vectors: &[&'a [f64]],
-) -> Option<(Vec<&'a [f64]>, Vec<usize>, usize)> {
+/// Distinct semantic vectors, their multiplicities, and the shared vector length.
+type DedupedVectors<'a> = (Vec<&'a [f64]>, Vec<usize>, usize);
+
+fn dedup_sem_vectors<'a>(sem_vectors: &[&'a [f64]]) -> Option<DedupedVectors<'a>> {
     let n = sem_vectors.len();
     if n <= 1 {
         return None;
@@ -713,8 +709,7 @@ mod tests {
             0.0
         );
         assert!(
-            gsgp_pop_div_from_vectors_clamped_with_pool(&[&nan_v, &nan_v], min, max, None)
-                .is_nan()
+            gsgp_pop_div_from_vectors_clamped_with_pool(&[&nan_v, &nan_v], min, max, None).is_nan()
         );
     }
 

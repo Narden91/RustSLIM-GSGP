@@ -640,7 +640,11 @@ fn exec_two_tree_mutation(
         fit,
         ctx.x_train.n_cols(),
     );
-    Ok((tree, fit, PendingCache::Logistic2(s1.new_cache, s2.new_cache)))
+    Ok((
+        tree,
+        fit,
+        PendingCache::Logistic2(s1.new_cache, s2.new_cache),
+    ))
 }
 
 fn exec_one_tree_mutation(
@@ -857,10 +861,7 @@ fn select_elites_and_test(
 /// Computes GSGP semantic diversity, clamping out-of-range / `±Inf` vectors to
 /// `[CLAMP_MIN, CLAMP_MAX]` (matching SLIM so `Inf - Inf` cannot yield `NaN` diversity)
 /// while remaining zero-copy on normal finite populations and preserving `Arc` deduplication.
-fn compute_semantic_diversity(
-    population: &[GsgpTree],
-    pool: Option<&rayon::ThreadPool>,
-) -> f64 {
+fn compute_semantic_diversity(population: &[GsgpTree], pool: Option<&rayon::ThreadPool>) -> f64 {
     let sem_slices: Vec<&[f64]> = population
         .iter()
         .map(|ind| ind.train_semantics.as_slice())
@@ -913,6 +914,13 @@ fn log_and_report(
 }
 
 /// Executes Standard Geometric Semantic Genetic Programming (GSGP) and returns the final elite.
+///
+/// # Errors
+///
+/// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] if dataset
+/// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
+/// [`GsgpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
+/// logging fails.
 pub fn gsgp(
     x_train: &Matrix,
     y_train: &[f64],
@@ -962,8 +970,7 @@ pub fn gsgp(
         )?;
         let timing = gen_start.elapsed().as_secs_f64();
 
-        (elites, elite) =
-            select_elites_and_test(&ctx, &mut population, &fits, &mut elite_scratch)?;
+        (elites, elite) = select_elites_and_test(&ctx, &mut population, &fits, &mut elite_scratch)?;
         log_and_report(
             &ctx,
             log_writer.as_mut(),
@@ -1245,8 +1252,10 @@ mod tests {
                 elite.depth,
                 cfg.init_depth
             );
-            let recomputed =
-                GsgpTree::from_node(Arc::clone(elite.structure.as_ref().unwrap()), elite.n_features);
+            let recomputed = GsgpTree::from_node(
+                Arc::clone(elite.structure.as_ref().unwrap()),
+                elite.n_features,
+            );
             assert_eq!(elite.nodes, recomputed.nodes, "{mutator:?} nodes mismatch");
             assert_eq!(elite.depth, recomputed.depth, "{mutator:?} depth mismatch");
         }
@@ -1275,7 +1284,10 @@ mod tests {
         }
 
         let seq = compute_semantic_diversity(&pop, None);
-        assert!(seq.is_finite() && seq > 0.0, "expected finite diversity, got {seq}");
+        assert!(
+            seq.is_finite() && seq > 0.0,
+            "expected finite diversity, got {seq}"
+        );
 
         let pool = cached_thread_pool(2).unwrap();
         let par = compute_semantic_diversity(&pop, pool.as_deref());

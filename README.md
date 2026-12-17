@@ -173,7 +173,7 @@ cargo run --release --example benchmark
 
 ## License and citations
 
-Licensed under the MIT License (`Cargo.toml`). Algorithm designs and bundled benchmark datasets follow DALabNOVA's MIT-licensed [`slim_gsgp`](https://github.com/DALabNOVA/slim).
+Licensed under the MIT License (see [`LICENSE`](LICENSE)). Algorithm designs and bundled benchmark datasets follow DALabNOVA's MIT-licensed [`slim_gsgp`](https://github.com/DALabNOVA/slim).
 
 ```bibtex
 @inproceedings{rosenfeld2025slimgsgp,

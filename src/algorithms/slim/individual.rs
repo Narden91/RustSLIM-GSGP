@@ -593,13 +593,9 @@ impl SlimIndividual {
                 metric,
                 clamp_buf,
             ),
-            None => aggregate_unclamped_and_eval(
-                &train_semantics,
-                operator,
-                y_train,
-                metric,
-                clamp_buf,
-            ),
+            None => {
+                aggregate_unclamped_and_eval(&train_semantics, operator, y_train, metric, clamp_buf)
+            }
         };
 
         let test_semantics = match (&self.test_semantics, test_block_sem) {
@@ -612,6 +608,12 @@ impl SlimIndividual {
             _ => None,
         };
 
+        // A block list rebuilt from a parent without blocks would hold only the new block,
+        // out of step with `nodes_collection` and `depth_collection`.
+        debug_assert!(
+            !reconstruct || self.blocks.is_some(),
+            "reconstruct requires the parent to keep its blocks"
+        );
         let blocks = reconstruct.then(|| {
             let parent_blocks = self.blocks.as_deref().unwrap_or(&[]);
             let mut next = Vec::with_capacity(parent_blocks.len() + 1);
@@ -689,9 +691,7 @@ impl SlimIndividual {
             .as_deref()
             .map(|te| clone_without(te, remove_idx));
         let blocks = if reconstruct {
-            self.blocks
-                .as_deref()
-                .map(|b| clone_without(b, remove_idx))
+            self.blocks.as_deref().map(|b| clone_without(b, remove_idx))
         } else {
             None
         };
@@ -989,7 +989,11 @@ mod tests {
         let x_test = Matrix::from_rows(&[vec![2.0, 0.5]]).unwrap();
         let metric = FitnessMetric::Builtin(FitnessKind::Rmse);
         let prepared = PreparedMetric::prepare(&metric, &y_train);
-        let base_expr = bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Constant(2.0));
+        let base_expr = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(2.0),
+        );
         let base_ind = SlimIndividual::from_base_expr(
             SlimVersion::PlusSig2,
             base_expr,
@@ -1202,7 +1206,11 @@ mod tests {
                     operator: op,
                 },
                 SlimBlock::TwoTreeDelta {
-                    tree1: bin(FunctionOp::Add, ExprNode::Terminal(0), ExprNode::Terminal(1)),
+                    tree1: bin(
+                        FunctionOp::Add,
+                        ExprNode::Terminal(0),
+                        ExprNode::Terminal(1),
+                    ),
                     tree2: ExprNode::Constant(2.0),
                     ms: 0.4,
                     operator: op,

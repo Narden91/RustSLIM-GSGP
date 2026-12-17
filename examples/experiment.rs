@@ -2,7 +2,9 @@
 mod app {
     use serde_json::{json, Value};
     use slim_gsgp::datasets::{load_concrete_strength, load_efficiency_heating};
-    use slim_gsgp::experiment::{DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary};
+    use slim_gsgp::experiment::{
+        DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary,
+    };
     use slim_gsgp::explain::{explain_slim_on_data, format_slim_tree, FormatOptions};
     use slim_gsgp::fitness::rmse;
     use slim_gsgp::slim::{slim, SlimConfig};
@@ -15,10 +17,17 @@ mod app {
     use std::path::PathBuf;
 
     const CONCRETE_FEATURES: [&str; 8] = [
-        "Cement", "Slag", "FlyAsh", "Water", "Superplast", "CoarseAgg", "FineAgg", "Age",
+        "Cement",
+        "Slag",
+        "FlyAsh",
+        "Water",
+        "Superplast",
+        "CoarseAgg",
+        "FineAgg",
+        "Age",
     ];
     const HEATING_N_SEEDS: u64 = 15;
-    const HEATING_REGIMES: [(&str, f64); 2] = [
+    const HEATING_GROUPS: [(&str, f64); 2] = [
         ("SLIM+SIG2 (p_inflate=0.2)", 0.2),
         ("SLIM+SIG2 (p_inflate=0.7)", 0.7),
     ];
@@ -72,7 +81,7 @@ mod app {
         )
     }
 
-    fn run_heating_regime(
+    fn run_heating_group(
         x_train: &Matrix,
         y_train: &[f64],
         x_test: &Matrix,
@@ -209,7 +218,10 @@ mod app {
                     ("p_inflate".to_string(), json!(concrete_cfg.p_inflate)),
                     ("pop_size".to_string(), json!(concrete_cfg.pop_size)),
                     ("seed".to_string(), json!(concrete_cfg.seed)),
-                    ("slim_version".to_string(), json!(concrete_cfg.slim_version.as_str())),
+                    (
+                        "slim_version".to_string(),
+                        json!(concrete_cfg.slim_version.as_str()),
+                    ),
                 ]),
             },
         );
@@ -219,9 +231,9 @@ mod app {
             train_test_split(&heating.x, &heating.y, 0.3, true, 0)?;
         let (h_mean, h_mean_train, h_mean_test) = constant_mean_baseline(&hy_train, &hy_test);
 
-        let mut all_trajs = Vec::with_capacity((HEATING_N_SEEDS as usize) * HEATING_REGIMES.len());
-        for &(group, p_inflate) in &HEATING_REGIMES {
-            all_trajs.extend(run_heating_regime(
+        let mut all_trajs = Vec::with_capacity((HEATING_N_SEEDS as usize) * HEATING_GROUPS.len());
+        for &(group, p_inflate) in &HEATING_GROUPS {
+            all_trajs.extend(run_heating_group(
                 &hx_train, &hy_train, &hx_test, &hy_test, group, p_inflate,
             )?);
         }
@@ -242,8 +254,14 @@ mod app {
         let conv_csv = exp.save_trajectories_csv("heating", &all_trajs)?;
         let (sum_json, sum_csv) = exp.save_metrics_summary("heating", &summary)?;
 
-        manifest.artifacts.stn.push(exp.relative_path(&sp.graph_json));
-        manifest.artifacts.stn.push(exp.relative_path(&sp.graph_dot));
+        manifest
+            .artifacts
+            .stn
+            .push(exp.relative_path(&sp.graph_json));
+        manifest
+            .artifacts
+            .stn
+            .push(exp.relative_path(&sp.graph_dot));
         for path in [&sp.runs_csv, &conv_csv, &sum_json, &sum_csv] {
             manifest.artifacts.metrics.push(exp.relative_path(path));
         }
@@ -270,10 +288,13 @@ mod app {
                     ("n_seeds".to_string(), json!(HEATING_N_SEEDS)),
                     ("pop_size".to_string(), json!(100usize)),
                     (
-                        "regimes".to_string(),
-                        json!(HEATING_REGIMES.iter().map(|(g, _)| *g).collect::<Vec<_>>()),
+                        "groups".to_string(),
+                        json!(HEATING_GROUPS.iter().map(|(g, _)| *g).collect::<Vec<_>>()),
                     ),
-                    ("slim_version".to_string(), json!(SlimVersion::PlusSig2.as_str())),
+                    (
+                        "slim_version".to_string(),
+                        json!(SlimVersion::PlusSig2.as_str()),
+                    ),
                 ]),
             },
         );
@@ -292,7 +313,10 @@ mod app {
         );
         println!("Saved experiment bundle: {}", exp.root().display());
         println!("Manifest: {}", manifest_path.display());
-        println!("Generate plots: python scripts/plot_experiment.py {}", exp.root().display());
+        println!(
+            "Generate plots: python scripts/plot_experiment.py {}",
+            exp.root().display()
+        );
         Ok(())
     }
 }

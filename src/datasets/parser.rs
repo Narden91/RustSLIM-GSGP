@@ -2,16 +2,19 @@ use crate::types::{Dataset, Matrix, Result, SlimError};
 use std::path::Path;
 
 /// Field separator used when parsing delimited numeric datasets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Delimiter {
     /// Comma-separated fields (`,`).
+    #[default]
     Comma,
     /// Arbitrary ASCII/Unicode whitespace-separated fields.
     Whitespace,
 }
 
 /// Parsing options for delimited numeric tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Defaults to comma-separated input with no header row and no dropped first column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct DelimitedOptions {
     /// Column separator used on each row.
     pub delimiter: Delimiter,
@@ -33,8 +36,13 @@ pub fn load_delimited_str(content: &str, opts: DelimitedOptions) -> Result<Datas
     let mut header_pending = opts.has_header;
     let mut expected_cols: Option<usize> = None;
     let mut fields: Vec<&str> = Vec::new();
+
+    let newline_count = content.as_bytes().iter().filter(|&&b| b == b'\n').count();
+    let est_rows = (newline_count + 1)
+        .saturating_sub(usize::from(opts.has_header))
+        .min(content.len() / 3 + 1);
     let mut x_flat: Vec<f64> = Vec::new();
-    let mut y: Vec<f64> = Vec::new();
+    let mut y: Vec<f64> = Vec::with_capacity(est_rows);
 
     for (line_idx, raw_line) in content.lines().enumerate() {
         let trimmed = raw_line.trim();
@@ -50,6 +58,14 @@ pub fn load_delimited_str(content: &str, opts: DelimitedOptions) -> Result<Datas
         split_row(trimmed, opts.delimiter, &mut fields);
         let col_count = fields.len().saturating_sub(start_col);
         validate_col_count(col_count, &mut expected_cols, line_no)?;
+        if x_flat.capacity() == 0 {
+            // Every data row with `col_count` columns occupies at least `2 * col_count - 1` bytes.
+            let min_row_bytes = col_count.saturating_mul(2).saturating_sub(1).max(1);
+            let reserved_rows = est_rows.min(content.len() / min_row_bytes + 1);
+            if let Some(cap) = reserved_rows.checked_mul(col_count - 1) {
+                x_flat.reserve(cap);
+            }
+        }
         parse_row_into(&fields[start_col..], line_no, start_col, &mut x_flat, &mut y)?;
     }
 

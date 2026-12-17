@@ -4,7 +4,7 @@
 
 Across 11 CPU benchmarks against upstream Python `slim_gsgp` (`0.1.10`), `RustSlimGSGP` runs **17.6x to 327.5x faster on a single thread** and up to **1,048x faster at 4 threads** (492x on cold seed 1 alone), cuts single-process peak memory by **35x to 92x** (`6.7` to `19.6 MB` vs `617` to `680 MB`), and reaches **247x lower total process-tree RAM** on 4-thread GP (`12.3 MB` vs `3,041 MB`). Deterministic operator checks agree with Python `float64` within `8.9e-16` (11 of 14 checks are bit-exact), and multi-threaded runs match single-threaded runs bit-for-bit.
 
-The crate targets Rust `1.77+` (edition 2021, verified on `rustc 1.94.1`), depends on five crates (`rand`, `rand_chacha`, `rayon`, `serde`, `serde_json`), and requires no Python or C++ runtime.
+The crate targets Rust `1.80+` (edition 2021, verified on `rustc 1.94.1`), depends on five crates (`rand`, `rand_chacha`, `rayon`, `serde`, `serde_json`), and requires no Python or C++ runtime.
 
 ## Performance against Python
 
@@ -59,13 +59,13 @@ Rust threads share one address space, so the `12.30 MB` and `19.61 MB` 4-thread 
 
 ## Architecture and implementation
 
-`RustSlimGSGP` uses a lower-triangular module graph: core types, math evaluators, expression trees, selection, utilities, logging, and shared algorithm helpers live in separate layers with no cyclic dependencies. Config modules (`gp/config.rs`, `gsgp/config.rs`, `slim/config.rs`) store parameters and input validation without touching the filesystem or logger.
+`RustSlimGSGP` uses a decoupled, lower-triangular module graph with no cyclic dependencies. Core types, math functions, fitness metrics, diversity, selection, expression trees, utilities, atomic JSON I/O (`fs_io.rs`), and CSV logging (`logger.rs`) sit in separate layers. Config modules (`gp/config.rs`, `gsgp/config.rs`, `slim/config.rs`) validate inputs and build a shared `CommonSettingsRecord` settings schema without direct file I/O. Per-generation CSV output uses a buffered `GenerationLogWriter`. Saved models use `fs_io::write_atomic`: serialize JSON in memory, write a sibling temporary file, call `sync_all`, close the file, and call `rename`.
 
-Speed comes from four layers working together. Each feature column of `Matrix` sits in one contiguous `f64` slice, so terminal nodes borrow `x.col(i)` with zero copies. Expression evaluation (`ExprNode::eval_into`, `eval_with_scratch`, `eval_logistic_into`) folds scalar constants in `O(1)` time, short-circuits protected division on small scalar denominators, hoists binary operators outside sample loops for SIMD auto-vectorization, and recycles scratch buffers through a thread-local `EvalScratch` pool. Inside `functions::sigmoid`, inputs past `37.0` or below `-746.0` return `1.0` or `0.0` directly (bit-identical to `1 / (1 + exp(-x))` in IEEE-754 `f64`), which avoids costly `libm::exp` calls on clamped extremes. Repeated trees hit a bounded structural cache keyed by `ExprKey` (hashed iteratively on raw `f64::to_bits()`, so `-0.0` and `+0.0` never collide): GP caches scalar fitness values on datasets with at least 128 rows, while GSGP and SLIM keep separate 4 MiB semantic caches for raw and sigmoid random trees.
+Each feature column of `Matrix` sits in one contiguous `f64` slice, so terminal nodes borrow `x.col(i)` without copies. `ExprNode` compiles trees into a postorder Reverse Polish Notation (RPN) program and runs it iteratively over L1-resident tiles (`TILE = 256`). This evaluator folds scalar constants in `O(1)` time, runs branchless protected division, and fuses built-in fitness sums per tile without a full prediction vector. On `x86_64`, runtime CPU checks select an AVX2+FMA 4-wide `sigmoid` kernel (with scalar fallback on extremes and non-finite inputs) and an SSE4.1 `mae_int` loop. Workers reuse `EvalScratch` and temporary vectors across generations through `ScratchPool`, and parallel runs reuse cached Rayon thread pools (`cached_thread_pool`). Repeated trees hit an FxHash-backed `BoundedExprCache` keyed by `ExprKey`, which hashes raw `f64::to_bits()` iteratively so `-0.0` and `+0.0` never collide. GP caches scalar fitness on datasets with at least 128 rows (up to 64 nodes); GSGP and SLIM keep 4 MiB semantic caches. Semantic diversity (`gsgp_pop_div_from_vectors_with_pool`) deduplicates pointer-identical slices and computes direct `(a - b)^2` distances in K-tiled (`K_TILE = 256`) 4x2 SIMD blocks.
 
-Memory stays small across generations because structural sharing replaces tensor copies. SLIM individuals share block semantics and structures through `Arc` and keep their exact unclamped left-fold sum or product in `train_agg`; inflate updates that fold in `O(N)` time, deflate recomputes the exact left-fold when `size >= 2`, and copied parents or surviving elites skip re-evaluation. Reconstructible GSGP individuals form a shared `Arc<GsgpNode>` DAG instead of an exponential tree. `GsgpTree::predict` walks that DAG in `O(|DAG|)` topological order and recycles each parent vector once its last consumer reads it; iterative `Drop` on `GsgpNode` and `ExprNode` stops stack overflow on chains past 3,000 generations and depth-5,000 trees.
+Memory stays low across generations because structural sharing replaces tensor copies. SLIM individuals share block structures and semantics through `Arc` and store their exact unclamped left-fold sum or product in `train_agg`. Inflate updates that fold in `O(N)` time, deflate recomputes it when `size >= 2`, and copied parents skip re-evaluation. Reconstructible GSGP individuals form a shared `Arc<GsgpNode>` directed acyclic graph (DAG) instead of an exponential tree. `GsgpTree::predict` walks that DAG in topological order with dense indices, updates single-consumer parent buffers in place, and recycles dead buffers. Tree evaluation, traversal, pruning, subtree replacement, equality, hashing, flat prefix-token JSON serialization, and `Drop` on `ExprNode` and `GsgpNode` all run iteratively. Depth-5,000 trees and 3,000-generation chains never overflow the call stack. Trained models (`GpIndividual`, `GsgpTree`, `SlimIndividual`) record `n_features` from `x_train` and reject feature-count mismatches in `predict` with `SlimError::ShapeMismatch`.
 
-Parallel runs remain bit-identical to single-threaded runs (`n_jobs = 4` vs `n_jobs = 1`). Each generation runs all `ChaCha8Rng` draws and cache lookups sequentially on one thread, dispatches all cache misses, semantic operators, and training fitness evaluations in a single Rayon `try_map_maybe_parallel` pass with per-worker scratch buffers, then inserts new cache entries in fixed plan order. When `reconstruct = true` and per-generation logging and verbose output are off, GSGP and SLIM skip test-set evaluation on non-elite offspring and score only the final elite once before returning (still populating `test_fitness` and `test_semantics` identically). Saved models write JSON instead of Python `dill` pickles, so loading a file never runs arbitrary code: `save_to_file` serializes first, writes to a sibling temporary file, calls `sync_all`, closes the file descriptor, and replaces the target with an atomic `rename`. Expression trees serialize as flat prefix-token arrays verified at depth 5,000, and GSGP DAG loads reject malformed shapes, cycles, and mismatched operators.
+Parallel runs match single-threaded runs bit-for-bit (`n_jobs = 4` vs `n_jobs = 1`). Each generation runs `ChaCha8Rng` draws and cache lookups sequentially on one thread. One `ScratchPool::try_map` pass then evaluates misses, semantic operators, and fitness in parallel, before sequential cache insertion in fixed plan order. When `reconstruct = true`, both GSGP and SLIM evaluate test data lazily on elites rather than non-elite offspring. With CSV logging and verbose output off, only the final elite runs test evaluation and sets `test_fitness` and `test_semantics` identically. Saved models use JSON rather than Python `dill` pickles, so loading never runs arbitrary code. Deserializers cap file size at 256 MiB and reject malformed shapes, DAG cycles, and mismatched operators.
 
 ## Upstream Python bugs fixed
 
@@ -77,6 +77,9 @@ Parallel runs remain bit-identical to single-threaded runs (`n_jobs = 4` vs `n_j
 | `utils/diversity.py` (`niche_entropy`) | Counts `len(ind) - 1` on nested tuples and uses strict `<` on the top bin, which drops maximum-size trees. | Uses true node counts and a closed final bin `[lo, max]`. |
 | `algorithms/GP/gp.py` and `SLIM_GSGP/slim_gsgp.py` | GP runs unbounded `while` retries under tight `max_depth` caps; SLIM's inflate fallback calls `random.randint(1, 0)` when `copy_parent = False` and `size == 1`. | GP caps retries at 64 and keeps the parent; SLIM copies the parent in the `size == 1` inflate fallback. |
 | `main_slim.py`, `main_gp.py`, `main_gsgp.py` | All three mutate module-level config dicts and write settings CSV files at `log_level = 0` (`main_slim.py:292` also hardcodes `log/slim_settings.csv`). | Immutable config structs (`&SlimConfig`, `&GpConfig`, `&GsgpConfig`); CSV logs write only when `log_path` is `Some(...)` and `log_level != LogLevel::None`. |
+| `evaluators/fitness_functions.py` (`r2_score`) | Constant targets (`ss_tot == 0`) yield `0/0 = NaN` for exact fits and `-inf` for errors, letting `-inf` beat `NaN` under maximization. | `r2_score` returns `1.0` for exact constant-target fits (`NaN` if any prediction is `NaN`, `-inf` otherwise). |
+| `algorithms/GSGP/representations/tree_utils.py` (`nested_depth_calculator`, `nested_nodes_calculator`) | Only checks SLIM delta names and `geometric_crossover`, so GSGP mutations add zero operator nodes and keep `depth <= init_depth`. | Tracks exact symbolic `nodes` and `depth` for all four GSGP mutators in `two_tree_mutation_size` and `one_tree_mutation_size`. |
+| `algorithms/GP/operators/mutators.py` (`mutate_tree_subtree`) | Always grows replacement subtrees up to `init_depth >= 2`, so mutations fail `max_depth == 2` caps. | Budgets replacement depth to the chosen site and draws a leaf when remaining depth is `1`, so `max_depth == Some(2)` mutation succeeds. |
 
 ## Quick start
 
@@ -264,17 +267,18 @@ fn main() -> Result<()> {
 src/
 ├── lib.rs                  # Crate exports and module layout
 ├── types.rs                # Matrix, Dataset, SlimError, enums, clamp constants
-├── functions.rs            # Protected division, scalar ops, clamp, fast-path sigmoid
-├── fitness.rs              # RMSE, MSE, MAE, MAE-int, R2, custom metric dispatch
-├── diversity.rs            # Rosca niche entropy and pairwise semantic distance
+├── functions.rs            # Branchless protected division, clamp, scalar & AVX2+FMA sigmoid
+├── fitness.rs              # RMSE, MSE, MAE, SSE4.1 MAE-int, R2, tiled & custom metric dispatch
+├── diversity.rs            # 128-bit Rosca niche entropy and K-tiled SIMD semantic distance
 ├── selection.rs            # Tournament, distinct-parent, and O(P) elite selection
-├── utils.rs                # Deterministic train/test split, validation, Rayon pool
-├── logger.rs               # Atomic file writes, CSV generation/settings logs, reports
+├── utils.rs                # Deterministic train/test split, input validation, cached Rayon pools
+├── fs_io.rs                # Atomic file writes, bounded JSON I/O, lossless Option<f64> serde
+├── logger.rs               # Buffered CSV generation logs, CommonSettingsRecord, verbose reports
 ├── tree/
 │   ├── mod.rs              # Expression tree exports (ExprNode, EvalScratch, ExprKey)
-│   ├── node.rs             # SIMD AST evaluation, scratch pool, structural ExprKey hash, iterative Drop
+│   ├── node.rs             # L1-tiled RPN evaluator, fused fitness, structural ExprKey, iterative Drop
 │   ├── init.rs             # Full, Grow, and Ramped Half-and-Half (RHH) initializers
-│   ├── operators.rs        # O(N) subtree crossover, subtree/node mutation, prune_tree
+│   ├── operators.rs        # Iterative subtree crossover, depth-budgeted mutation, prune_tree
 │   └── serde.rs            # Iterative flat prefix-token JSON serialization
 ├── datasets/
 │   ├── mod.rs              # Dataset module exports
@@ -282,19 +286,19 @@ src/
 │   └── benchmarks.rs       # 16 bundled benchmark datasets (`datasets` feature)
 └── algorithms/
     ├── mod.rs              # Algorithm module exports
-    ├── common.rs           # Atomic JSON I/O, BoundedExprCache, shared reporting, parallel map
+    ├── common.rs           # FxHash BoundedExprCache, ScratchPool, shared generation reporting
     ├── gp/                 # Standard GP config, individual, cached population, engine
-    ├── gsgp/               # Standard GSGP config, SIMD operators, shared DAG, 3-phase engine
+    ├── gsgp/               # Standard GSGP config, fused operators, shared DAG, 3-phase engine
     └── slim/               # SLIM-GSGP config, block kernels, incremental individual, engine
 ```
 
 ## Tests, examples, and benchmarks
 
 ```sh
-# Run all unit, integration, and differential parity tests (162 tests with datasets)
+# Run all unit, integration, parity, and doc tests (204 tests with datasets: 203 unit/integration + 1 doctest)
 cargo test --all-features
 
-# Run tests without the 16 bundled datasets (156 tests)
+# Run tests without the 16 bundled datasets (198 tests: 197 unit/integration + 1 doctest)
 cargo test --no-default-features
 
 # Run bundled examples

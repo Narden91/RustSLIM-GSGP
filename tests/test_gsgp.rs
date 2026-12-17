@@ -679,3 +679,98 @@ fn test_gsgp_ppb_sanity_and_reproducibility() {
     assert!((val_rmse - tree1.test_fitness.unwrap()).abs() <= 1e-10);
     assert!(test_rmse.is_finite() && test_rmse > 0.0);
 }
+
+#[test]
+fn test_gsgp_regressions_extreme_ms_depth_growth_predict_io_and_settings_schema() {
+    let (x_train, y_train, _, _) = synthetic_data();
+    let dir = temp_dir("regressions");
+
+    // (a) Extreme finite ms bounds whose difference overflows f64 do not panic.
+    let extreme_ms_cfg = GsgpConfig {
+        pop_size: 8,
+        n_iter: 3,
+        init_depth: 3,
+        p_xo: 0.0,
+        ms_lower: -1e308,
+        ms_upper: 1e308,
+        reconstruct: false,
+        seed: 5,
+        ..GsgpConfig::default()
+    };
+    let extreme_elite = gsgp(&x_train, &y_train, None, None, &extreme_ms_cfg)
+        .expect("extreme ms bounds should not panic");
+    assert!(extreme_elite.fitness.is_some());
+
+    // (b) Pure mutation grows symbolic elite.depth past init_depth and logs canonical settings.
+    let log_path = dir.join("pure_mut.csv");
+    let settings_path = dir.join("pure_mut_settings.csv");
+    let pure_mut_cfg = GsgpConfig {
+        dataset_name: "gsgp_reg".to_string(),
+        pop_size: 10,
+        n_iter: 4,
+        init_depth: 3,
+        p_xo: 0.0,
+        elitism: false,
+        n_elites: 0,
+        reconstruct: true,
+        log_path: Some(log_path),
+        log_level: LogLevel::Basic,
+        verbose: false,
+        seed: 19,
+        ..GsgpConfig::default()
+    };
+    let elite = gsgp(&x_train, &y_train, None, None, &pure_mut_cfg).unwrap();
+    assert!(
+        elite.depth > pure_mut_cfg.init_depth,
+        "expected pure mutation depth {} > init_depth {}",
+        elite.depth,
+        pure_mut_cfg.init_depth
+    );
+
+    // (c) Trained elite rejects feature matrices with mismatched column count.
+    let wider_x = Matrix::from_rows(&[vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]]).unwrap();
+    assert_eq!(elite.n_features, Some(3));
+    assert!(matches!(
+        elite.predict(&wider_x),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+
+    // (d) load_from_file rejects missing files and corrupt JSON.
+    let missing_path = dir.join("missing.json");
+    assert!(matches!(
+        GsgpTree::load_from_file(&missing_path),
+        Err(SlimError::Io(_))
+    ));
+    let corrupt_path = dir.join("corrupt.json");
+    fs::write(&corrupt_path, "{ not valid json").unwrap();
+    assert!(matches!(
+        GsgpTree::load_from_file(&corrupt_path),
+        Err(SlimError::Serialization(_))
+    ));
+
+    // (e) *_settings.csv matches canonical CommonSettingsRecord schema.
+    let settings_line = fs::read_to_string(&settings_path)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("settings row present")
+        .to_string();
+    let (_, json_csv) = settings_line.split_once(',').expect("run_id,json");
+    let json_raw = json_csv
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("quoted JSON column")
+        .replace("\"\"", "\"");
+    assert!(json_raw.contains(r#""algo":"StandardGSGP""#));
+    let parsed: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+    assert_eq!(parsed["algo"], "StandardGSGP");
+    assert_eq!(parsed["verbose"], false);
+    assert_eq!(parsed["log_level"].as_u64(), Some(1));
+    assert_eq!(parsed["initializer"], "rhh");
+    assert_eq!(
+        parsed["tree_functions"],
+        serde_json::json!(["add", "subtract", "multiply", "divide"])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

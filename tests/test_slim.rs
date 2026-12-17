@@ -1,6 +1,6 @@
 use slim_gsgp::fitness::{evaluate_fitness, r2_score, rmse};
 use slim_gsgp::functions::sigmoid;
-use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
+use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual, SlimPopulation};
 use slim_gsgp::tree::ExprNode;
 use slim_gsgp::types::{
     FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix, SlimError,
@@ -795,6 +795,140 @@ fn test_slim_load_from_file_equals_original_and_rejects_corrupt_json() {
         SlimIndividual::load_from_file(&bad_ver_path),
         Err(SlimError::Serialization(_))
     ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_slim_regressions_extreme_ms_builders_population_predict_and_settings_schema() {
+    let (x_train, y_train, x_test, y_test) = tiny_data();
+    let dir = temp_dir("regressions");
+
+    // (a) Extreme finite ms bounds whose difference overflows f64 do not panic.
+    let extreme_cfg = SlimConfig {
+        pop_size: 8,
+        n_iter: 3,
+        init_depth: 3,
+        max_depth: Some(12),
+        ms_lower: -1e308,
+        ms_upper: 1e308,
+        reconstruct: false,
+        seed: 5,
+        ..SlimConfig::default()
+    };
+    let extreme_elite = slim(&x_train, &y_train, None, None, &extreme_cfg)
+        .expect("extreme ms bounds should not panic");
+    assert!(extreme_elite.fitness.is_some());
+
+    // (b) try_from_blocks rejects invalid blocks, evaluate works, and SlimPopulation accessors work.
+    let base = SlimBlock::Base(ExprNode::Terminal(0));
+    let valid_delta = SlimBlock::TwoTreeDelta {
+        tree1: ExprNode::Terminal(1),
+        tree2: ExprNode::Constant(0.0),
+        ms: 0.5,
+        operator: SlimOperator::Sum,
+    };
+    let wrong_op_delta = SlimBlock::TwoTreeDelta {
+        tree1: ExprNode::Terminal(1),
+        tree2: ExprNode::Constant(0.0),
+        ms: 0.5,
+        operator: SlimOperator::Mul,
+    };
+    let wrong_kind_delta = SlimBlock::OneTreeDelta {
+        tree: ExprNode::Terminal(1),
+        ms: 0.5,
+        operator: SlimOperator::Sum,
+        sigmoid: true,
+    };
+    let nan_ms_delta = SlimBlock::TwoTreeDelta {
+        tree1: ExprNode::Terminal(1),
+        tree2: ExprNode::Constant(0.0),
+        ms: f64::NAN,
+        operator: SlimOperator::Sum,
+    };
+
+    for bad_blocks in [
+        vec![],
+        vec![valid_delta.clone()],
+        vec![base.clone(), base.clone()],
+        vec![base.clone(), wrong_op_delta],
+        vec![base.clone(), wrong_kind_delta],
+        vec![base.clone(), nan_ms_delta],
+    ] {
+        assert!(matches!(
+            SlimIndividual::try_from_blocks(SlimVersion::PlusSig2, bad_blocks),
+            Err(SlimError::InvalidInput(_))
+        ));
+    }
+
+    let mut ind =
+        SlimIndividual::try_from_blocks(SlimVersion::PlusSig2, vec![base, valid_delta]).unwrap();
+    let metric = FitnessMetric::Builtin(FitnessKind::Rmse);
+    let train_score = ind.evaluate(&metric, &x_train, &y_train, false).unwrap();
+    let test_score = ind.evaluate(&metric, &x_test, &y_test, true).unwrap();
+    assert!((train_score - rmse(&y_train, &ind.predict(&x_train).unwrap())).abs() < 1e-12);
+    assert!((test_score - rmse(&y_test, &ind.predict(&x_test).unwrap())).abs() < 1e-12);
+    assert_eq!(ind.fitness, Some(train_score));
+    assert_eq!(ind.test_fitness, Some(test_score));
+
+    let empty_pop = SlimPopulation::new(vec![]);
+    assert!(empty_pop.is_empty());
+    assert_eq!(empty_pop.len(), 0);
+    assert!(empty_pop.individuals().is_empty());
+
+    let pop = SlimPopulation::new(vec![ind.clone()]);
+    assert!(!pop.is_empty());
+    assert_eq!(pop.len(), 1);
+    assert_eq!(pop.individuals(), &[ind.clone()]);
+    assert_eq!(pop.nodes_count, ind.nodes_count);
+
+    // (c) Trained elite rejects feature matrices with mismatched column count.
+    let log_path = dir.join("slim_reg.csv");
+    let settings_path = dir.join("slim_reg_settings.csv");
+    let trained_cfg = SlimConfig {
+        dataset_name: "slim_reg".to_string(),
+        slim_version: SlimVersion::PlusSig2,
+        pop_size: 10,
+        n_iter: 3,
+        init_depth: 3,
+        max_depth: Some(12),
+        log_path: Some(log_path),
+        log_level: LogLevel::Basic,
+        verbose: false,
+        seed: 13,
+        ..SlimConfig::default()
+    };
+    let elite = slim(&x_train, &y_train, None, None, &trained_cfg).unwrap();
+    let wider_x = Matrix::from_rows(&[vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
+    assert_eq!(elite.n_features, Some(2));
+    assert!(matches!(
+        elite.predict(&wider_x),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+
+    // (d) *_settings.csv matches canonical CommonSettingsRecord schema.
+    let settings_line = fs::read_to_string(&settings_path)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("settings row present")
+        .to_string();
+    let (_, json_csv) = settings_line.split_once(',').expect("run_id,json");
+    let json_raw = json_csv
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("quoted JSON column")
+        .replace("\"\"", "\"");
+    assert!(json_raw.contains(r#""algo":"SLIM+SIG2""#));
+    let parsed: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+    assert_eq!(parsed["algo"], "SLIM+SIG2");
+    assert_eq!(parsed["verbose"], false);
+    assert_eq!(parsed["log_level"].as_u64(), Some(1));
+    assert_eq!(parsed["initializer"], "rhh");
+    assert_eq!(
+        parsed["tree_functions"],
+        serde_json::json!(["add", "subtract", "multiply", "divide"])
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

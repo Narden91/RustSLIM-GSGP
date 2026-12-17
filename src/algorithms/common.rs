@@ -1,31 +1,96 @@
 use crate::logger::{
-    log_generation, log_settings, settings_log_path, verbose_reporter, write_atomic, GenerationLog,
-    RunInfo,
+    log_generation, log_settings, settings_log_path, verbose_reporter, GenerationLog,
+    GenerationLogWriter, RunInfo,
 };
 use crate::tree::{ExprKey, ExprNode};
-use crate::types::{LogLevel, Matrix, Result, SlimError};
+use crate::types::{LogLevel, Matrix, Result};
 use crate::utils::std_dev;
 use rayon::prelude::*;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Fast non-cryptographic 64-bit hasher (FxHash) for internal AST memoization tables.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk: [u8; 8] = bytes[..8].try_into().unwrap();
+            self.add_to_hash(u64::from_ne_bytes(chunk));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk: [u8; 4] = bytes[..4].try_into().unwrap();
+            self.add_to_hash(u64::from(u32::from_ne_bytes(chunk)));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk: [u8; 2] = bytes[..2].try_into().unwrap();
+            self.add_to_hash(u64::from(u16::from_ne_bytes(chunk)));
+            bytes = &bytes[2..];
+        }
+        if let Some(&last) = bytes.first() {
+            self.add_to_hash(u64::from(last));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
 
 /// Bounded structural memoization table keyed by [`ExprKey`].
 ///
 /// Caps both entry count and tracked byte usage so per-run caches cannot grow unboundedly.
 pub(crate) struct BoundedExprCache<V> {
-    map: HashMap<ExprKey, V>,
+    map: HashMap<ExprKey, V, FxBuildHasher>,
     max_entries: usize,
     max_bytes: usize,
     used_bytes: usize,
 }
 
 impl<V> BoundedExprCache<V> {
+    /// Default per-cache memory ceiling (4 MiB).
+    pub(crate) const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::with_hasher(FxBuildHasher::default()),
             max_entries,
             max_bytes,
             used_bytes: 0,
@@ -55,21 +120,17 @@ impl<V> BoundedExprCache<V> {
         self.map.insert(ExprKey(expr.clone()), value);
         self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
     }
-}
 
-/// Serializes `value` as pretty JSON and writes it atomically to `path`.
-///
-/// Serialization happens before touching the filesystem so encoding errors leave no
-/// partial files or newly created parent directories behind.
-pub(crate) fn save_json_atomic<T: Serialize>(value: &T, path: &Path) -> Result<()> {
-    let json = serde_json::to_string_pretty(value)?;
-    write_atomic(path, json.as_bytes())
-}
-
-/// Reads and deserializes a JSON document from `path`.
-pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let content = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content)?)
+    /// Inserts an owned `(expr, value)` with a single hash lookup and zero extra tree cloning.
+    pub(crate) fn insert_owned(&mut self, expr: ExprNode, value: V, entry_bytes: usize) {
+        if !self.has_room(entry_bytes) {
+            return;
+        }
+        if let Entry::Vacant(slot) = self.map.entry(ExprKey(expr)) {
+            slot.insert(value);
+            self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
+        }
+    }
 }
 
 /// Returns `n_elites` when `elitism` is enabled, or `0` otherwise.
@@ -99,16 +160,6 @@ pub(crate) fn resolve_test_pair<'a>(
 #[inline]
 pub(crate) fn active_log_path(log_path: Option<&Path>, log_level: LogLevel) -> Option<&Path> {
     log_path.filter(|_| log_level != LogLevel::None)
-}
-
-/// Validates that a probability hyperparameter is finite and within `[0.0, 1.0]`.
-pub(crate) fn validate_probability(name: &str, value: f64) -> Result<()> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(SlimError::InvalidConfig(format!(
-            "{name} must be between 0 and 1, got {value}"
-        )));
-    }
-    Ok(())
 }
 
 /// Writes the sibling `*_settings.csv` row when logging is active.
@@ -145,12 +196,14 @@ pub(crate) struct GenerationReport {
     pub pop_nodes: usize,
 }
 
-/// Emits CSV log rows (if active) and verbose stdout reporting (if enabled) for one generation.
+/// Emits CSV log rows (via an optional buffered [`GenerationLogWriter`]) and verbose stdout
+/// reporting (if enabled) for one generation.
 ///
 /// Lazy closures avoid computing diversity or per-individual node vectors when the configured
 /// [`LogLevel`] does not need them.
 pub(crate) fn report_generation<FD, FN>(
     cfg: &ReportConfig<'_>,
+    writer: Option<&mut GenerationLogWriter>,
     report: GenerationReport,
     fits: &[f64],
     compute_diversity: FD,
@@ -160,9 +213,9 @@ where
     FD: FnOnce(Option<&[usize]>) -> f64,
     FN: FnOnce() -> Vec<usize>,
 {
-    if let Some(path) = active_log_path(cfg.log_path, cfg.log_level) {
-        let needs_div = matches!(cfg.log_level, LogLevel::Diversity | LogLevel::Full);
-        let needs_pop = matches!(cfg.log_level, LogLevel::Population | LogLevel::Full);
+    if writer.is_some() || active_log_path(cfg.log_path, cfg.log_level).is_some() {
+        let needs_div = cfg.log_level.logs_diversity();
+        let needs_pop = cfg.log_level.logs_population();
 
         let all_nodes = needs_pop.then(collect_nodes);
         let diversity = needs_div.then(|| compute_diversity(all_nodes.as_deref()));
@@ -181,7 +234,11 @@ where
             all_nodes: all_nodes.as_deref(),
             all_fits: needs_pop.then_some(fits),
         };
-        log_generation(path, cfg.log_level, cfg.run_info, &entry)?;
+        if let Some(w) = writer {
+            w.write_generation(cfg.run_info, &entry)?;
+        } else if let Some(path) = active_log_path(cfg.log_path, cfg.log_level) {
+            log_generation(path, cfg.log_level, cfg.run_info, &entry)?;
+        }
     }
 
     if cfg.verbose {
@@ -198,25 +255,82 @@ where
     Ok(())
 }
 
-/// Maps `items` sequentially (reusing a single `S` scratch state) or across `pool`
-/// (reusing one `S` scratch state per worker thread via Rayon `map_init`).
-pub(crate) fn try_map_maybe_parallel<T, U, S, Init, F>(
-    items: Vec<T>,
-    pool: Option<&rayon::ThreadPool>,
-    init: Init,
-    f: F,
-) -> Result<Vec<U>>
-where
-    T: Send,
-    U: Send,
-    Init: Fn() -> S + Sync + Send,
-    F: Fn(&mut S, T) -> Result<U> + Sync + Send,
-{
-    match pool {
-        Some(tp) => tp.install(|| items.into_par_iter().map_init(init, f).collect()),
-        None => {
-            let mut state = init();
-            items.into_iter().map(|item| f(&mut state, item)).collect()
+/// Reusable per-worker scratch pool that persists allocations across generations.
+///
+/// On single-threaded runs (`pool == None`), reuses `single` with zero locking.
+/// On parallel runs (`pool == Some(_)`), checks out warm scratch instances per Rayon task and
+/// returns them via RAII when each task finishes.
+pub(crate) struct ScratchPool<S> {
+    single: Option<S>,
+    pool: Mutex<Vec<S>>,
+}
+
+struct PooledScratch<'a, S> {
+    slot: Option<S>,
+    pool: &'a Mutex<Vec<S>>,
+}
+
+impl<S> Drop for PooledScratch<'_, S> {
+    fn drop(&mut self) {
+        if let Some(val) = self.slot.take() {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(val);
+        }
+    }
+}
+
+impl<S: Send> ScratchPool<S> {
+    pub(crate) fn new() -> Self {
+        Self {
+            single: None,
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Maps `items` sequentially or across `pool`, reusing warm `S` scratch states across calls.
+    pub(crate) fn try_map<T, U, Init, F>(
+        &mut self,
+        items: Vec<T>,
+        pool: Option<&rayon::ThreadPool>,
+        init: Init,
+        f: F,
+    ) -> Result<Vec<U>>
+    where
+        T: Send,
+        U: Send,
+        Init: Fn() -> S + Sync + Send,
+        F: Fn(&mut S, T) -> Result<U> + Sync + Send,
+    {
+        match pool {
+            Some(tp) => {
+                let scratch_pool = &self.pool;
+                tp.install(|| {
+                    items
+                        .into_par_iter()
+                        .map_init(
+                            || {
+                                let popped = {
+                                    let mut guard =
+                                        scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.pop()
+                                };
+                                PooledScratch {
+                                    slot: Some(popped.unwrap_or_else(&init)),
+                                    pool: scratch_pool,
+                                }
+                            },
+                            |guard, item| {
+                                let state = guard.slot.as_mut().expect("pooled scratch present");
+                                f(state, item)
+                            },
+                        )
+                        .collect()
+                })
+            }
+            None => {
+                let state = self.single.get_or_insert_with(init);
+                items.into_iter().map(|item| f(state, item)).collect()
+            }
         }
     }
 }
@@ -224,79 +338,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_thread_pool;
-    use serde::Deserialize;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "slim_gsgp_common_{label}_{}_{}",
-            std::process::id(),
-            seq
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct SamplePayload {
-        name: String,
-        values: Vec<f64>,
-    }
-
-    #[test]
-    fn save_json_atomic_and_load_json_roundtrip_and_overwrite() {
-        let dir = temp_dir("json");
-        let path = dir.join("nested").join("model.json");
-
-        let first = SamplePayload {
-            name: "v1".into(),
-            values: vec![1.0, 2.5],
-        };
-        save_json_atomic(&first, &path).unwrap();
-        assert_eq!(load_json::<SamplePayload>(&path).unwrap(), first);
-
-        let second = SamplePayload {
-            name: "v2".into(),
-            values: vec![-3.25],
-        };
-        save_json_atomic(&second, &path).unwrap();
-        assert_eq!(load_json::<SamplePayload>(&path).unwrap(), second);
-
-        // No leftover .tmp files in parent directory.
-        let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert_eq!(entries.len(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn save_json_atomic_does_not_create_dirs_on_serialization_error() {
-        struct FailingSerialize;
-        impl Serialize for FailingSerialize {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                _serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("boom"))
-            }
-        }
-
-        let dir = temp_dir("fail_ser");
-        let path = dir.join("should_not_exist").join("model.json");
-        assert!(matches!(
-            save_json_atomic(&FailingSerialize, &path),
-            Err(SlimError::Serialization(_))
-        ));
-        assert!(!dir.exists());
-    }
+    use crate::types::SlimError;
+    use crate::utils::{cached_thread_pool, validate_probability};
 
     #[test]
     fn helpers_validate_and_map_equivalently_across_threads() {
@@ -319,20 +362,35 @@ mod tests {
         }
 
         let items: Vec<usize> = (0..64).collect();
-        let pool = build_thread_pool(2).unwrap();
-        let seq = try_map_maybe_parallel(items.clone(), None, || 10usize, |s, v| Ok(*s + v)).unwrap();
-        let par =
-            try_map_maybe_parallel(items.clone(), pool.as_ref(), || 10usize, |s, v| Ok(*s + v))
-                .unwrap();
+        let pool = cached_thread_pool(2).unwrap();
+
+        // Verify ScratchPool maps identically across sequential/parallel modes and reuses buffers.
+        let mut sp = ScratchPool::<Vec<usize>>::new();
+        let seq = sp
+            .try_map(items.clone(), None, || Vec::with_capacity(16), |s, v| {
+                s.clear();
+                s.push(v);
+                Ok(s[0] + 1)
+            })
+            .unwrap();
+        let par = sp
+            .try_map(items.clone(), pool.as_deref(), || Vec::with_capacity(16), |s, v| {
+                s.clear();
+                s.push(v);
+                Ok(s[0] + 1)
+            })
+            .unwrap();
         assert_eq!(seq, par);
 
-        let err_res: Result<Vec<usize>> = try_map_maybe_parallel(items, pool.as_ref(), || (), |_, v| {
-            if v == 17 {
-                Err(SlimError::InvalidInput("hit 17".into()))
-            } else {
-                Ok(v)
-            }
-        });
+        let mut unit_pool = ScratchPool::<()>::new();
+        let err_res: Result<Vec<usize>> =
+            unit_pool.try_map(items, pool.as_deref(), || (), |_, v| {
+                if v == 17 {
+                    Err(SlimError::InvalidInput("hit 17".into()))
+                } else {
+                    Ok(v)
+                }
+            });
         assert!(err_res.is_err());
     }
 }

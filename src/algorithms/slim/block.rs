@@ -1,8 +1,46 @@
-use crate::functions::{clamp_slice_in_place, sigmoid};
+use crate::fitness::{PreparedMetric, TiledFitnessAcc};
+use crate::functions::{clamp_slice_in_place, sigmoid_slice_in_place};
 use crate::tree::{EvalScratch, ExprNode};
 use crate::types::{Matrix, Result, SlimOperator, CLAMP_MAX, CLAMP_MIN};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+const TILE: usize = 256;
+
+/// Maximum depth overhead added by any SLIM delta block over its inner tree (`SLIM*ABS` adds 5).
+pub(super) const MAX_DELTA_DEPTH_OVERHEAD: usize = 5;
+
+mod finite_f64_serde {
+    use serde::{de, ser, Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S>(
+        value: &f64,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if !value.is_finite() {
+            return Err(ser::Error::custom(format!(
+                "mutation step ms must be finite, got {value}"
+            )));
+        }
+        serializer.serialize_f64(*value)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = f64::deserialize(deserializer)?;
+        if !value.is_finite() {
+            return Err(de::Error::custom(format!(
+                "mutation step ms must be finite, got {value}"
+            )));
+        }
+        Ok(value)
+    }
+}
 
 /// A single structural block in a [`SlimIndividual`](super::SlimIndividual).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,36 +49,54 @@ pub enum SlimBlock {
     Base(ExprNode),
     /// Two-tree semantic delta block (`SLIM+SIG2` / `SLIM*SIG2`).
     TwoTreeDelta {
+        /// First random expression tree passed through the logistic sigmoid.
         tree1: ExprNode,
+        /// Second random expression tree passed through the logistic sigmoid.
         tree2: ExprNode,
+        /// Finite mutation step weight scaling the semantic delta.
+        #[serde(with = "finite_f64_serde")]
         ms: f64,
+        /// Aggregation operator (`Sum` or `Mul`) applied by this block.
         operator: SlimOperator,
     },
     /// One-tree semantic delta block (`SLIM+SIG1` / `SLIM*SIG1` / `SLIM+ABS` / `SLIM*ABS`).
     OneTreeDelta {
+        /// Random expression tree generating the semantic perturbation.
         tree: ExprNode,
+        /// Finite mutation step weight scaling the semantic delta.
+        #[serde(with = "finite_f64_serde")]
         ms: f64,
+        /// Aggregation operator (`Sum` or `Mul`) applied by this block.
         operator: SlimOperator,
+        /// Whether to normalize `tree` with the logistic sigmoid (`true`) or `1 / (1 + |x|)` (`false`).
         sigmoid: bool,
     },
 }
 
 impl SlimBlock {
-    /// Returns the block's depth matching `GSGP.representations.tree_utils.nested_depth_calculator`.
-    pub fn depth(&self) -> usize {
+    /// Returns `(depth, node_count)` in a single traversal per inner tree, using saturating
+    /// arithmetic so pathological depths or sizes never overflow.
+    #[must_use]
+    pub(super) fn depth_and_node_count(&self) -> (usize, usize) {
         match self {
-            Self::Base(expr) => expr.depth(),
+            Self::Base(expr) => expr.depth_and_node_count(),
             Self::TwoTreeDelta {
                 tree1,
                 tree2,
                 operator,
                 ..
             } => {
-                let extra = match operator {
-                    SlimOperator::Sum => 2,
-                    SlimOperator::Mul => 3,
+                let (d1, n1) = tree1.depth_and_node_count();
+                let (d2, n2) = tree2.depth_and_node_count();
+                let (extra_d, extra_n) = match operator {
+                    SlimOperator::Sum => (2usize, 4usize),
+                    SlimOperator::Mul => (3usize, 6usize),
                 };
-                (tree1.depth() + extra).max(tree2.depth() + extra)
+                let depth = d1
+                    .saturating_add(extra_d)
+                    .max(d2.saturating_add(extra_d));
+                let nodes = n1.saturating_add(n2).saturating_add(extra_n);
+                (depth, nodes)
             }
             Self::OneTreeDelta {
                 tree,
@@ -48,46 +104,27 @@ impl SlimBlock {
                 sigmoid,
                 ..
             } => {
-                let extra = match (operator, sigmoid) {
-                    (SlimOperator::Sum, true) => 3,
-                    (SlimOperator::Sum, false) | (SlimOperator::Mul, true) => 4,
-                    (SlimOperator::Mul, false) => 5,
+                let (d, n) = tree.depth_and_node_count();
+                let (extra_d, extra_n) = match (operator, sigmoid) {
+                    (SlimOperator::Sum, true) => (3usize, 7usize),
+                    (SlimOperator::Sum, false) | (SlimOperator::Mul, true) => (4usize, 9usize),
+                    (SlimOperator::Mul, false) => (MAX_DELTA_DEPTH_OVERHEAD, 11usize),
                 };
-                tree.depth() + extra
+                (d.saturating_add(extra_d), n.saturating_add(extra_n))
             }
         }
     }
 
+    /// Returns the block's depth matching `GSGP.representations.tree_utils.nested_depth_calculator`.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.depth_and_node_count().0
+    }
+
     /// Returns the block's node count matching `GSGP.representations.tree_utils.nested_nodes_calculator`.
+    #[must_use]
     pub fn node_count(&self) -> usize {
-        match self {
-            Self::Base(expr) => expr.node_count(),
-            Self::TwoTreeDelta {
-                tree1,
-                tree2,
-                operator,
-                ..
-            } => {
-                let extra = match operator {
-                    SlimOperator::Sum => 4,
-                    SlimOperator::Mul => 6,
-                };
-                tree1.node_count() + tree2.node_count() + extra
-            }
-            Self::OneTreeDelta {
-                tree,
-                operator,
-                sigmoid,
-                ..
-            } => {
-                let extra = match (operator, sigmoid) {
-                    (SlimOperator::Sum, true) => 7,
-                    (SlimOperator::Sum, false) | (SlimOperator::Mul, true) => 9,
-                    (SlimOperator::Mul, false) => 11,
-                };
-                tree.node_count() + extra
-            }
-        }
+        self.depth_and_node_count().1
     }
 
     /// Evaluates this block's semantic vector on feature matrix `x`.
@@ -197,6 +234,24 @@ impl SlimBlock {
     }
 }
 
+/// Applies `acc[i] = acc[i] op rhs[i]` elementwise for [`SlimOperator::Sum`] or [`SlimOperator::Mul`].
+#[inline]
+pub(super) fn accumulate_slice_in_place(acc: &mut [f64], rhs: &[f64], operator: SlimOperator) {
+    debug_assert_eq!(acc.len(), rhs.len());
+    match operator {
+        SlimOperator::Sum => {
+            for (a, &b) in acc.iter_mut().zip(rhs.iter()) {
+                *a += b;
+            }
+        }
+        SlimOperator::Mul => {
+            for (a, &b) in acc.iter_mut().zip(rhs.iter()) {
+                *a *= b;
+            }
+        }
+    }
+}
+
 #[inline]
 pub(super) fn combine_two_sigs_lhs_mut(
     sig1: &mut [f64],
@@ -275,13 +330,14 @@ fn apply_one_abs_delta_in_place(raw: &mut [f64], ms: f64, operator: SlimOperator
 
 /// Computes the two-tree SLIM delta vector from raw (pre-sigmoid) tree evaluations.
 ///
-/// Applies `sigmoid` to both inputs internally:
+/// Applies the vectorized logistic sigmoid kernel to both inputs internally:
 /// - `SlimOperator::Sum`: `ms * (sigmoid(t1) - sigmoid(t2))`
 /// - `SlimOperator::Mul`: `1.0 + ms * (sigmoid(t1) - sigmoid(t2))`
 ///
 /// # Panics
 ///
 /// Panics if `t1_raw.len() != t2_raw.len()`.
+#[must_use]
 pub fn two_trees_delta(
     t1_raw: &[f64],
     t2_raw: &[f64],
@@ -295,24 +351,29 @@ pub fn two_trees_delta(
         t1_raw.len(),
         t2_raw.len()
     );
-    match operator {
-        SlimOperator::Sum => t1_raw
-            .iter()
-            .zip(t2_raw.iter())
-            .map(|(&a, &b)| ms * (sigmoid(a) - sigmoid(b)))
-            .collect(),
-        SlimOperator::Mul => t1_raw
-            .iter()
-            .zip(t2_raw.iter())
-            .map(|(&a, &b)| 1.0 + ms * (sigmoid(a) - sigmoid(b)))
-            .collect(),
+    let n = t1_raw.len();
+    let mut out = Vec::with_capacity(n);
+    let mut s1_tile = [0.0_f64; TILE];
+    let mut s2_tile = [0.0_f64; TILE];
+    for start in (0..n).step_by(TILE) {
+        let len = (n - start).min(TILE);
+        let end = start + len;
+        let s1 = &mut s1_tile[..len];
+        let s2 = &mut s2_tile[..len];
+        s1.copy_from_slice(&t1_raw[start..end]);
+        s2.copy_from_slice(&t2_raw[start..end]);
+        sigmoid_slice_in_place(s1);
+        sigmoid_slice_in_place(s2);
+        combine_two_sigs_lhs_mut(s1, s2, ms, operator);
+        out.extend_from_slice(s1);
     }
+    out
 }
 
 /// Computes the two-tree SLIM delta vector from pre-sigmoided tree evaluations.
 ///
-/// Bit-exact to [`two_trees_delta`] when `sig1[i] == sigmoid(t1_raw[i])` and
-/// `sig2[i] == sigmoid(t2_raw[i])`.
+/// Bit-exact to [`two_trees_delta`] when `sig1` and `sig2` are produced via
+/// `sigmoid_slice_in_place` / `eval_logistic_into`.
 pub(super) fn two_trees_delta_from_sigmoid(
     sig1: &[f64],
     sig2: &[f64],
@@ -343,39 +404,31 @@ pub(super) fn two_trees_delta_from_sigmoid(
 /// Computes the one-tree SLIM delta vector from raw (pre-sigmoid) tree evaluations.
 ///
 /// - When `use_sigmoid` is `true` (`SLIM+SIG1` / `SLIM*SIG1`):
-///   `scaled = ms * (2.0 * sigmoid(t1) - 1.0)`
+///   `scaled = ms * (2.0 * sigmoid(t1) - 1.0)` (using the vectorized logistic sigmoid kernel).
 /// - When `use_sigmoid` is `false` (`SLIM+ABS` / `SLIM*ABS`):
-///   `scaled = ms * (1.0 - 2.0 / (1.0 + |t1|))`
+///   `scaled = ms * (1.0 - 2.0 / (1.0 + |t1|))`.
 /// - `SlimOperator::Sum` returns `scaled`; `SlimOperator::Mul` returns `1.0 + scaled`.
+#[must_use]
 pub fn one_tree_delta(
     t1_raw: &[f64],
     ms: f64,
     operator: SlimOperator,
     use_sigmoid: bool,
 ) -> Vec<f64> {
-    match (operator, use_sigmoid) {
-        (SlimOperator::Sum, true) => t1_raw
-            .iter()
-            .map(|&v| ms * (2.0 * sigmoid(v) - 1.0))
-            .collect(),
-        (SlimOperator::Mul, true) => t1_raw
-            .iter()
-            .map(|&v| 1.0 + ms * (2.0 * sigmoid(v) - 1.0))
-            .collect(),
-        (SlimOperator::Sum, false) => t1_raw
-            .iter()
-            .map(|&v| ms * (1.0 - 2.0 / (1.0 + v.abs())))
-            .collect(),
-        (SlimOperator::Mul, false) => t1_raw
-            .iter()
-            .map(|&v| 1.0 + ms * (1.0 - 2.0 / (1.0 + v.abs())))
-            .collect(),
+    let mut out = t1_raw.to_vec();
+    if use_sigmoid {
+        sigmoid_slice_in_place(&mut out);
+        apply_one_sig_delta_in_place(&mut out, ms, operator);
+    } else {
+        apply_one_abs_delta_in_place(&mut out, ms, operator);
     }
+    out
 }
 
 /// Computes the one-tree sigmoid SLIM delta vector from pre-sigmoided tree evaluations.
 ///
-/// Bit-exact to [`one_tree_delta`] with `use_sigmoid = true` when `sig[i] == sigmoid(t1_raw[i])`.
+/// Bit-exact to [`one_tree_delta`] with `use_sigmoid = true` when `sig` is produced via
+/// `sigmoid_slice_in_place` / `eval_logistic_into`.
 pub(super) fn one_tree_delta_from_sigmoid(
     sig: &[f64],
     ms: f64,
@@ -395,6 +448,7 @@ pub(super) fn one_tree_delta_from_sigmoid(
 /// # Panics
 ///
 /// Panics if any block in `blocks` has a different length from `blocks[0]`.
+#[must_use]
 pub fn aggregate_slim_semantics(blocks: &[&[f64]], operator: SlimOperator) -> Vec<f64> {
     let Some((&first, rest)) = blocks.split_first() else {
         return Vec::new();
@@ -409,18 +463,7 @@ pub fn aggregate_slim_semantics(blocks: &[&[f64]], operator: SlimOperator) -> Ve
             block.len(),
             n
         );
-        match operator {
-            SlimOperator::Sum => {
-                for (a, &b) in acc.iter_mut().zip(block.iter()) {
-                    *a += b;
-                }
-            }
-            SlimOperator::Mul => {
-                for (a, &b) in acc.iter_mut().zip(block.iter()) {
-                    *a *= b;
-                }
-            }
-        }
+        accumulate_slice_in_place(&mut acc, block, operator);
     }
     clamp_slice_in_place(&mut acc, CLAMP_MIN, CLAMP_MAX);
     acc
@@ -444,18 +487,7 @@ pub(super) fn aggregate_unclamped_arc(
             block.len(),
             n
         );
-        match operator {
-            SlimOperator::Sum => {
-                for (a, &b) in acc.iter_mut().zip(block.iter()) {
-                    *a += b;
-                }
-            }
-            SlimOperator::Mul => {
-                for (a, &b) in acc.iter_mut().zip(block.iter()) {
-                    *a *= b;
-                }
-            }
-        }
+        accumulate_slice_in_place(&mut acc, block, operator);
     }
     acc
 }
@@ -467,51 +499,180 @@ pub(super) fn clamp_into(src: &[f64], dst: &mut Vec<f64>) {
     dst.extend(src.iter().map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX)));
 }
 
-/// Performs one incremental left-fold step `parent_agg[i] op block_sem[i]`, returning the exact
-/// unclamped aggregate while simultaneously writing the clamped result into `clamp_out`.
-pub(super) fn combine_unclamped_and_clamp(
+/// Evaluates `metric` against `src` clamped to `[CLAMP_MIN, CLAMP_MAX]`, streaming built-in
+/// metrics directly through [`TiledFitnessAcc::push_clamped_tile`] with register clamping
+/// and zero temporary tile buffers.
+pub(super) fn eval_clamped_slice(
+    src: &[f64],
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp_buf: &mut Vec<f64>,
+) -> f64 {
+    assert_eq!(
+        src.len(),
+        y_true.len(),
+        "eval_clamped_slice requires equal slice lengths ({} != {})",
+        src.len(),
+        y_true.len()
+    );
+    let n = src.len();
+    if metric.supports_tiled_eval() {
+        let mut acc = TiledFitnessAcc::new(metric);
+        for (yt_chunk, pred_chunk) in y_true.chunks(TILE).zip(src.chunks(TILE)) {
+            acc.push_clamped_tile(yt_chunk, pred_chunk);
+        }
+        if let Some(score) = acc.finish(n) {
+            return score;
+        }
+    }
+    clamp_into(src, clamp_buf);
+    metric.evaluate(y_true, clamp_buf)
+}
+
+/// Performs one incremental left-fold step `parent_agg[i] op block_sem[i]` and evaluates
+/// `metric` on the clamped predictions in L1-hot chunks with zero dead zero-fill and zero
+/// temporary tile buffers.
+pub(super) fn combine_unclamped_and_eval(
     parent_agg: &[f64],
     block_sem: &[f64],
     operator: SlimOperator,
-    clamp_out: &mut Vec<f64>,
-) -> Vec<f64> {
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp_buf: &mut Vec<f64>,
+) -> (Vec<f64>, f64) {
     assert_eq!(
         parent_agg.len(),
         block_sem.len(),
-        "combine_unclamped_and_clamp requires equal slice lengths ({} != {})",
+        "combine_unclamped_and_eval requires equal slice lengths ({} != {})",
         parent_agg.len(),
         block_sem.len()
     );
+    assert_eq!(
+        parent_agg.len(),
+        y_true.len(),
+        "combine_unclamped_and_eval requires matching target length ({} != {})",
+        parent_agg.len(),
+        y_true.len()
+    );
     let n = parent_agg.len();
-    let mut next_agg = vec![0.0; n];
-    clamp_out.resize(n, 0.0);
+    let mut next_agg = Vec::with_capacity(n);
+
+    if metric.supports_tiled_eval() {
+        let mut acc = TiledFitnessAcc::new(metric);
+        for chunk_start in (0..n).step_by(TILE) {
+            let end = (chunk_start + TILE).min(n);
+            let p_slice = &parent_agg[chunk_start..end];
+            let b_slice = &block_sem[chunk_start..end];
+            match operator {
+                SlimOperator::Sum => {
+                    next_agg.extend(p_slice.iter().zip(b_slice.iter()).map(|(&p, &b)| p + b));
+                }
+                SlimOperator::Mul => {
+                    next_agg.extend(p_slice.iter().zip(b_slice.iter()).map(|(&p, &b)| p * b));
+                }
+            }
+            acc.push_clamped_tile(&y_true[chunk_start..end], &next_agg[chunk_start..end]);
+        }
+        let score = match acc.finish(n) {
+            Some(s) => s,
+            None => {
+                clamp_into(&next_agg, clamp_buf);
+                metric.evaluate(y_true, clamp_buf)
+            }
+        };
+        return (next_agg, score);
+    }
+
     match operator {
         SlimOperator::Sum => {
-            for (((&p, &b), agg_slot), clamp_slot) in parent_agg
-                .iter()
-                .zip(block_sem.iter())
-                .zip(next_agg.iter_mut())
-                .zip(clamp_out.iter_mut())
-            {
-                let val = p + b;
-                *agg_slot = val;
-                *clamp_slot = val.clamp(CLAMP_MIN, CLAMP_MAX);
-            }
+            next_agg.extend(
+                parent_agg
+                    .iter()
+                    .zip(block_sem.iter())
+                    .map(|(&p, &b)| p + b),
+            );
         }
         SlimOperator::Mul => {
-            for (((&p, &b), agg_slot), clamp_slot) in parent_agg
-                .iter()
-                .zip(block_sem.iter())
-                .zip(next_agg.iter_mut())
-                .zip(clamp_out.iter_mut())
-            {
-                let val = p * b;
-                *agg_slot = val;
-                *clamp_slot = val.clamp(CLAMP_MIN, CLAMP_MAX);
-            }
+            next_agg.extend(
+                parent_agg
+                    .iter()
+                    .zip(block_sem.iter())
+                    .map(|(&p, &b)| p * b),
+            );
         }
     }
-    next_agg
+    clamp_into(&next_agg, clamp_buf);
+    let score = metric.evaluate(y_true, clamp_buf);
+    (next_agg, score)
+}
+
+/// Reduces `Arc`-backed per-block semantic vectors with an exact unclamped left-fold directly
+/// into `next_agg` in L1-hot `TILE = 256` chunks while simultaneously evaluating `metric`
+/// via register-clamped [`TiledFitnessAcc::push_clamped_tile`].
+pub(super) fn aggregate_unclamped_and_eval(
+    blocks: &[Arc<Vec<f64>>],
+    operator: SlimOperator,
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp_buf: &mut Vec<f64>,
+) -> (Vec<f64>, f64) {
+    let Some((first, rest)) = blocks.split_first() else {
+        return (Vec::new(), metric.evaluate(y_true, &[]));
+    };
+    let n = first.len();
+    for block in rest {
+        assert_eq!(
+            block.len(),
+            n,
+            "aggregate_unclamped_and_eval requires equal block lengths ({} != {})",
+            block.len(),
+            n
+        );
+    }
+    assert_eq!(
+        y_true.len(),
+        n,
+        "aggregate_unclamped_and_eval requires matching target length ({} != {})",
+        y_true.len(),
+        n
+    );
+
+    let mut next_agg = Vec::with_capacity(n);
+
+    if metric.supports_tiled_eval() {
+        let mut acc = TiledFitnessAcc::new(metric);
+        for chunk_start in (0..n).step_by(TILE) {
+            let end = (chunk_start + TILE).min(n);
+            next_agg.extend_from_slice(&first[chunk_start..end]);
+            let tile = &mut next_agg[chunk_start..end];
+            for block in rest {
+                accumulate_slice_in_place(tile, &block[chunk_start..end], operator);
+            }
+            acc.push_clamped_tile(&y_true[chunk_start..end], tile);
+        }
+        let score = match acc.finish(n) {
+            Some(s) => s,
+            None => {
+                clamp_into(&next_agg, clamp_buf);
+                metric.evaluate(y_true, clamp_buf)
+            }
+        };
+        return (next_agg, score);
+    }
+
+    clamp_buf.clear();
+    clamp_buf.reserve(n);
+    for chunk_start in (0..n).step_by(TILE) {
+        let end = (chunk_start + TILE).min(n);
+        next_agg.extend_from_slice(&first[chunk_start..end]);
+        let tile = &mut next_agg[chunk_start..end];
+        for block in rest {
+            accumulate_slice_in_place(tile, &block[chunk_start..end], operator);
+        }
+        clamp_buf.extend(tile.iter().map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX)));
+    }
+    let score = metric.evaluate(y_true, clamp_buf);
+    (next_agg, score)
 }
 
 pub(super) fn aggregate_arc_semantics(
@@ -526,7 +687,9 @@ pub(super) fn aggregate_arc_semantics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::FunctionOp;
+    use crate::fitness::{evaluate_fitness, rmse};
+    use crate::functions::sigmoid;
+    use crate::types::{FitnessKind, FitnessMetric, FunctionOp};
 
     fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
         ExprNode::Binary {
@@ -651,11 +814,78 @@ mod tests {
     }
 
     #[test]
+    fn slim_block_serde_rejects_non_finite_ms_on_serialize_and_deserialize() {
+        for bad_ms in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let two = SlimBlock::TwoTreeDelta {
+                tree1: ExprNode::Terminal(0),
+                tree2: ExprNode::Constant(1.0),
+                ms: bad_ms,
+                operator: SlimOperator::Sum,
+            };
+            assert!(serde_json::to_string(&two).is_err());
+
+            let one = SlimBlock::OneTreeDelta {
+                tree: ExprNode::Terminal(0),
+                ms: bad_ms,
+                operator: SlimOperator::Mul,
+                sigmoid: true,
+            };
+            assert!(serde_json::to_string(&one).is_err());
+        }
+
+        // Valid block roundtrips; mutating only `ms` to null or non-numeric string must fail.
+        let valid_one = SlimBlock::OneTreeDelta {
+            tree: ExprNode::Terminal(0),
+            ms: 0.5,
+            operator: SlimOperator::Sum,
+            sigmoid: true,
+        };
+        let mut val = serde_json::to_value(&valid_one).unwrap();
+        assert_eq!(serde_json::from_value::<SlimBlock>(val.clone()).unwrap(), valid_one);
+
+        val["OneTreeDelta"]["ms"] = serde_json::json!(null);
+        assert!(serde_json::from_value::<SlimBlock>(val.clone()).is_err());
+
+        val["OneTreeDelta"]["ms"] = serde_json::json!("NaN");
+        assert!(serde_json::from_value::<SlimBlock>(val).is_err());
+
+        let valid_two = SlimBlock::TwoTreeDelta {
+            tree1: ExprNode::Terminal(0),
+            tree2: ExprNode::Constant(1.0),
+            ms: 0.25,
+            operator: SlimOperator::Mul,
+        };
+        let mut val_two = serde_json::to_value(&valid_two).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SlimBlock>(val_two.clone()).unwrap(),
+            valid_two
+        );
+        val_two["TwoTreeDelta"]["ms"] = serde_json::json!(null);
+        assert!(serde_json::from_value::<SlimBlock>(val_two).is_err());
+    }
+
+    #[test]
     fn fast_block_kernels_are_bit_exact_to_reference_helpers() {
-        let raw1 = [-100.0, -2.5, -0.0, 0.0, 1.25, 50.0, 1e11];
-        let raw2 = [50.0, -1.0, 0.0, -0.0, 3.75, -100.0, -1e11];
-        let sig1: Vec<f64> = raw1.iter().map(|&v| sigmoid(v)).collect();
-        let sig2: Vec<f64> = raw2.iter().map(|&v| sigmoid(v)).collect();
+        // Span multiple 256-element tiles + partial tail and include extremes/zeros.
+        let n = 523usize;
+        let mut raw1 = Vec::with_capacity(n);
+        let mut raw2 = Vec::with_capacity(n);
+        let mut y_true = Vec::with_capacity(n);
+        let edges = [-100.0, -2.5, -0.0, 0.0, 1.25, 50.0, 1e11];
+        for i in 0..n {
+            if i < edges.len() {
+                raw1.push(edges[i]);
+                raw2.push(edges[edges.len() - 1 - i]);
+            } else {
+                raw1.push(((i as f64) * 0.13).sin() * 12.0);
+                raw2.push(((i as f64) * 0.07).cos() * 15.0);
+            }
+            y_true.push(((i as f64) * 0.19).sin() * 5.0 + 1.0);
+        }
+        let mut sig1 = raw1.clone();
+        sigmoid_slice_in_place(&mut sig1);
+        let mut sig2 = raw2.clone();
+        sigmoid_slice_in_place(&mut sig2);
         let ms = 0.37;
 
         let bits = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
@@ -677,25 +907,66 @@ mod tests {
             let one_from_sig = one_tree_delta_from_sigmoid(&sig1, ms, op);
             assert_eq!(bits(&one_from_sig), bits(&ref_one_sig));
 
-            // Test combine_unclamped_and_clamp across extreme values past CLAMP_MAX/CLAMP_MIN.
-            let b0 = Arc::new(vec![1e11, -1e11, 2.5, 0.0]);
-            let b1 = Arc::new(vec![20.0, 20.0, -3.5, 1e13]);
-            let b2 = Arc::new(vec![0.25, 0.25, 4.0, 0.5]);
+            // Fused inflate (`combine_unclamped_and_eval`) and deflate (`aggregate_unclamped_and_eval`)
+            // must be bit-exact across all built-in metrics and custom callbacks, including clamping.
+            let mut b0_vec = vec![0.0; n];
+            let mut b1_vec = vec![0.0; n];
+            let mut b2_vec = vec![0.0; n];
+            for i in 0..n {
+                b0_vec[i] = if i % 53 == 0 { 1e11 } else if i % 53 == 1 { -1e11 } else { raw1[i] };
+                b1_vec[i] = if i % 53 <= 1 { 20.0 } else { raw2[i] * 0.25 + 1.0 };
+                b2_vec[i] = if i % 53 <= 1 { 0.25 } else { 0.5 + (i % 7) as f64 * 0.1 };
+            }
+            let b0 = Arc::new(b0_vec);
+            let b1 = Arc::new(b1_vec);
+            let b2 = Arc::new(b2_vec);
+
+            let metrics = [
+                FitnessMetric::Builtin(FitnessKind::Rmse),
+                FitnessMetric::Builtin(FitnessKind::Mse),
+                FitnessMetric::Builtin(FitnessKind::Mae),
+                FitnessMetric::Builtin(FitnessKind::MaeInt),
+                FitnessMetric::Builtin(FitnessKind::R2),
+                FitnessMetric::custom("custom_rmse", rmse),
+            ];
             let mut clamp_buf = Vec::new();
-            let agg1 = combine_unclamped_and_clamp(&b0, &b1, op, &mut clamp_buf);
-            assert_eq!(
-                bits(&clamp_buf),
-                bits(&aggregate_slim_semantics(&[&b0, &b1], op))
-            );
-            let agg2 = combine_unclamped_and_clamp(&agg1, &b2, op, &mut clamp_buf);
-            assert_eq!(
-                bits(&agg2),
-                bits(&aggregate_unclamped_arc(&[b0.clone(), b1.clone(), b2.clone()], op))
-            );
-            assert_eq!(
-                bits(&clamp_buf),
-                bits(&aggregate_slim_semantics(&[&b0, &b1, &b2], op))
-            );
+            let expected_clamped_2 = aggregate_slim_semantics(&[&b0, &b1], op);
+            let expected_unclamped_3 =
+                aggregate_unclamped_arc(&[b0.clone(), b1.clone(), b2.clone()], op);
+            let expected_clamped_3 = aggregate_slim_semantics(&[&b0, &b1, &b2], op);
+
+            for metric in &metrics {
+                let prepared = PreparedMetric::prepare(metric, &y_true);
+                let (agg1, fit1) =
+                    combine_unclamped_and_eval(&b0, &b1, op, &y_true, &prepared, &mut clamp_buf);
+                assert_eq!(
+                    fit1.to_bits(),
+                    evaluate_fitness(metric, &y_true, &expected_clamped_2).to_bits(),
+                    "{op:?} {metric:?} combine step 1 fitness mismatch"
+                );
+                let (agg2, fit2) =
+                    combine_unclamped_and_eval(&agg1, &b2, op, &y_true, &prepared, &mut clamp_buf);
+                assert_eq!(bits(&agg2), bits(&expected_unclamped_3));
+                assert_eq!(
+                    fit2.to_bits(),
+                    evaluate_fitness(metric, &y_true, &expected_clamped_3).to_bits(),
+                    "{op:?} {metric:?} combine step 2 fitness mismatch"
+                );
+
+                let (agg_fold, fit_fold) = aggregate_unclamped_and_eval(
+                    &[b0.clone(), b1.clone(), b2.clone()],
+                    op,
+                    &y_true,
+                    &prepared,
+                    &mut clamp_buf,
+                );
+                assert_eq!(bits(&agg_fold), bits(&expected_unclamped_3));
+                assert_eq!(
+                    fit_fold.to_bits(),
+                    evaluate_fitness(metric, &y_true, &expected_clamped_3).to_bits(),
+                    "{op:?} {metric:?} aggregate_unclamped_and_eval fitness mismatch"
+                );
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Lower bound applied when clamping evaluated tree and individual semantics.
@@ -12,14 +13,26 @@ pub const CLAMP_MAX: f64 = 1e12;
 pub type Result<T> = std::result::Result<T, SlimError>;
 
 /// Errors returned by configuration validation, data loading, evolution, or I/O.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlimError {
+    /// Invalid input data or argument value.
     InvalidInput(String),
-    ShapeMismatch { expected: String, actual: String },
+    /// Incompatible tensor, matrix, or vector dimensions.
+    ShapeMismatch {
+        /// Human-readable description of the expected shape.
+        expected: String,
+        /// Human-readable description of the observed shape.
+        actual: String,
+    },
+    /// Invalid algorithm hyperparameter or enum configuration.
     InvalidConfig(String),
+    /// Prediction requested on an individual built without structural reconstruction.
     PredictionUnavailable(&'static str),
+    /// Filesystem or stream I/O failure.
     Io(String),
+    /// Dataset or log text parsing failure.
     Parse(String),
+    /// JSON serialization or deserialization failure.
     Serialization(String),
 }
 
@@ -53,6 +66,8 @@ impl From<serde_json::Error> for SlimError {
     }
 }
 
+const TRANSPOSE_TILE: usize = 32;
+
 /// Dense 2D feature matrix stored in column-major order so each feature column is a contiguous slice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawMatrix")]
@@ -74,7 +89,8 @@ impl TryFrom<RawMatrix> for Matrix {
     type Error = SlimError;
 
     fn try_from(raw: RawMatrix) -> Result<Self> {
-        if raw.n_rows.checked_mul(raw.n_cols) != Some(raw.data.len()) {
+        let expected = Matrix::checked_len(raw.n_rows, raw.n_cols)?;
+        if expected != raw.data.len() {
             return Err(SlimError::ShapeMismatch {
                 expected: format!("{}x{} elements", raw.n_rows, raw.n_cols),
                 actual: format!("{} elements", raw.data.len()),
@@ -85,10 +101,19 @@ impl TryFrom<RawMatrix> for Matrix {
 }
 
 impl Matrix {
+    #[inline]
+    fn checked_len(n_rows: usize, n_cols: usize) -> Result<usize> {
+        n_rows
+            .checked_mul(n_cols)
+            .ok_or_else(|| SlimError::InvalidInput("matrix dimensions overflow usize".into()))
+    }
+
     /// Creates a matrix from row-major nested slices.
     pub fn from_rows(rows: &[Vec<f64>]) -> Result<Self> {
         if rows.is_empty() {
-            return Err(SlimError::InvalidInput("matrix must have at least one row".into()));
+            return Err(SlimError::InvalidInput(
+                "matrix must have at least one row".into(),
+            ));
         }
         let n_cols = rows[0].len();
         if n_cols == 0 {
@@ -97,7 +122,7 @@ impl Matrix {
             ));
         }
         let n_rows = rows.len();
-        let mut data = vec![0.0; n_rows * n_cols];
+        let total = Self::checked_len(n_rows, n_cols)?;
         for (r, row) in rows.iter().enumerate() {
             if row.len() != n_cols {
                 return Err(SlimError::ShapeMismatch {
@@ -105,10 +130,30 @@ impl Matrix {
                     actual: format!("{} columns", row.len()),
                 });
             }
-            for (c, &val) in row.iter().enumerate() {
-                data[c * n_rows + r] = val;
-            }
         }
+
+        let data = if n_rows == 1 {
+            rows[0].clone()
+        } else if n_cols == 1 {
+            rows.iter().map(|row| row[0]).collect()
+        } else {
+            let mut buf = vec![0.0; total];
+            for r0 in (0..n_rows).step_by(TRANSPOSE_TILE) {
+                let r_end = (r0 + TRANSPOSE_TILE).min(n_rows);
+                let row_tile = &rows[r0..r_end];
+                for c0 in (0..n_cols).step_by(TRANSPOSE_TILE) {
+                    let c_end = (c0 + TRANSPOSE_TILE).min(n_cols);
+                    for c in c0..c_end {
+                        let dst = &mut buf[c * n_rows + r0..c * n_rows + r_end];
+                        for (dst_elem, row) in dst.iter_mut().zip(row_tile) {
+                            *dst_elem = row[c];
+                        }
+                    }
+                }
+            }
+            buf
+        };
+
         Ok(Self {
             n_rows,
             n_cols,
@@ -123,18 +168,33 @@ impl Matrix {
                 "matrix dimensions must be non-zero".into(),
             ));
         }
-        if row_major.len() != n_rows * n_cols {
+        let total = Self::checked_len(n_rows, n_cols)?;
+        if row_major.len() != total {
             return Err(SlimError::ShapeMismatch {
-                expected: format!("{} elements ({n_rows}x{n_cols})", n_rows * n_cols),
+                expected: format!("{total} elements ({n_rows}x{n_cols})"),
                 actual: format!("{} elements", row_major.len()),
             });
         }
-        let mut data = vec![0.0; n_rows * n_cols];
-        for r in 0..n_rows {
-            for c in 0..n_cols {
-                data[c * n_rows + r] = row_major[r * n_cols + c];
+
+        let data = if n_rows == 1 || n_cols == 1 {
+            row_major.to_vec()
+        } else {
+            let mut buf = vec![0.0; total];
+            for r0 in (0..n_rows).step_by(TRANSPOSE_TILE) {
+                let r_end = (r0 + TRANSPOSE_TILE).min(n_rows);
+                for c0 in (0..n_cols).step_by(TRANSPOSE_TILE) {
+                    let c_end = (c0 + TRANSPOSE_TILE).min(n_cols);
+                    for c in c0..c_end {
+                        let dst_col = &mut buf[c * n_rows..c * n_rows + n_rows];
+                        for r in r0..r_end {
+                            dst_col[r] = row_major[r * n_cols + c];
+                        }
+                    }
+                }
             }
-        }
+            buf
+        };
+
         Ok(Self {
             n_rows,
             n_cols,
@@ -149,9 +209,10 @@ impl Matrix {
                 "matrix dimensions must be non-zero".into(),
             ));
         }
-        if data.len() != n_rows * n_cols {
+        let total = Self::checked_len(n_rows, n_cols)?;
+        if data.len() != total {
             return Err(SlimError::ShapeMismatch {
-                expected: format!("{} elements ({n_rows}x{n_cols})", n_rows * n_cols),
+                expected: format!("{total} elements ({n_rows}x{n_cols})"),
                 actual: format!("{} elements", data.len()),
             });
         }
@@ -169,34 +230,81 @@ impl Matrix {
                 "matrix dimensions must be non-zero".into(),
             ));
         }
+        let total = Self::checked_len(n_rows, n_cols)?;
         Ok(Self {
             n_rows,
             n_cols,
-            data: vec![0.0; n_rows * n_cols],
+            data: vec![0.0; total],
         })
     }
 
+    /// Returns the number of rows (samples) in the matrix.
     #[inline]
+    #[must_use]
     pub fn n_rows(&self) -> usize {
         self.n_rows
     }
 
+    /// Returns the number of columns (features) in the matrix.
     #[inline]
+    #[must_use]
     pub fn n_cols(&self) -> usize {
         self.n_cols
     }
 
-    /// Contiguous slice for feature column `col_idx` of length `n_rows`.
+    /// Returns the contiguous slice for feature column `col_idx` of length `n_rows`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col_idx >= self.n_cols()`.
     #[inline]
+    #[must_use]
     pub fn col(&self, col_idx: usize) -> &[f64] {
+        assert!(
+            col_idx < self.n_cols,
+            "column index {col_idx} out of bounds for {} columns",
+            self.n_cols
+        );
         let start = col_idx * self.n_rows;
         &self.data[start..start + self.n_rows]
     }
 
-    /// Element at `(row, col)`.
+    /// Returns the contiguous slice for feature column `col_idx`, or `None` if out of bounds.
     #[inline]
+    #[must_use]
+    pub fn try_col(&self, col_idx: usize) -> Option<&[f64]> {
+        if col_idx >= self.n_cols {
+            return None;
+        }
+        let start = col_idx * self.n_rows;
+        Some(&self.data[start..start + self.n_rows])
+    }
+
+    /// Returns the element at `(row, col)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.n_rows()` or `col >= self.n_cols()`.
+    #[inline]
+    #[must_use]
     pub fn get(&self, row: usize, col: usize) -> f64 {
+        assert!(
+            row < self.n_rows && col < self.n_cols,
+            "matrix index ({row}, {col}) out of bounds for {}x{} matrix",
+            self.n_rows,
+            self.n_cols
+        );
         self.data[col * self.n_rows + row]
+    }
+
+    /// Returns the element at `(row, col)`, or `None` if either index is out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn try_get(&self, row: usize, col: usize) -> Option<f64> {
+        if row >= self.n_rows || col >= self.n_cols {
+            return None;
+        }
+        Some(self.data[col * self.n_rows + row])
     }
 
     /// Returns a new matrix containing the rows specified by `indices`.
@@ -215,13 +323,11 @@ impl Matrix {
             }
         }
         let out_rows = indices.len();
-        let mut data = vec![0.0; out_rows * self.n_cols];
+        let total = Self::checked_len(out_rows, self.n_cols)?;
+        let mut data = Vec::with_capacity(total);
         for c in 0..self.n_cols {
             let src_col = self.col(c);
-            let dst_start = c * out_rows;
-            for (r_out, &r_in) in indices.iter().enumerate() {
-                data[dst_start + r_out] = src_col[r_in];
-            }
+            data.extend(indices.iter().map(|&r_in| src_col[r_in]));
         }
         Ok(Self {
             n_rows: out_rows,
@@ -231,6 +337,7 @@ impl Matrix {
     }
 
     /// Converts back to row-major nested `Vec<Vec<f64>>`.
+    #[must_use]
     pub fn to_rows(&self) -> Vec<Vec<f64>> {
         (0..self.n_rows)
             .map(|r| (0..self.n_cols).map(|c| self.get(r, c)).collect())
@@ -242,7 +349,9 @@ impl Matrix {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawDataset")]
 pub struct Dataset {
+    /// Feature matrix with shape `(n_samples, n_features)`.
     pub x: Matrix,
+    /// Target vector with length `n_samples`.
     pub y: Vec<f64>,
 }
 
@@ -261,6 +370,7 @@ impl TryFrom<RawDataset> for Dataset {
 }
 
 impl Dataset {
+    /// Validates that `x.n_rows() == y.len()` and constructs a [`Dataset`].
     pub fn new(x: Matrix, y: Vec<f64>) -> Result<Self> {
         if x.n_rows() != y.len() {
             return Err(SlimError::ShapeMismatch {
@@ -271,12 +381,16 @@ impl Dataset {
         Ok(Self { x, y })
     }
 
+    /// Returns the number of samples (rows) in the dataset.
     #[inline]
+    #[must_use]
     pub fn n_samples(&self) -> usize {
         self.x.n_rows()
     }
 
+    /// Returns the number of features (columns) in the dataset.
     #[inline]
+    #[must_use]
     pub fn n_features(&self) -> usize {
         self.x.n_cols()
     }
@@ -285,17 +399,25 @@ impl Dataset {
 /// Built-in binary arithmetic operators allowed inside GP expression trees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FunctionOp {
+    /// Element-wise addition (`a + b`).
     Add,
+    /// Element-wise subtraction (`a - b`).
     Subtract,
+    /// Element-wise multiplication (`a * b`).
     Multiply,
+    /// Element-wise protected division (`a / b`, returning `1.0` when `|b| <= 0.001`).
     Divide,
 }
 
 impl FunctionOp {
+    /// Returns the operator arity (always `2` for built-in binary operators).
+    #[must_use]
     pub const fn arity(self) -> usize {
         2
     }
 
+    /// Returns the canonical lowercase operator name.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Add => "add",
@@ -305,18 +427,25 @@ impl FunctionOp {
         }
     }
 
+    /// Parses a [`FunctionOp`] from its case-insensitive name.
     pub fn from_name(name: &str) -> Result<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "add" => Ok(Self::Add),
-            "subtract" => Ok(Self::Subtract),
-            "multiply" => Ok(Self::Multiply),
-            "divide" => Ok(Self::Divide),
-            _ => Err(SlimError::InvalidConfig(format!(
+        if name.eq_ignore_ascii_case("add") {
+            Ok(Self::Add)
+        } else if name.eq_ignore_ascii_case("subtract") {
+            Ok(Self::Subtract)
+        } else if name.eq_ignore_ascii_case("multiply") {
+            Ok(Self::Multiply)
+        } else if name.eq_ignore_ascii_case("divide") {
+            Ok(Self::Divide)
+        } else {
+            Err(SlimError::InvalidConfig(format!(
                 "unknown tree function '{name}'; expected add, subtract, multiply, or divide"
-            ))),
+            )))
         }
     }
 
+    /// Returns the default set containing all four binary arithmetic operators.
+    #[must_use]
     pub fn default_set() -> Vec<Self> {
         vec![Self::Add, Self::Subtract, Self::Multiply, Self::Divide]
     }
@@ -328,17 +457,32 @@ impl fmt::Display for FunctionOp {
     }
 }
 
+impl FromStr for FunctionOp {
+    type Err = SlimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::from_name(s)
+    }
+}
+
 /// Built-in scalar fitness metrics matching `slim_gsgp.evaluators.fitness_functions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FitnessKind {
+    /// Root mean squared error (lower is better).
     Rmse,
+    /// Mean squared error (lower is better).
     Mse,
+    /// Mean absolute error (lower is better).
     Mae,
+    /// Mean absolute error with predictions rounded to nearest even integer (lower is better).
     MaeInt,
+    /// Coefficient of determination `R²` (higher is better).
     R2,
 }
 
 impl FitnessKind {
+    /// Returns the canonical lowercase metric name.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Rmse => "rmse",
@@ -349,17 +493,43 @@ impl FitnessKind {
         }
     }
 
+    /// Returns whether this metric is minimized (`true`) or maximized (`false`) by default.
+    #[must_use]
+    pub const fn default_minimization(self) -> bool {
+        !matches!(self, Self::R2)
+    }
+
+    /// Parses a [`FitnessKind`] from its case-insensitive name.
     pub fn from_name(name: &str) -> Result<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "rmse" => Ok(Self::Rmse),
-            "mse" => Ok(Self::Mse),
-            "mae" => Ok(Self::Mae),
-            "mae_int" => Ok(Self::MaeInt),
-            "r2" => Ok(Self::R2),
-            _ => Err(SlimError::InvalidConfig(format!(
+        if name.eq_ignore_ascii_case("rmse") {
+            Ok(Self::Rmse)
+        } else if name.eq_ignore_ascii_case("mse") {
+            Ok(Self::Mse)
+        } else if name.eq_ignore_ascii_case("mae") {
+            Ok(Self::Mae)
+        } else if name.eq_ignore_ascii_case("mae_int") {
+            Ok(Self::MaeInt)
+        } else if name.eq_ignore_ascii_case("r2") {
+            Ok(Self::R2)
+        } else {
+            Err(SlimError::InvalidConfig(format!(
                 "unknown fitness function '{name}'; expected rmse, mse, mae, mae_int, or r2"
-            ))),
+            )))
         }
+    }
+}
+
+impl fmt::Display for FitnessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for FitnessKind {
+    type Err = SlimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::from_name(s)
     }
 }
 
@@ -369,11 +539,20 @@ pub type CustomFitnessFn = Arc<dyn Fn(&[f64], &[f64]) -> f64 + Send + Sync>;
 /// Either a built-in scalar fitness metric or a user-supplied custom closure.
 #[derive(Clone)]
 pub enum FitnessMetric {
+    /// One of the built-in scalar regression metrics.
     Builtin(FitnessKind),
-    Custom { name: String, func: CustomFitnessFn },
+    /// User-supplied custom fitness closure with a human-readable identifier.
+    Custom {
+        /// Metric name recorded in experiment settings logs.
+        name: String,
+        /// Callback invoked with `(y_true, y_pred)`.
+        func: CustomFitnessFn,
+    },
 }
 
 impl FitnessMetric {
+    /// Wraps a custom `(y_true, y_pred) -> f64` closure as a [`FitnessMetric`].
+    #[must_use]
     pub fn custom<F>(name: impl Into<String>, func: F) -> Self
     where
         F: Fn(&[f64], &[f64]) -> f64 + Send + Sync + 'static,
@@ -384,10 +563,21 @@ impl FitnessMetric {
         }
     }
 
+    /// Returns the metric's identifier string.
+    #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Builtin(k) => k.name(),
             Self::Custom { name, .. } => name.as_str(),
+        }
+    }
+
+    /// Returns the default optimization direction for built-in metrics, or `None` for custom metrics.
+    #[must_use]
+    pub const fn default_minimization(&self) -> Option<bool> {
+        match self {
+            Self::Builtin(k) => Some(k.default_minimization()),
+            Self::Custom { .. } => None,
         }
     }
 }
@@ -395,6 +585,12 @@ impl FitnessMetric {
 impl From<FitnessKind> for FitnessMetric {
     fn from(kind: FitnessKind) -> Self {
         Self::Builtin(kind)
+    }
+}
+
+impl fmt::Display for FitnessMetric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -410,12 +606,17 @@ impl fmt::Debug for FitnessMetric {
 /// Population initialization strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InitializerKind {
+    /// Ramped Half-and-Half initialization across depths `2..=init_depth`.
     Rhh,
+    /// Grow initialization generating variable-depth trees up to `init_depth`.
     Grow,
+    /// Full initialization generating complete trees of exact depth `init_depth`.
     Full,
 }
 
 impl InitializerKind {
+    /// Returns the canonical lowercase initializer name.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Rhh => "rhh",
@@ -424,26 +625,48 @@ impl InitializerKind {
         }
     }
 
+    /// Parses an [`InitializerKind`] from its case-insensitive name.
     pub fn from_name(name: &str) -> Result<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "rhh" => Ok(Self::Rhh),
-            "grow" => Ok(Self::Grow),
-            "full" => Ok(Self::Full),
-            _ => Err(SlimError::InvalidConfig(format!(
+        if name.eq_ignore_ascii_case("rhh") {
+            Ok(Self::Rhh)
+        } else if name.eq_ignore_ascii_case("grow") {
+            Ok(Self::Grow)
+        } else if name.eq_ignore_ascii_case("full") {
+            Ok(Self::Full)
+        } else {
+            Err(SlimError::InvalidConfig(format!(
                 "unknown initializer '{name}'; expected rhh, grow, or full"
-            ))),
+            )))
         }
+    }
+}
+
+impl fmt::Display for InitializerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for InitializerKind {
+    type Err = SlimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::from_name(s)
     }
 }
 
 /// Aggregation operator across SLIM individual blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SlimOperator {
+    /// Additive aggregation across blocks (`SLIM+`).
     Sum,
+    /// Multiplicative aggregation across blocks (`SLIM*`).
     Mul,
 }
 
 impl SlimOperator {
+    /// Returns the arithmetic operator symbol (`"+"` or `"*"`).
+    #[must_use]
     pub const fn symbol(self) -> &'static str {
         match self {
             Self::Sum => "+",
@@ -451,6 +674,8 @@ impl SlimOperator {
         }
     }
 
+    /// Returns the canonical lowercase operator name (`"sum"` or `"mul"`).
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sum => "sum",
@@ -459,32 +684,53 @@ impl SlimOperator {
     }
 }
 
+impl fmt::Display for SlimOperator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The six SLIM-GSGP variants matching `check_slim_version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SlimVersion {
+    /// Additive SLIM with two sigmoid-bounded random trees (`SLIM+SIG2`).
     PlusSig2,
+    /// Multiplicative SLIM with two sigmoid-bounded random trees (`SLIM*SIG2`).
     MulSig2,
+    /// Additive SLIM with one sigmoid-bounded random tree (`SLIM+SIG1`).
     PlusSig1,
+    /// Multiplicative SLIM with one sigmoid-bounded random tree (`SLIM*SIG1`).
     MulSig1,
+    /// Additive SLIM with one absolute-normalized random tree (`SLIM+ABS`).
     PlusAbs,
+    /// Multiplicative SLIM with one absolute-normalized random tree (`SLIM*ABS`).
     MulAbs,
 }
 
 impl SlimVersion {
+    /// Parses a [`SlimVersion`] from its ASCII case-insensitive variant string.
     pub fn from_name(name: &str) -> Result<Self> {
-        match name {
-            "SLIM+SIG2" => Ok(Self::PlusSig2),
-            "SLIM*SIG2" => Ok(Self::MulSig2),
-            "SLIM+SIG1" => Ok(Self::PlusSig1),
-            "SLIM*SIG1" => Ok(Self::MulSig1),
-            "SLIM+ABS" => Ok(Self::PlusAbs),
-            "SLIM*ABS" => Ok(Self::MulAbs),
-            _ => Err(SlimError::InvalidConfig(format!(
+        if name.eq_ignore_ascii_case("SLIM+SIG2") {
+            Ok(Self::PlusSig2)
+        } else if name.eq_ignore_ascii_case("SLIM*SIG2") {
+            Ok(Self::MulSig2)
+        } else if name.eq_ignore_ascii_case("SLIM+SIG1") {
+            Ok(Self::PlusSig1)
+        } else if name.eq_ignore_ascii_case("SLIM*SIG1") {
+            Ok(Self::MulSig1)
+        } else if name.eq_ignore_ascii_case("SLIM+ABS") {
+            Ok(Self::PlusAbs)
+        } else if name.eq_ignore_ascii_case("SLIM*ABS") {
+            Ok(Self::MulAbs)
+        } else {
+            Err(SlimError::InvalidConfig(format!(
                 "invalid SLIM configuration '{name}'; expected SLIM+SIG2, SLIM*SIG2, SLIM+SIG1, SLIM*SIG1, SLIM+ABS, or SLIM*ABS"
-            ))),
+            )))
         }
     }
 
+    /// Returns the canonical uppercase SLIM variant string (for example, `"SLIM+SIG2"`).
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PlusSig2 => "SLIM+SIG2",
@@ -496,6 +742,8 @@ impl SlimVersion {
         }
     }
 
+    /// Returns the block aggregation operator used by this variant.
+    #[must_use]
     pub const fn operator(self) -> SlimOperator {
         match self {
             Self::PlusSig2 | Self::PlusSig1 | Self::PlusAbs => SlimOperator::Sum,
@@ -503,6 +751,8 @@ impl SlimVersion {
         }
     }
 
+    /// Returns `true` if mutation blocks apply the logistic sigmoid activation.
+    #[must_use]
     pub const fn uses_sigmoid(self) -> bool {
         matches!(
             self,
@@ -510,6 +760,8 @@ impl SlimVersion {
         )
     }
 
+    /// Returns `true` if each inflation block combines two random trees.
+    #[must_use]
     pub const fn two_trees(self) -> bool {
         matches!(self, Self::PlusSig2 | Self::MulSig2)
     }
@@ -521,18 +773,35 @@ impl fmt::Display for SlimVersion {
     }
 }
 
+impl FromStr for SlimVersion {
+    type Err = SlimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::from_name(s)
+    }
+}
+
 /// CSV logging verbosity level (`0..=4`), matching `slim_gsgp`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[repr(u8)]
 pub enum LogLevel {
+    /// Disable CSV logging completely (level `0`).
+    #[default]
     None = 0,
+    /// Log basic per-generation elite metrics only (level `1`).
     Basic = 1,
+    /// Log basic metrics plus population diversity and fitness standard deviation (level `2`).
     Diversity = 2,
+    /// Log basic metrics plus per-individual node counts and fitness arrays (level `3`).
     Population = 3,
+    /// Log all basic, diversity, and per-individual population metrics (level `4`).
     Full = 4,
 }
 
 impl LogLevel {
+    /// Converts a numeric log level (`0..=4`) into a [`LogLevel`].
     pub fn from_u8(level: u8) -> Result<Self> {
         match level {
             0 => Ok(Self::None),
@@ -546,12 +815,41 @@ impl LogLevel {
         }
     }
 
+    /// Returns the numeric log level (`0..=4`).
+    #[must_use]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Returns `true` when diversity and fitness standard deviation columns are recorded.
+    #[must_use]
+    pub const fn logs_diversity(self) -> bool {
+        matches!(self, Self::Diversity | Self::Full)
+    }
+
+    /// Returns `true` when per-individual node counts and fitnesses are recorded.
+    #[must_use]
+    pub const fn logs_population(self) -> bool {
+        matches!(self, Self::Population | Self::Full)
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_u8())
+    }
+}
+
+impl TryFrom<u8> for LogLevel {
+    type Error = SlimError;
+
+    fn try_from(level: u8) -> Result<Self> {
+        Self::from_u8(level)
     }
 }
 
 /// Default GP/GSGP/SLIM constants matching Python `CONSTANTS`.
+#[must_use]
 pub fn default_constants() -> Vec<f64> {
     vec![2.0, 3.0, 4.0, 5.0, -1.0]
 }
@@ -568,8 +866,7 @@ mod tests {
         let zero_dim = r#"{"n_rows":0,"n_cols":2,"data":[]}"#;
         assert!(serde_json::from_str::<Matrix>(zero_dim).is_err());
 
-        let bad_dataset =
-            r#"{"x":{"n_rows":2,"n_cols":1,"data":[1.0,2.0]},"y":[1.0]}"#;
+        let bad_dataset = r#"{"x":{"n_rows":2,"n_cols":1,"data":[1.0,2.0]},"y":[1.0]}"#;
         assert!(serde_json::from_str::<Dataset>(bad_dataset).is_err());
 
         let valid = Dataset::new(
@@ -580,5 +877,118 @@ mod tests {
         let json = serde_json::to_string(&valid).unwrap();
         let loaded: Dataset = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded, valid);
+    }
+
+    #[test]
+    fn matrix_checked_mul_rejects_dimension_overflow() {
+        assert!(matches!(
+            Matrix::zeros(usize::MAX, 2),
+            Err(SlimError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Matrix::from_row_major(usize::MAX, 2, &[]),
+            Err(SlimError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Matrix::from_col_major(usize::MAX, 2, vec![]),
+            Err(SlimError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn matrix_tiled_transpose_try_accessors_and_select_rows() {
+        let n_rows = 37;
+        let n_cols = 41;
+        let rows: Vec<Vec<f64>> = (0..n_rows)
+            .map(|r| (0..n_cols).map(|c| (r * 100 + c) as f64).collect())
+            .collect();
+        let flat: Vec<f64> = rows.iter().flatten().copied().collect();
+
+        let m_rows = Matrix::from_rows(&rows).unwrap();
+        let m_flat = Matrix::from_row_major(n_rows, n_cols, &flat).unwrap();
+        assert_eq!(m_rows, m_flat);
+        assert_eq!(m_rows.to_rows(), rows);
+
+        assert_eq!(m_rows.try_get(36, 40), Some(3640.0));
+        assert_eq!(m_rows.try_get(37, 0), None);
+        assert_eq!(m_rows.try_get(0, 41), None);
+        assert_eq!(m_rows.try_col(40).unwrap()[36], 3640.0);
+        assert_eq!(m_rows.try_col(41), None);
+
+        let sub = m_rows.select_rows(&[5, 0, 36]).unwrap();
+        assert_eq!(sub.n_rows(), 3);
+        assert_eq!(sub.n_cols(), n_cols);
+        assert_eq!(sub.get(0, 10), 510.0);
+        assert_eq!(sub.get(1, 10), 10.0);
+        assert_eq!(sub.get(2, 10), 3610.0);
+
+        // Single-row and single-column fast paths.
+        let one_row = Matrix::from_rows(&[vec![1.0, 2.0, 3.0]]).unwrap();
+        assert_eq!(one_row, Matrix::from_row_major(1, 3, &[1.0, 2.0, 3.0]).unwrap());
+        let one_col = Matrix::from_rows(&[vec![1.0], vec![2.0], vec![3.0]]).unwrap();
+        assert_eq!(one_col, Matrix::from_row_major(3, 1, &[1.0, 2.0, 3.0]).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn matrix_get_panics_on_row_out_of_bounds_without_aliasing() {
+        let m = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+        let _ = m.get(2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn matrix_col_panics_on_col_out_of_bounds() {
+        let m = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+        let _ = m.col(2);
+    }
+
+    #[test]
+    fn enums_support_standard_traits_and_case_insensitive_parsing() {
+        assert_eq!("ADD".parse::<FunctionOp>().unwrap(), FunctionOp::Add);
+        assert_eq!(FunctionOp::Divide.to_string(), "divide");
+
+        assert_eq!("r2".parse::<FitnessKind>().unwrap(), FitnessKind::R2);
+        assert_eq!(FitnessKind::R2.to_string(), "r2");
+        assert!(!FitnessKind::R2.default_minimization());
+        assert!(FitnessKind::Rmse.default_minimization());
+        assert_eq!(
+            FitnessMetric::Builtin(FitnessKind::R2).default_minimization(),
+            Some(false)
+        );
+        assert_eq!(
+            FitnessMetric::custom("custom", |_, _| 0.0).default_minimization(),
+            None
+        );
+        assert_eq!(FitnessMetric::Builtin(FitnessKind::Mae).to_string(), "mae");
+
+        assert_eq!("RHH".parse::<InitializerKind>().unwrap(), InitializerKind::Rhh);
+        assert_eq!(InitializerKind::Full.to_string(), "full");
+
+        assert_eq!(SlimOperator::Sum.to_string(), "sum");
+        assert_eq!(SlimOperator::Mul.to_string(), "mul");
+
+        assert_eq!(
+            SlimVersion::from_name("slim+sig2").unwrap(),
+            SlimVersion::PlusSig2
+        );
+        assert_eq!(
+            "slim*abs".parse::<SlimVersion>().unwrap(),
+            SlimVersion::MulAbs
+        );
+        assert!(SlimVersion::from_name("slim+unknown").is_err());
+
+        assert_eq!(LogLevel::default(), LogLevel::None);
+        assert!(LogLevel::None < LogLevel::Basic);
+        assert!(LogLevel::Basic < LogLevel::Full);
+        assert_eq!(LogLevel::try_from(3).unwrap(), LogLevel::Population);
+        assert!(LogLevel::try_from(5).is_err());
+        assert_eq!(LogLevel::Diversity.to_string(), "2");
+        assert!(!LogLevel::Basic.logs_diversity());
+        assert!(LogLevel::Diversity.logs_diversity());
+        assert!(LogLevel::Full.logs_diversity());
+        assert!(!LogLevel::Diversity.logs_population());
+        assert!(LogLevel::Population.logs_population());
+        assert!(LogLevel::Full.logs_population());
     }
 }

@@ -3,8 +3,8 @@ use slim_gsgp::gsgp::{gsgp, GsgpConfig};
 use slim_gsgp::slim::{slim, SlimConfig};
 use slim_gsgp::utils::{validate_common_inputs, validate_ms_bounds, CommonValidation};
 use slim_gsgp::{
-    default_constants, FitnessKind, FunctionOp, InitializerKind, LogLevel, Matrix, SlimError,
-    SlimVersion,
+    default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
+    SlimError, SlimVersion,
 };
 
 fn dummy_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
@@ -105,6 +105,34 @@ fn test_validate_common_inputs_valid_and_invalid_cases() {
         Err(SlimError::InvalidInput(_))
     ));
 
+    // Non-finite values in x_train, y_train, x_test, and y_test
+    let x_nan = Matrix::from_rows(&[vec![1.0, f64::NAN], vec![3.0, 4.0]]).unwrap();
+    let x_inf = Matrix::from_rows(&[vec![1.0, 2.0], vec![f64::INFINITY, 4.0]]).unwrap();
+    let x_neg_inf = Matrix::from_rows(&[vec![f64::NEG_INFINITY, 6.0], vec![7.0, 8.0]]).unwrap();
+    let y_nan = [1.0, f64::NAN];
+    let y_inf = [f64::INFINITY, 0.0];
+    let y_neg_inf = [1.0, f64::NEG_INFINITY];
+
+    for (idx, case) in [
+        CommonValidation { x_train: &x_nan, ..base },
+        CommonValidation { x_train: &x_inf, ..base },
+        CommonValidation { y_train: &y_nan, ..base },
+        CommonValidation { y_train: &y_inf, ..base },
+        CommonValidation { x_test: Some(&x_nan), ..base },
+        CommonValidation { x_test: Some(&x_neg_inf), ..base },
+        CommonValidation { x_test: Some(&x_neg_inf), y_test: None, ..base },
+        CommonValidation { y_test: Some(&y_nan), ..base },
+        CommonValidation { y_test: Some(&y_neg_inf), ..base },
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            matches!(validate_common_inputs(case), Err(SlimError::InvalidInput(_))),
+            "expected InvalidInput for non-finite data case #{idx}"
+        );
+    }
+
     // Invalid hyperparameters
     let non_finite_nan = [1.0, f64::NAN];
     let non_finite_inf = [1.0, f64::INFINITY];
@@ -115,6 +143,7 @@ fn test_validate_common_inputs_valid_and_invalid_cases() {
         CommonValidation { n_iter: 0, ..base },
         CommonValidation { init_depth: 0, ..base },
         CommonValidation { init_depth: 1, ..base },
+        CommonValidation { init_depth: usize::MAX, ..base },
         CommonValidation { prob_const: -0.01, ..base },
         CommonValidation { prob_const: 1.01, ..base },
         CommonValidation { prob_const: f64::NAN, ..base },
@@ -158,11 +187,26 @@ fn test_validate_ms_bounds_and_enum_parsers() {
     }
 
     // String / numeric enum parsers mirror Python's invalid string / level validation
+    assert_eq!(SlimVersion::from_name("slim+sig2").unwrap(), SlimVersion::PlusSig2);
+    assert_eq!("ADD".parse::<FunctionOp>().unwrap(), FunctionOp::Add);
+    assert_eq!("Divide".parse::<FunctionOp>().unwrap(), FunctionOp::Divide);
+    assert_eq!("R2".parse::<FitnessKind>().unwrap(), FitnessKind::R2);
+    assert_eq!("mae_int".parse::<FitnessKind>().unwrap(), FitnessKind::MaeInt);
+    assert_eq!("RHH".parse::<InitializerKind>().unwrap(), InitializerKind::Rhh);
+    assert_eq!("slim*abs".parse::<SlimVersion>().unwrap(), SlimVersion::MulAbs);
+    assert_eq!(LogLevel::try_from(0).unwrap(), LogLevel::None);
+    assert_eq!(LogLevel::try_from(4).unwrap(), LogLevel::Full);
+
     assert!(matches!(FunctionOp::from_name("pow"), Err(SlimError::InvalidConfig(_))));
+    assert!(matches!("pow".parse::<FunctionOp>(), Err(SlimError::InvalidConfig(_))));
     assert!(matches!(FitnessKind::from_name("unknown"), Err(SlimError::InvalidConfig(_))));
+    assert!(matches!("unknown".parse::<FitnessKind>(), Err(SlimError::InvalidConfig(_))));
     assert!(matches!(InitializerKind::from_name("random"), Err(SlimError::InvalidConfig(_))));
+    assert!(matches!("random".parse::<InitializerKind>(), Err(SlimError::InvalidConfig(_))));
     assert!(matches!(SlimVersion::from_name("SLIM+BAD"), Err(SlimError::InvalidConfig(_))));
+    assert!(matches!("slim+bad".parse::<SlimVersion>(), Err(SlimError::InvalidConfig(_))));
     assert!(matches!(LogLevel::from_u8(5), Err(SlimError::InvalidConfig(_))));
+    assert!(matches!(LogLevel::try_from(5), Err(SlimError::InvalidConfig(_))));
 }
 
 #[test]
@@ -225,13 +269,30 @@ fn test_gp_validation_covers_common_and_gp_specific_rules() {
         GpConfig { p_xo: 1.01, ..base.clone() },
         GpConfig { p_xo: f64::NAN, ..base.clone() },
         GpConfig { init_depth: 4, max_depth: Some(3), ..base.clone() },
+        GpConfig { init_depth: usize::MAX, max_depth: None, ..base.clone() },
+        GpConfig {
+            fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+            minimization: true,
+            ..base.clone()
+        },
     ];
     for (idx, cfg) in bad_configs.iter().enumerate() {
+        assert!(
+            matches!(cfg.validate(&x_tr, &y_tr, Some(&x_te), Some(&y_te)), Err(SlimError::InvalidConfig(_))),
+            "expected GP validate InvalidConfig for case #{idx}"
+        );
         assert!(
             matches!(gp(&x_tr, &y_tr, Some(&x_te), Some(&y_te), cfg), Err(SlimError::InvalidConfig(_))),
             "expected GP InvalidConfig for case #{idx}"
         );
     }
+    assert!(GpConfig {
+        fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+        minimization: false,
+        ..base
+    }
+    .validate(&x_tr, &y_tr, Some(&x_te), Some(&y_te))
+    .is_ok());
 }
 
 #[test]
@@ -279,8 +340,21 @@ fn test_gsgp_validation_covers_common_and_gsgp_specific_rules() {
         GsgpConfig { p_xo: -0.1, ..base.clone() },
         GsgpConfig { p_xo: 1.1, ..base.clone() },
         GsgpConfig { p_xo: f64::NAN, ..base.clone() },
+        GsgpConfig { init_depth: usize::MAX, ..base.clone() },
+        GsgpConfig {
+            fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+            minimization: true,
+            ..base.clone()
+        },
     ];
     for (idx, cfg) in bad_configs.iter().enumerate() {
+        assert!(
+            matches!(
+                cfg.validate(&x_tr, &y_tr, Some(&x_te), Some(&y_te)),
+                Err(SlimError::InvalidConfig(_))
+            ),
+            "expected GSGP validate InvalidConfig for case #{idx}"
+        );
         assert!(
             matches!(
                 gsgp(&x_tr, &y_tr, Some(&x_te), Some(&y_te), cfg),
@@ -289,6 +363,13 @@ fn test_gsgp_validation_covers_common_and_gsgp_specific_rules() {
             "expected GSGP InvalidConfig for case #{idx}"
         );
     }
+    assert!(GsgpConfig {
+        fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+        minimization: false,
+        ..base
+    }
+    .validate(&x_tr, &y_tr, Some(&x_te), Some(&y_te))
+    .is_ok());
 }
 
 #[test]
@@ -351,8 +432,22 @@ fn test_slim_validation_covers_common_and_slim_specific_rules() {
         SlimConfig { p_inflate: f64::NAN, ..base.clone() },
         SlimConfig { init_depth: 3, max_depth: Some(8), ..base.clone() },
         SlimConfig { init_depth: 6, max_depth: Some(11), ..base.clone() },
+        SlimConfig { init_depth: usize::MAX, max_depth: None, ..base.clone() },
+        SlimConfig { init_depth: usize::MAX, max_depth: Some(usize::MAX), ..base.clone() },
+        SlimConfig {
+            fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+            minimization: true,
+            ..base.clone()
+        },
     ];
     for (idx, cfg) in bad_configs.iter().enumerate() {
+        assert!(
+            matches!(
+                cfg.validate(&x_tr, &y_tr, Some(&x_te), Some(&y_te)),
+                Err(SlimError::InvalidConfig(_))
+            ),
+            "expected SLIM validate InvalidConfig for case #{idx}"
+        );
         assert!(
             matches!(
                 slim(&x_tr, &y_tr, Some(&x_te), Some(&y_te), cfg),
@@ -361,4 +456,11 @@ fn test_slim_validation_covers_common_and_slim_specific_rules() {
             "expected SLIM InvalidConfig for case #{idx}"
         );
     }
+    assert!(SlimConfig {
+        fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+        minimization: false,
+        ..base
+    }
+    .validate(&x_tr, &y_tr, Some(&x_te), Some(&y_te))
+    .is_ok());
 }

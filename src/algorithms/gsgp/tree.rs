@@ -1,14 +1,26 @@
 use super::operators::{
-    apply_one_tree_mutation_into, apply_two_tree_mutation_into, geometric_crossover_semantics_into,
+    apply_crossover_in_place, apply_one_tree_in_place, apply_one_tree_mutation_into,
+    apply_self_crossover_in_place, apply_two_tree_in_place, apply_two_tree_mutation_into,
+    crossover_size, geometric_crossover_semantics_into, one_tree_mutation_size,
+    two_tree_mutation_size,
 };
-use crate::algorithms::common::{load_json, save_json_atomic};
+use crate::algorithms::common::FxHasher;
 use crate::fitness::evaluate_fitness;
+use crate::fs_io::{load_json, opt_f64_serde, save_json_atomic};
 use crate::tree::{EvalScratch, ExprNode};
 use crate::types::{FitnessMetric, Matrix, Result, SlimError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::BuildHasherDefault;
 use std::path::Path;
 use std::sync::Arc;
+
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+
+/// Maximum number of DAG nodes accepted when deserializing a [`GsgpTree`].
+const MAX_DAG_NODES: usize = 2_000_000;
+const MAX_RECYCLED_DAG_BUFS: usize = 32;
 
 /// Shared DAG handle representing a reconstructible GSGP expression.
 pub type GsgpStructure = Arc<GsgpNode>;
@@ -16,43 +28,72 @@ pub type GsgpStructure = Arc<GsgpNode>;
 /// Node in a shared GSGP expression DAG.
 ///
 /// Sharing parents via `Arc<GsgpNode>` avoids exponential memory growth when `p_xo > 0`.
-#[derive(Debug, Clone)]
+/// `Debug`, `PartialEq`, and `Drop` are all iterative (and DAG-memoized where needed) so
+/// deep mutation chains and high-layer crossover diamonds never blow up or overflow the stack.
+#[derive(Clone)]
 pub enum GsgpNode {
+    /// Initial base expression tree evaluated directly on feature matrix `x`.
     Base(ExprNode),
+    /// Geometric semantic crossover combining `parent1` and `parent2` with `sigmoid(random_tree)`.
     Crossover {
+        /// First parent DAG node (weighted by `r = sigmoid(random_tree)`).
         parent1: Arc<GsgpNode>,
+        /// Second parent DAG node (weighted by `1 - r`).
         parent2: Arc<GsgpNode>,
+        /// Random expression tree passed through the logistic sigmoid.
         random_tree: ExprNode,
     },
+    /// Two-tree geometric semantic mutation (additive or multiplicative) using `sigmoid(r1) - sigmoid(r2)`.
     MutationTwoTrees {
+        /// Parent DAG node being mutated.
         parent: Arc<GsgpNode>,
+        /// First random expression tree passed through the logistic sigmoid.
         r1: ExprNode,
+        /// Second random expression tree passed through the logistic sigmoid.
         r2: ExprNode,
+        /// Finite mutation step size `ms`.
         ms: f64,
+        /// When `true`, uses multiplicative product mutation; when `false`, uses additive mutation.
         product: bool,
     },
+    /// One-tree geometric semantic mutation (additive or multiplicative) using raw `r1`.
     MutationOneTree {
+        /// Parent DAG node being mutated.
         parent: Arc<GsgpNode>,
+        /// Random expression tree evaluated directly (without sigmoid).
         r1: ExprNode,
+        /// Finite mutation step size `ms`.
         ms: f64,
+        /// When `true`, uses multiplicative product mutation; when `false`, uses additive mutation.
         product: bool,
     },
 }
 
 impl GsgpNode {
-    fn has_non_base_parent(&self) -> bool {
+    /// Calls `f` on each direct parent DAG reference in deterministic order (`parent1`, `parent2`).
+    pub(crate) fn for_each_parent<'a>(&'a self, mut f: impl FnMut(&'a Arc<GsgpNode>)) {
         match self {
-            Self::Base(_) => false,
+            Self::Base(_) => {}
             Self::Crossover {
                 parent1, parent2, ..
             } => {
-                !matches!(parent1.as_ref(), Self::Base(_))
-                    || !matches!(parent2.as_ref(), Self::Base(_))
+                f(parent1);
+                f(parent2);
             }
             Self::MutationTwoTrees { parent, .. } | Self::MutationOneTree { parent, .. } => {
-                !matches!(parent.as_ref(), Self::Base(_))
+                f(parent);
             }
         }
+    }
+
+    fn has_non_base_parent(&self) -> bool {
+        let mut found = false;
+        self.for_each_parent(|p| {
+            if !matches!(p.as_ref(), Self::Base(_)) {
+                found = true;
+            }
+        });
+        found
     }
 
     fn take_children(&mut self, stack: &mut Vec<Arc<GsgpNode>>, sentinel: &Arc<GsgpNode>) {
@@ -68,6 +109,117 @@ impl GsgpNode {
                 stack.push(std::mem::replace(parent, Arc::clone(sentinel)));
             }
         }
+    }
+}
+
+impl fmt::Debug for GsgpNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base(expr) => f.debug_tuple("Base").field(expr).finish(),
+            Self::Crossover { random_tree, .. } => f
+                .debug_struct("Crossover")
+                .field("dag_nodes", &count_dag_nodes_ref(self))
+                .field("random_tree", random_tree)
+                .finish_non_exhaustive(),
+            Self::MutationTwoTrees { ms, product, .. } => f
+                .debug_struct("MutationTwoTrees")
+                .field("dag_nodes", &count_dag_nodes_ref(self))
+                .field("ms", ms)
+                .field("product", product)
+                .finish_non_exhaustive(),
+            Self::MutationOneTree { ms, product, .. } => f
+                .debug_struct("MutationOneTree")
+                .field("dag_nodes", &count_dag_nodes_ref(self))
+                .field("ms", ms)
+                .field("product", product)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl PartialEq for GsgpNode {
+    fn eq(&self, other: &Self) -> bool {
+        let mut seen: HashSet<(usize, usize), FxBuildHasher> =
+            HashSet::with_hasher(FxBuildHasher::default());
+        let mut stack: Vec<(&Self, &Self)> = vec![(self, other)];
+
+        while let Some((a, b)) = stack.pop() {
+            let pair = (
+                std::ptr::from_ref(a) as usize,
+                std::ptr::from_ref(b) as usize,
+            );
+            if !seen.insert(pair) {
+                continue;
+            }
+            match (a, b) {
+                (Self::Base(e1), Self::Base(e2)) => {
+                    if e1 != e2 {
+                        return false;
+                    }
+                }
+                (
+                    Self::Crossover {
+                        parent1: a1,
+                        parent2: a2,
+                        random_tree: r1,
+                    },
+                    Self::Crossover {
+                        parent1: b1,
+                        parent2: b2,
+                        random_tree: r2,
+                    },
+                ) => {
+                    if r1 != r2 {
+                        return false;
+                    }
+                    stack.push((a2.as_ref(), b2.as_ref()));
+                    stack.push((a1.as_ref(), b1.as_ref()));
+                }
+                (
+                    Self::MutationTwoTrees {
+                        parent: pa,
+                        r1: r1a,
+                        r2: r2a,
+                        ms: msa,
+                        product: proda,
+                    },
+                    Self::MutationTwoTrees {
+                        parent: pb,
+                        r1: r1b,
+                        r2: r2b,
+                        ms: msb,
+                        product: prodb,
+                    },
+                ) => {
+                    if proda != prodb || msa != msb || r1a != r1b || r2a != r2b {
+                        return false;
+                    }
+                    stack.push((pa.as_ref(), pb.as_ref()));
+                }
+                (
+                    Self::MutationOneTree {
+                        parent: pa,
+                        r1: r1a,
+                        ms: msa,
+                        product: proda,
+                    },
+                    Self::MutationOneTree {
+                        parent: pb,
+                        r1: r1b,
+                        ms: msb,
+                        product: prodb,
+                    },
+                ) => {
+                    if proda != prodb || msa != msb || r1a != r1b {
+                        return false;
+                    }
+                    stack.push((pa.as_ref(), pb.as_ref()));
+                }
+                _ => return false,
+            }
+        }
+
+        true
     }
 }
 
@@ -93,26 +245,70 @@ impl Drop for GsgpNode {
 /// Base and random expression trees are evaluated with `[CLAMP_MIN, CLAMP_MAX]` (`[-1e12, 1e12]`)
 /// clamping at every binary node, harmonizing upstream Python `GSGP/representations/tree_utils.py`
 /// (which had an asymmetric `1e13` upper bound typo).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GsgpTree {
+    /// Optional shared expression DAG (`Some` when `reconstruct` was enabled).
     pub structure: Option<GsgpStructure>,
+    /// Cached training-set semantics produced during evolution (empty after deserialization).
     pub train_semantics: Arc<Vec<f64>>,
+    /// Optional cached test-set semantics.
     pub test_semantics: Option<Arc<Vec<f64>>>,
+    /// Symbolic expanded expression node count (saturating at `usize::MAX`).
     pub nodes: usize,
+    /// Symbolic expanded expression depth (saturating at `usize::MAX`).
     pub depth: usize,
+    /// Training fitness score, if evaluated.
     pub fitness: Option<f64>,
+    /// Test fitness score, if evaluated.
     pub test_fitness: Option<f64>,
+    /// Expected number of input features (`x.n_cols()`), validated in [`Self::predict`] when `Some`.
+    pub n_features: Option<usize>,
 }
 
 impl GsgpTree {
-    /// Evaluates the reconstructed GSGP DAG on feature matrix `x` using memoized traversal.
+    /// Constructs a reconstructible [`GsgpTree`] from a root [`GsgpNode`], iteratively computing
+    /// its exact symbolic `(nodes, depth)` from the DAG structure.
+    #[must_use]
+    pub fn from_node(node: Arc<GsgpNode>, n_features: Option<usize>) -> Self {
+        let (nodes, depth) = compute_dag_size(&node);
+        Self {
+            structure: Some(node),
+            train_semantics: Arc::new(Vec::new()),
+            test_semantics: None,
+            nodes,
+            depth,
+            fitness: None,
+            test_fitness: None,
+            n_features,
+        }
+    }
+
+    /// Evaluates the reconstructed GSGP DAG on feature matrix `x` using dense memoized traversal.
     pub fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
+        let mut scratch = EvalScratch::new();
+        self.predict_with_scratch(x, &mut scratch)
+    }
+
+    /// Evaluates the reconstructed GSGP DAG on `x`, reusing expression evaluation `scratch`.
+    pub(crate) fn predict_with_scratch(
+        &self,
+        x: &Matrix,
+        scratch: &mut EvalScratch,
+    ) -> Result<Vec<f64>> {
         let Some(root) = &self.structure else {
             return Err(SlimError::PredictionUnavailable(
                 "reconstruct was set to false; predict() is unavailable",
             ));
         };
-        predict_dag(root, x)
+        if let Some(expected) = self.n_features {
+            if x.n_cols() != expected {
+                return Err(SlimError::ShapeMismatch {
+                    expected: format!("{expected} features"),
+                    actual: format!("{} features", x.n_cols()),
+                });
+            }
+        }
+        predict_dag_with_stats(root, x, scratch).map(|(values, _)| values)
     }
 
     /// Evaluates cached training or testing semantics against `y` and stores the fitness.
@@ -153,16 +349,17 @@ impl GsgpTree {
     }
 
     /// Returns the number of unique nodes in the shared expression DAG (`0` if not reconstructed).
+    #[must_use]
     pub fn dag_node_count(&self) -> usize {
         self.structure.as_ref().map_or(0, count_dag_nodes)
     }
 
     /// Serializes the tree (flattening its shared DAG to a linear indexed table) atomically as JSON.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        save_json_atomic(self, path)
+        save_json_atomic(path, self)
     }
 
-    /// Loads a previously saved `GsgpTree` from JSON, reconstructing its shared DAG.
+    /// Loads a previously saved [`GsgpTree`] from JSON, reconstructing its shared DAG.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         load_json(path)
     }
@@ -191,8 +388,56 @@ enum SerializedGsgpNode {
     },
 }
 
+fn deserialize_dag_nodes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<SerializedGsgpNode>, D::Error> {
+    deserialize_dag_nodes_with_limit(deserializer, MAX_DAG_NODES)
+}
+
+fn deserialize_dag_nodes_with_limit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    max_nodes: usize,
+) -> std::result::Result<Vec<SerializedGsgpNode>, D::Error> {
+    struct NodesVisitor {
+        max_nodes: usize,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for NodesVisitor {
+        type Value = Vec<SerializedGsgpNode>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a sequence of at most {} serialized GSGP DAG nodes",
+                self.max_nodes
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let hint = seq.size_hint().unwrap_or(0).min(1024).min(self.max_nodes);
+            let mut nodes = Vec::with_capacity(hint);
+            while let Some(item) = seq.next_element::<SerializedGsgpNode>()? {
+                if nodes.len() >= self.max_nodes {
+                    return Err(serde::de::Error::custom(format!(
+                        "serialized GSGP DAG exceeds maximum of {} nodes",
+                        self.max_nodes
+                    )));
+                }
+                nodes.push(item);
+            }
+            Ok(nodes)
+        }
+    }
+
+    deserializer.deserialize_seq(NodesVisitor { max_nodes })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SerializedGsgpDag {
+    #[serde(deserialize_with = "deserialize_dag_nodes")]
     nodes: Vec<SerializedGsgpNode>,
     root: usize,
 }
@@ -202,8 +447,12 @@ struct SerializedGsgpTree {
     dag: Option<SerializedGsgpDag>,
     nodes: usize,
     depth: usize,
+    #[serde(default, with = "opt_f64_serde")]
     fitness: Option<f64>,
+    #[serde(default, with = "opt_f64_serde")]
     test_fitness: Option<f64>,
+    #[serde(default)]
+    n_features: Option<usize>,
 }
 
 impl Serialize for GsgpTree {
@@ -211,12 +460,17 @@ impl Serialize for GsgpTree {
     where
         S: Serializer,
     {
+        let dag = match &self.structure {
+            Some(root) => Some(flatten_dag(root).map_err(serde::ser::Error::custom)?),
+            None => None,
+        };
         let wire = SerializedGsgpTree {
-            dag: self.structure.as_ref().map(flatten_dag),
+            dag,
             nodes: self.nodes,
             depth: self.depth,
             fitness: self.fitness,
             test_fitness: self.test_fitness,
+            n_features: self.n_features,
         };
         wire.serialize(serializer)
     }
@@ -228,286 +482,375 @@ impl<'de> Deserialize<'de> for GsgpTree {
         D: Deserializer<'de>,
     {
         let wire = SerializedGsgpTree::deserialize(deserializer)?;
-        let structure = match wire.dag {
-            Some(dag) => Some(rebuild_dag(dag).map_err(serde::de::Error::custom)?),
-            None => None,
+        let (structure, nodes, depth) = match wire.dag {
+            Some(dag) => {
+                let root = rebuild_dag(dag).map_err(serde::de::Error::custom)?;
+                let (recomputed_nodes, recomputed_depth) = compute_dag_size(&root);
+                (Some(root), recomputed_nodes, recomputed_depth)
+            }
+            None => (None, wire.nodes, wire.depth),
         };
         Ok(Self {
             structure,
             train_semantics: Arc::new(Vec::new()),
             test_semantics: None,
-            nodes: wire.nodes,
-            depth: wire.depth,
+            nodes,
+            depth,
             fitness: wire.fitness,
             test_fitness: wire.test_fitness,
+            n_features: wire.n_features,
         })
     }
 }
 
-const MAX_RECYCLED_DAG_BUFS: usize = 32;
-
+#[inline]
 fn node_key(node: &Arc<GsgpNode>) -> usize {
     Arc::as_ptr(node) as usize
 }
 
-fn predict_dag(root: &Arc<GsgpNode>, x: &Matrix) -> Result<Vec<f64>> {
-    predict_dag_with_stats(root, x).map(|(values, _)| values)
+#[derive(Clone, Copy)]
+enum DagParents {
+    None,
+    One(usize),
+    Two(usize, usize),
 }
 
-fn predict_dag_with_stats(root: &Arc<GsgpNode>, x: &Matrix) -> Result<(Vec<f64>, usize)> {
-    let (order, mut consumers) = topological_order_and_consumers(root);
-    let n_rows = x.n_rows();
-    let mut memo: HashMap<usize, Vec<f64>> = HashMap::new();
-    let mut recycled: Vec<Vec<f64>> = Vec::new();
-    let mut scratch = EvalScratch::new();
-    let mut r1_buf = Vec::new();
-    let mut r2_buf = Vec::new();
-    let mut peak_live = 0usize;
-
-    for node in order {
-        let key = node_key(node);
-        let mut out = recycled
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(n_rows));
-        eval_dag_node_into(
-            node,
-            x,
-            &memo,
-            &mut scratch,
-            &mut r1_buf,
-            &mut r2_buf,
-            &mut out,
-        )?;
-        release_parents(node, &mut consumers, &mut memo, &mut recycled);
-        memo.insert(key, out);
-        peak_live = peak_live.max(memo.len());
-    }
-
-    let root_key = node_key(root);
-    let result = memo.remove(&root_key).expect("root node must be evaluated");
-    debug_assert!(memo.is_empty(), "all non-root memo entries must be evicted");
-    Ok((result, peak_live))
+struct DagPlan<'a> {
+    order: Vec<&'a Arc<GsgpNode>>,
+    parents: Vec<DagParents>,
+    consumers: Vec<usize>,
 }
 
-fn topological_order_and_consumers(
-    root: &Arc<GsgpNode>,
-) -> (Vec<&Arc<GsgpNode>>, HashMap<usize, usize>) {
-    let mut visited: HashSet<usize> = HashSet::new();
+fn build_dag_plan(root: &Arc<GsgpNode>) -> DagPlan<'_> {
+    let mut visited: HashSet<usize, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher::default());
+    let mut id_of: HashMap<usize, usize, FxBuildHasher> =
+        HashMap::with_hasher(FxBuildHasher::default());
     let mut order: Vec<&Arc<GsgpNode>> = Vec::new();
-    let mut consumers: HashMap<usize, usize> = HashMap::new();
+    let mut parents: Vec<DagParents> = Vec::new();
+    let mut consumers: Vec<usize> = Vec::new();
     let mut stack: Vec<(&Arc<GsgpNode>, bool)> = vec![(root, false)];
 
     while let Some((node, expanded)) = stack.pop() {
         let key = node_key(node);
         if expanded {
+            let id = order.len();
+            id_of.insert(key, id);
             order.push(node);
+            consumers.push(0);
+            let p_ids = match node.as_ref() {
+                GsgpNode::Base(_) => DagParents::None,
+                GsgpNode::Crossover {
+                    parent1, parent2, ..
+                } => {
+                    let p1 = id_of[&node_key(parent1)];
+                    let p2 = id_of[&node_key(parent2)];
+                    consumers[p1] += 1;
+                    consumers[p2] += 1;
+                    DagParents::Two(p1, p2)
+                }
+                GsgpNode::MutationTwoTrees { parent, .. }
+                | GsgpNode::MutationOneTree { parent, .. } => {
+                    let p = id_of[&node_key(parent)];
+                    consumers[p] += 1;
+                    DagParents::One(p)
+                }
+            };
+            parents.push(p_ids);
             continue;
         }
         if !visited.insert(key) {
             continue;
         }
         stack.push((node, true));
-        match node.as_ref() {
-            GsgpNode::Base(_) => {}
-            GsgpNode::Crossover {
-                parent1, parent2, ..
-            } => {
-                *consumers.entry(node_key(parent1)).or_insert(0) += 1;
-                *consumers.entry(node_key(parent2)).or_insert(0) += 1;
-                stack.push((parent2, false));
-                stack.push((parent1, false));
+        node.for_each_parent(|p| stack.push((p, false)));
+    }
+
+    DagPlan {
+        order,
+        parents,
+        consumers,
+    }
+}
+
+fn compute_dag_size(root: &Arc<GsgpNode>) -> (usize, usize) {
+    let plan = build_dag_plan(root);
+    let mut sizes: Vec<(usize, usize)> = Vec::with_capacity(plan.order.len());
+
+    for (node, &p_ids) in plan.order.iter().zip(&plan.parents) {
+        let size = match (node.as_ref(), p_ids) {
+            (GsgpNode::Base(expr), DagParents::None) => {
+                let (depth, nodes) = expr.depth_and_node_count();
+                (nodes, depth)
             }
-            GsgpNode::MutationTwoTrees { parent, .. } | GsgpNode::MutationOneTree { parent, .. } => {
-                *consumers.entry(node_key(parent)).or_insert(0) += 1;
-                stack.push((parent, false));
+            (GsgpNode::Crossover { random_tree, .. }, DagParents::Two(p1, p2)) => {
+                let (r_depth, r_nodes) = random_tree.depth_and_node_count();
+                crossover_size(
+                    sizes[p1].0,
+                    sizes[p1].1,
+                    sizes[p2].0,
+                    sizes[p2].1,
+                    r_nodes,
+                    r_depth,
+                )
+            }
+            (
+                GsgpNode::MutationTwoTrees {
+                    r1, r2, product, ..
+                },
+                DagParents::One(p),
+            ) => {
+                let (r1_depth, r1_nodes) = r1.depth_and_node_count();
+                let (r2_depth, r2_nodes) = r2.depth_and_node_count();
+                two_tree_mutation_size(
+                    sizes[p].0,
+                    sizes[p].1,
+                    r1_nodes,
+                    r1_depth,
+                    r2_nodes,
+                    r2_depth,
+                    *product,
+                )
+            }
+            (GsgpNode::MutationOneTree { r1, product, .. }, DagParents::One(p)) => {
+                let (r1_depth, r1_nodes) = r1.depth_and_node_count();
+                one_tree_mutation_size(sizes[p].0, sizes[p].1, r1_nodes, r1_depth, *product)
+            }
+            _ => unreachable!("DagParents variant matches GsgpNode variant"),
+        };
+        sizes.push(size);
+    }
+
+    *sizes.last().expect("DAG must contain root node")
+}
+
+#[inline]
+fn pop_or_alloc(recycled: &mut Vec<Vec<f64>>, n_rows: usize) -> Vec<f64> {
+    recycled
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(n_rows))
+}
+
+#[inline]
+fn release_parent(
+    pid: usize,
+    consumers: &mut [usize],
+    slots: &mut [Option<Vec<f64>>],
+    live: &mut usize,
+    recycled: &mut Vec<Vec<f64>>,
+) {
+    consumers[pid] -= 1;
+    if consumers[pid] == 0 {
+        if let Some(buf) = slots[pid].take() {
+            *live -= 1;
+            if recycled.len() < MAX_RECYCLED_DAG_BUFS {
+                recycled.push(buf);
             }
         }
     }
-
-    (order, consumers)
 }
 
-fn decrement_and_evict(
-    parent: &Arc<GsgpNode>,
-    consumers: &mut HashMap<usize, usize>,
-    memo: &mut HashMap<usize, Vec<f64>>,
-    recycled: &mut Vec<Vec<f64>>,
-) {
-    let key = node_key(parent);
-    if let Some(remaining) = consumers.get_mut(&key) {
-        *remaining -= 1;
-        if *remaining == 0 {
-            consumers.remove(&key);
-            if let Some(buf) = memo.remove(&key) {
-                if recycled.len() < MAX_RECYCLED_DAG_BUFS {
-                    recycled.push(buf);
+fn predict_dag_with_stats(
+    root: &Arc<GsgpNode>,
+    x: &Matrix,
+    scratch: &mut EvalScratch,
+) -> Result<(Vec<f64>, usize)> {
+    let DagPlan {
+        order,
+        parents,
+        mut consumers,
+    } = build_dag_plan(root);
+    let k = order.len();
+    let n_rows = x.n_rows();
+    let mut slots: Vec<Option<Vec<f64>>> = vec![None; k];
+    let mut recycled: Vec<Vec<f64>> = Vec::new();
+    let mut r1_buf = Vec::new();
+    let mut r2_buf = Vec::new();
+    let mut live = 0usize;
+    let mut peak_live = 0usize;
+
+    for (id, (&node, &p_ids)) in order.iter().zip(&parents).enumerate() {
+        match (node.as_ref(), p_ids) {
+            (GsgpNode::Base(expr), DagParents::None) => {
+                let mut out = pop_or_alloc(&mut recycled, n_rows);
+                expr.eval_into(x, scratch, &mut out)?;
+                slots[id] = Some(out);
+                live += 1;
+            }
+            (GsgpNode::Crossover { random_tree, .. }, DagParents::Two(p1, p2)) => {
+                random_tree.eval_logistic_into(x, scratch, &mut r1_buf)?;
+                if p1 == p2 {
+                    if consumers[p1] == 2 {
+                        consumers[p1] = 0;
+                        let mut buf = slots[p1].take().expect("parent evaluated");
+                        apply_self_crossover_in_place(&mut buf, &r1_buf);
+                        slots[id] = Some(buf);
+                    } else {
+                        let p = slots[p1].as_deref().expect("parent evaluated");
+                        let mut out = pop_or_alloc(&mut recycled, n_rows);
+                        geometric_crossover_semantics_into(p, p, &r1_buf, &mut out);
+                        consumers[p1] -= 2;
+                        slots[id] = Some(out);
+                        live += 1;
+                    }
+                } else if consumers[p1] == 1 {
+                    consumers[p1] = 0;
+                    let mut buf = slots[p1].take().expect("p1 evaluated");
+                    let p2_sem = slots[p2].as_deref().expect("p2 evaluated");
+                    apply_crossover_in_place(&mut buf, p2_sem, &r1_buf, true);
+                    release_parent(p2, &mut consumers, &mut slots, &mut live, &mut recycled);
+                    slots[id] = Some(buf);
+                } else if consumers[p2] == 1 {
+                    consumers[p2] = 0;
+                    let mut buf = slots[p2].take().expect("p2 evaluated");
+                    let p1_sem = slots[p1].as_deref().expect("p1 evaluated");
+                    apply_crossover_in_place(&mut buf, p1_sem, &r1_buf, false);
+                    consumers[p1] -= 1;
+                    slots[id] = Some(buf);
+                } else {
+                    let p1_sem = slots[p1].as_deref().expect("p1 evaluated");
+                    let p2_sem = slots[p2].as_deref().expect("p2 evaluated");
+                    let mut out = pop_or_alloc(&mut recycled, n_rows);
+                    geometric_crossover_semantics_into(p1_sem, p2_sem, &r1_buf, &mut out);
+                    consumers[p1] -= 1;
+                    consumers[p2] -= 1;
+                    slots[id] = Some(out);
+                    live += 1;
                 }
             }
-        }
-    }
-}
-
-fn release_parents(
-    node: &GsgpNode,
-    consumers: &mut HashMap<usize, usize>,
-    memo: &mut HashMap<usize, Vec<f64>>,
-    recycled: &mut Vec<Vec<f64>>,
-) {
-    match node {
-        GsgpNode::Base(_) => {}
-        GsgpNode::Crossover {
-            parent1, parent2, ..
-        } => {
-            decrement_and_evict(parent1, consumers, memo, recycled);
-            decrement_and_evict(parent2, consumers, memo, recycled);
-        }
-        GsgpNode::MutationTwoTrees { parent, .. } | GsgpNode::MutationOneTree { parent, .. } => {
-            decrement_and_evict(parent, consumers, memo, recycled);
-        }
-    }
-}
-
-fn push_unseen_parents<'a, F>(
-    node: &'a Arc<GsgpNode>,
-    stack: &mut Vec<(&'a Arc<GsgpNode>, bool)>,
-    is_seen: F,
-) where
-    F: Fn(usize) -> bool,
-{
-    match node.as_ref() {
-        GsgpNode::Base(_) => {}
-        GsgpNode::Crossover {
-            parent1, parent2, ..
-        } => {
-            if !is_seen(node_key(parent2)) {
-                stack.push((parent2, false));
+            (
+                GsgpNode::MutationTwoTrees {
+                    r1,
+                    r2,
+                    ms,
+                    product,
+                    ..
+                },
+                DagParents::One(pid),
+            ) => {
+                r1.eval_logistic_into(x, scratch, &mut r1_buf)?;
+                r2.eval_logistic_into(x, scratch, &mut r2_buf)?;
+                if consumers[pid] == 1 {
+                    consumers[pid] = 0;
+                    let mut buf = slots[pid].take().expect("parent evaluated");
+                    apply_two_tree_in_place(&mut buf, &r1_buf, &r2_buf, *ms, *product);
+                    slots[id] = Some(buf);
+                } else {
+                    let p = slots[pid].as_deref().expect("parent evaluated");
+                    let mut out = pop_or_alloc(&mut recycled, n_rows);
+                    apply_two_tree_mutation_into(p, &r1_buf, &r2_buf, *ms, *product, &mut out);
+                    consumers[pid] -= 1;
+                    slots[id] = Some(out);
+                    live += 1;
+                }
             }
-            if !is_seen(node_key(parent1)) {
-                stack.push((parent1, false));
+            (
+                GsgpNode::MutationOneTree {
+                    r1, ms, product, ..
+                },
+                DagParents::One(pid),
+            ) => {
+                r1.eval_into(x, scratch, &mut r1_buf)?;
+                if consumers[pid] == 1 {
+                    consumers[pid] = 0;
+                    let mut buf = slots[pid].take().expect("parent evaluated");
+                    apply_one_tree_in_place(&mut buf, &r1_buf, *ms, *product);
+                    slots[id] = Some(buf);
+                } else {
+                    let p = slots[pid].as_deref().expect("parent evaluated");
+                    let mut out = pop_or_alloc(&mut recycled, n_rows);
+                    apply_one_tree_mutation_into(p, &r1_buf, *ms, *product, &mut out);
+                    consumers[pid] -= 1;
+                    slots[id] = Some(out);
+                    live += 1;
+                }
             }
+            _ => unreachable!("DagParents variant matches GsgpNode variant"),
         }
-        GsgpNode::MutationTwoTrees { parent, .. } | GsgpNode::MutationOneTree { parent, .. } => {
-            if !is_seen(node_key(parent)) {
-                stack.push((parent, false));
-            }
-        }
+        peak_live = peak_live.max(live);
     }
-}
 
-fn eval_dag_node_into(
-    node: &GsgpNode,
-    x: &Matrix,
-    memo: &HashMap<usize, Vec<f64>>,
-    scratch: &mut EvalScratch,
-    r1_buf: &mut Vec<f64>,
-    r2_buf: &mut Vec<f64>,
-    out: &mut Vec<f64>,
-) -> Result<()> {
-    match node {
-        GsgpNode::Base(expr) => expr.eval_into(x, scratch, out),
-        GsgpNode::Crossover {
-            parent1,
-            parent2,
-            random_tree,
-        } => {
-            let p1 = &memo[&node_key(parent1)];
-            let p2 = &memo[&node_key(parent2)];
-            random_tree.eval_logistic_into(x, scratch, r1_buf)?;
-            geometric_crossover_semantics_into(p1, p2, r1_buf, out);
-            Ok(())
-        }
-        GsgpNode::MutationTwoTrees {
-            parent,
-            r1,
-            r2,
-            ms,
-            product,
-        } => {
-            let p = &memo[&node_key(parent)];
-            r1.eval_logistic_into(x, scratch, r1_buf)?;
-            r2.eval_logistic_into(x, scratch, r2_buf)?;
-            apply_two_tree_mutation_into(p, r1_buf, r2_buf, *ms, *product, out);
-            Ok(())
-        }
-        GsgpNode::MutationOneTree {
-            parent,
-            r1,
-            ms,
-            product,
-        } => {
-            let p = &memo[&node_key(parent)];
-            r1.eval_into(x, scratch, r1_buf)?;
-            apply_one_tree_mutation_into(p, r1_buf, *ms, *product, out);
-            Ok(())
-        }
-    }
+    let result = slots[k - 1].take().expect("root node must be evaluated");
+    debug_assert!(
+        slots.iter().all(Option::is_none),
+        "all non-root DAG slots must be evicted"
+    );
+    Ok((result, peak_live))
 }
 
 fn count_dag_nodes(root: &Arc<GsgpNode>) -> usize {
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<&Arc<GsgpNode>> = vec![root];
+    count_dag_nodes_ref(root.as_ref())
+}
+
+fn count_dag_nodes_ref(root: &GsgpNode) -> usize {
+    let mut visited: HashSet<usize, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher::default());
+    let mut stack: Vec<&GsgpNode> = vec![root];
     while let Some(node) = stack.pop() {
-        if !visited.insert(node_key(node)) {
+        if !visited.insert(std::ptr::from_ref(node) as usize) {
             continue;
         }
-        match node.as_ref() {
-            GsgpNode::Base(_) => {}
-            GsgpNode::Crossover {
-                parent1, parent2, ..
-            } => {
-                stack.push(parent1);
-                stack.push(parent2);
-            }
-            GsgpNode::MutationTwoTrees { parent, .. }
-            | GsgpNode::MutationOneTree { parent, .. } => {
-                stack.push(parent);
-            }
-        }
+        node.for_each_parent(|p| stack.push(p.as_ref()));
     }
     visited.len()
 }
 
-fn serialize_dag_node(node: &GsgpNode, index_map: &HashMap<usize, usize>) -> SerializedGsgpNode {
+fn validate_finite_ms(ms: f64) -> std::result::Result<(), String> {
+    if !ms.is_finite() {
+        return Err(format!("GSGP mutation step ms must be finite, got {ms}"));
+    }
+    Ok(())
+}
+
+fn serialize_dag_node(
+    node: &GsgpNode,
+    index_map: &HashMap<usize, usize, FxBuildHasher>,
+) -> std::result::Result<SerializedGsgpNode, String> {
     match node {
-        GsgpNode::Base(expr) => SerializedGsgpNode::Base(expr.clone()),
+        GsgpNode::Base(expr) => Ok(SerializedGsgpNode::Base(expr.clone())),
         GsgpNode::Crossover {
             parent1,
             parent2,
             random_tree,
-        } => SerializedGsgpNode::Crossover {
+        } => Ok(SerializedGsgpNode::Crossover {
             parent1: index_map[&node_key(parent1)],
             parent2: index_map[&node_key(parent2)],
             random_tree: random_tree.clone(),
-        },
+        }),
         GsgpNode::MutationTwoTrees {
             parent,
             r1,
             r2,
             ms,
             product,
-        } => SerializedGsgpNode::MutationTwoTrees {
-            parent: index_map[&node_key(parent)],
-            r1: r1.clone(),
-            r2: r2.clone(),
-            ms: *ms,
-            product: *product,
-        },
+        } => {
+            validate_finite_ms(*ms)?;
+            Ok(SerializedGsgpNode::MutationTwoTrees {
+                parent: index_map[&node_key(parent)],
+                r1: r1.clone(),
+                r2: r2.clone(),
+                ms: *ms,
+                product: *product,
+            })
+        }
         GsgpNode::MutationOneTree {
             parent,
             r1,
             ms,
             product,
-        } => SerializedGsgpNode::MutationOneTree {
-            parent: index_map[&node_key(parent)],
-            r1: r1.clone(),
-            ms: *ms,
-            product: *product,
-        },
+        } => {
+            validate_finite_ms(*ms)?;
+            Ok(SerializedGsgpNode::MutationOneTree {
+                parent: index_map[&node_key(parent)],
+                r1: r1.clone(),
+                ms: *ms,
+                product: *product,
+            })
+        }
     }
 }
 
-fn flatten_dag(root: &Arc<GsgpNode>) -> SerializedGsgpDag {
-    let mut index_map: HashMap<usize, usize> = HashMap::new();
+fn flatten_dag(root: &Arc<GsgpNode>) -> std::result::Result<SerializedGsgpDag, String> {
+    let mut index_map: HashMap<usize, usize, FxBuildHasher> =
+        HashMap::with_hasher(FxBuildHasher::default());
     let mut nodes: Vec<SerializedGsgpNode> = Vec::new();
     let mut stack: Vec<(&Arc<GsgpNode>, bool)> = vec![(root, false)];
 
@@ -518,20 +861,24 @@ fn flatten_dag(root: &Arc<GsgpNode>) -> SerializedGsgpDag {
         }
         if !expanded {
             stack.push((node, true));
-            push_unseen_parents(node, &mut stack, |ptr| index_map.contains_key(&ptr));
+            node.for_each_parent(|p| {
+                if !index_map.contains_key(&node_key(p)) {
+                    stack.push((p, false));
+                }
+            });
             continue;
         }
 
-        let serialized = serialize_dag_node(node, &index_map);
+        let serialized = serialize_dag_node(node, &index_map)?;
         let idx = nodes.len();
         nodes.push(serialized);
         index_map.insert(key, idx);
     }
 
-    SerializedGsgpDag {
+    Ok(SerializedGsgpDag {
         nodes,
         root: index_map[&node_key(root)],
-    }
+    })
 }
 
 fn deserialize_dag_node(
@@ -556,30 +903,42 @@ fn deserialize_dag_node(
             r2,
             ms,
             product,
-        } => Ok(GsgpNode::MutationTwoTrees {
-            parent: get_prior_node(built, parent, idx)?,
-            r1,
-            r2,
-            ms,
-            product,
-        }),
+        } => {
+            validate_finite_ms(ms)?;
+            Ok(GsgpNode::MutationTwoTrees {
+                parent: get_prior_node(built, parent, idx)?,
+                r1,
+                r2,
+                ms,
+                product,
+            })
+        }
         SerializedGsgpNode::MutationOneTree {
             parent,
             r1,
             ms,
             product,
-        } => Ok(GsgpNode::MutationOneTree {
-            parent: get_prior_node(built, parent, idx)?,
-            r1,
-            ms,
-            product,
-        }),
+        } => {
+            validate_finite_ms(ms)?;
+            Ok(GsgpNode::MutationOneTree {
+                parent: get_prior_node(built, parent, idx)?,
+                r1,
+                ms,
+                product,
+            })
+        }
     }
 }
 
 fn rebuild_dag(dag: SerializedGsgpDag) -> std::result::Result<Arc<GsgpNode>, String> {
     if dag.nodes.is_empty() {
         return Err("serialized GSGP DAG cannot be empty".into());
+    }
+    if dag.nodes.len() > MAX_DAG_NODES {
+        return Err(format!(
+            "serialized GSGP DAG length {} exceeds maximum of {MAX_DAG_NODES} nodes",
+            dag.nodes.len()
+        ));
     }
     let mut built: Vec<Arc<GsgpNode>> = Vec::with_capacity(dag.nodes.len());
 
@@ -625,16 +984,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shared_crossover_dag_predicts_and_serializes_in_linear_size() {
-        let x = Matrix::from_rows(&[vec![1.0, 2.0], vec![-1.0, 0.5], vec![3.0, -2.0]]).unwrap();
-        let base_a = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
-        let base_b = Arc::new(GsgpNode::Base(ExprNode::Terminal(1)));
-
-        // Build a 40-layer diamond DAG: naive tree expansion would visit 2^40 (~1e12) nodes!
-        let mut prev_a = base_a;
-        let mut prev_b = base_b;
-        for _ in 0..40 {
+    fn build_diamond_dag(layers: usize) -> Arc<GsgpNode> {
+        let mut prev_a = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
+        let mut prev_b = Arc::new(GsgpNode::Base(ExprNode::Terminal(1)));
+        for _ in 0..layers {
             let next_a = Arc::new(GsgpNode::Crossover {
                 parent1: Arc::clone(&prev_a),
                 parent2: Arc::clone(&prev_b),
@@ -648,23 +1001,31 @@ mod tests {
             prev_a = next_a;
             prev_b = next_b;
         }
+        prev_a
+    }
 
-        let tree = GsgpTree {
-            structure: Some(prev_a),
-            train_semantics: Arc::new(Vec::new()),
-            test_semantics: None,
-            nodes: usize::MAX,
-            depth: 100,
-            fitness: Some(0.0),
-            test_fitness: None,
-        };
+    #[test]
+    fn shared_crossover_dag_predicts_and_serializes_in_linear_size() {
+        let x = Matrix::from_rows(&[vec![1.0, 2.0], vec![-1.0, 0.5], vec![3.0, -2.0]]).unwrap();
+        // 40-layer diamond DAG: naive tree expansion would visit 2^40 (~1e12) nodes.
+        let root_node = build_diamond_dag(40);
+        let mut tree = GsgpTree::from_node(root_node, Some(2));
+        tree.fitness = Some(0.0);
 
         // 2 base nodes + 2 * 40 - 1 reachable crossover nodes = 81 unique DAG nodes.
+        // Depth: layer 1 = max(1+2, 1+2, 1+3) = 4, then +2 per subsequent layer => 4 + 39*2 = 82.
         assert_eq!(tree.dag_node_count(), 81);
+        assert_eq!(tree.depth, 82);
+
+        // Debug and PartialEq must finish in O(|DAG|) without exponential expansion.
+        let dbg = format!("{tree:?}");
+        assert!(dbg.contains("dag_nodes: 81"), "unexpected Debug output: {dbg}");
+        assert!(dbg.len() < 2_000, "Debug output unexpectedly large: {}", dbg.len());
 
         // sigmoid(0.0) == 0.5 => exact average of x0 and x1 at every layer.
         let root = tree.structure.as_ref().unwrap();
-        let (preds, peak_live) = predict_dag_with_stats(root, &x).unwrap();
+        let mut scratch = EvalScratch::new();
+        let (preds, peak_live) = predict_dag_with_stats(root, &x, &mut scratch).unwrap();
         approx_eq_slice(&preds, &[1.5, -0.25, 0.5], 1e-12);
         // Evicting consumed intermediates keeps peak live memo entries O(width), not O(|DAG|).
         assert!(
@@ -676,6 +1037,7 @@ mod tests {
         assert!(json.len() < 20_000, "DAG JSON unexpectedly large: {}", json.len());
         let restored: GsgpTree = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.dag_node_count(), 81);
+        assert_eq!(restored, tree);
         approx_eq_slice(&restored.predict(&x).unwrap(), &preds, 1e-12);
     }
 
@@ -688,13 +1050,14 @@ mod tests {
             parent2: base,
             random_tree: ExprNode::Constant(1.5),
         });
-        let (preds, peak_live) = predict_dag_with_stats(&self_xo, &x).unwrap();
+        let mut scratch = EvalScratch::new();
+        let (preds, peak_live) = predict_dag_with_stats(&self_xo, &x, &mut scratch).unwrap();
         approx_eq_slice(&preds, &[3.0, -5.0], 1e-12);
         assert_eq!(peak_live, 1);
     }
 
     #[test]
-    fn deep_mutation_chain_predicts_and_drops_without_stack_overflow() {
+    fn deep_mutation_chain_predicts_debugs_compares_and_drops_without_stack_overflow() {
         let x = Matrix::from_rows(&[vec![2.0], vec![-1.0]]).unwrap();
         let mut node = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
         for _ in 0..3_000 {
@@ -706,14 +1069,140 @@ mod tests {
             });
         }
 
-        let (preds, peak_live) = predict_dag_with_stats(&node, &x).unwrap();
+        let dbg = format!("{node:?}");
+        assert!(dbg.contains("dag_nodes: 3001"));
+        assert_eq!(node.as_ref(), node.as_ref());
+
+        let mut scratch = EvalScratch::new();
+        let (preds, peak_live) = predict_dag_with_stats(&node, &x, &mut scratch).unwrap();
         approx_eq_slice(&preds, &[2.0, -1.0], 1e-12);
         assert_eq!(peak_live, 1);
         drop(node);
     }
 
     #[test]
-    fn deserialize_rejects_malformed_or_cyclic_dag() {
+    fn partial_eq_respects_nan_and_structural_differences() {
+        let base = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
+        let nan_node = Arc::new(GsgpNode::MutationOneTree {
+            parent: Arc::clone(&base),
+            r1: ExprNode::Constant(1.0),
+            ms: f64::NAN,
+            product: false,
+        });
+        assert_ne!(nan_node.as_ref(), nan_node.as_ref());
+
+        let a = build_diamond_dag(10);
+        let b = Arc::new(GsgpNode::MutationOneTree {
+            parent: Arc::clone(&a),
+            r1: ExprNode::Constant(2.0),
+            ms: 0.25,
+            product: false,
+        });
+        assert_ne!(a.as_ref(), b.as_ref());
+    }
+
+    #[test]
+    fn deserialize_recomputes_nodes_and_depth_ignoring_corrupt_wire_metadata() {
+        let base = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
+        let mutated = Arc::new(GsgpNode::MutationTwoTrees {
+            parent: base,
+            r1: ExprNode::Constant(1.0),
+            r2: ExprNode::Constant(2.0),
+            ms: 0.5,
+            product: true,
+        });
+        let expected = GsgpTree::from_node(Arc::clone(&mutated), Some(3));
+        // Base(1, 1) + ProductTwoTrees(r1=(1,1), r2=(1,1)): nodes = 1+1+1+8 = 11, depth = max(2, 6, 6) = 6.
+        assert_eq!(expected.nodes, 11);
+        assert_eq!(expected.depth, 6);
+
+        let corrupt = SerializedGsgpTree {
+            dag: Some(flatten_dag(&mutated).unwrap()),
+            nodes: 999_999,
+            depth: 1,
+            fitness: Some(f64::INFINITY),
+            test_fitness: Some(f64::NAN),
+            n_features: Some(3),
+        };
+        let json = serde_json::to_string(&corrupt).unwrap();
+        let restored: GsgpTree = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.nodes, expected.nodes);
+        assert_eq!(restored.depth, expected.depth);
+        assert_eq!(restored.fitness, Some(f64::INFINITY));
+        assert!(restored.test_fitness.unwrap().is_nan());
+        assert_eq!(restored.n_features, Some(3));
+    }
+
+    #[test]
+    fn serde_rejects_non_finite_ms_on_serialize_and_deserialize() {
+        let base = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
+        for bad_ms in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut1 = GsgpTree::from_node(
+                Arc::new(GsgpNode::MutationOneTree {
+                    parent: Arc::clone(&base),
+                    r1: ExprNode::Constant(1.0),
+                    ms: bad_ms,
+                    product: false,
+                }),
+                None,
+            );
+            assert!(serde_json::to_string(&mut1).is_err());
+
+            let mut2 = GsgpTree::from_node(
+                Arc::new(GsgpNode::MutationTwoTrees {
+                    parent: Arc::clone(&base),
+                    r1: ExprNode::Constant(1.0),
+                    r2: ExprNode::Constant(2.0),
+                    ms: bad_ms,
+                    product: true,
+                }),
+                None,
+            );
+            assert!(serde_json::to_string(&mut2).is_err());
+        }
+
+        // Direct validation on deserialize path (JSON cannot encode NaN/Inf numbers directly,
+        // but deserialize_dag_node guards any Deserializer that yields non-finite f64).
+        let built = [base];
+        assert!(deserialize_dag_node(
+            SerializedGsgpNode::MutationOneTree {
+                parent: 0,
+                r1: ExprNode::Constant(1.0),
+                ms: f64::NAN,
+                product: false,
+            },
+            &built,
+            1,
+        )
+        .is_err());
+        assert!(deserialize_dag_node(
+            SerializedGsgpNode::MutationTwoTrees {
+                parent: 0,
+                r1: ExprNode::Constant(1.0),
+                r2: ExprNode::Constant(2.0),
+                ms: f64::INFINITY,
+                product: false,
+            },
+            &built,
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn predict_validates_n_features_when_present() {
+        let x2 = Matrix::from_rows(&[vec![1.0, 2.0]]).unwrap();
+        let x3 = Matrix::from_rows(&[vec![1.0, 2.0, 3.0]]).unwrap();
+        let tree = GsgpTree::from_node(Arc::new(GsgpNode::Base(ExprNode::Terminal(0))), Some(2));
+        assert_eq!(tree.predict(&x2).unwrap(), vec![1.0]);
+        assert!(matches!(
+            tree.predict(&x3),
+            Err(SlimError::ShapeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn deserialize_rejects_malformed_cyclic_and_oversized_dag() {
         let bad_empty = serde_json::to_string(&SerializedGsgpTree {
             dag: Some(SerializedGsgpDag {
                 nodes: Vec::new(),
@@ -723,6 +1212,7 @@ mod tests {
             depth: 0,
             fitness: None,
             test_fitness: None,
+            n_features: None,
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_empty).is_err());
@@ -741,6 +1231,7 @@ mod tests {
             depth: 1,
             fitness: None,
             test_fitness: None,
+            n_features: None,
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_cycle).is_err());
@@ -754,9 +1245,22 @@ mod tests {
             depth: 1,
             fitness: None,
             test_fitness: None,
+            n_features: None,
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_root).is_err());
+
+        // Bounded streaming SeqAccess rejects oversized DAG node tables before full allocation.
+        let five_nodes_json = serde_json::to_string(&vec![
+            SerializedGsgpNode::Base(ExprNode::Constant(1.0)),
+            SerializedGsgpNode::Base(ExprNode::Constant(2.0)),
+            SerializedGsgpNode::Base(ExprNode::Constant(3.0)),
+            SerializedGsgpNode::Base(ExprNode::Constant(4.0)),
+            SerializedGsgpNode::Base(ExprNode::Constant(5.0)),
+        ])
+        .unwrap();
+        let mut de = serde_json::Deserializer::from_str(&five_nodes_json);
+        assert!(deserialize_dag_nodes_with_limit(&mut de, 4).is_err());
     }
 
     #[test]
@@ -817,7 +1321,8 @@ mod tests {
             product: false,
         });
 
-        let dag_out = predict_dag(&m1, &x).unwrap();
+        let mut scratch = EvalScratch::new();
+        let (dag_out, _) = predict_dag_with_stats(&m1, &x, &mut scratch).unwrap();
 
         // Direct reference evaluation without buffer reuse.
         let s_b1 = b1_expr.eval(&x).unwrap();

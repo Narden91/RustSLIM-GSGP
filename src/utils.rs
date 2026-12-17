@@ -1,11 +1,22 @@
-use crate::types::{FunctionOp, Matrix, Result, SlimError};
+use crate::types::{FitnessKind, FitnessMetric, FunctionOp, Matrix, Result, SlimError};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Maximum permitted initial tree depth (`init_depth`), guarding against `2^d` OOM and overflow.
+pub(crate) const MAX_INIT_DEPTH: usize = 20;
+
+/// Maximum permitted tournament size, guarding against degenerate sampling loops.
+pub(crate) const MAX_TOURNAMENT_SIZE: usize = 100_000;
+
+const MAX_CACHED_POOLS: usize = 16;
+
 static RUN_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+static THREAD_POOL_CACHE: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
 
 /// Splits `0..n_samples` into `(train_indices, test_indices)`.
 ///
@@ -79,7 +90,8 @@ pub fn train_test_split(
 
 /// Samples uniformly in `[lower, upper)`.
 ///
-/// Safe when `lower == upper` (returns `lower`) and swaps bounds if `lower > upper`.
+/// Safe when `lower == upper` (returns `lower`), swaps bounds if `lower > upper`, and
+/// avoids `gen_range` overflow panics when `upper - lower` overflows `f64`.
 /// Returns `NaN` if either bound is non-finite.
 pub fn sample_uniform<R: Rng>(lower: f64, upper: f64, rng: &mut R) -> f64 {
     if !lower.is_finite() || !upper.is_finite() {
@@ -93,16 +105,30 @@ pub fn sample_uniform<R: Rng>(lower: f64, upper: f64, rng: &mut R) -> f64 {
     if lo == hi {
         return lo;
     }
-    rng.gen_range(lo..hi)
+    if (hi - lo).is_finite() {
+        rng.gen_range(lo..hi)
+    } else {
+        // Overflow of `hi - lo` implies `lo < 0.0 < hi`, so a convex combination
+        // adds opposite-sign terms and never overflows `f64`.
+        let u: f64 = rng.gen();
+        (lo * (1.0 - u) + hi * u).clamp(lo, hi)
+    }
 }
 
 /// Population standard deviation (`ddof = 0`), matching `numpy.std`.
 ///
-/// Returns `0.0` for empty slices.
+/// Returns `0.0` for empty slices and exact `0.0` for finite constant slices.
+/// Falls back to overflow-safe rescaling when large magnitudes would overflow squared deviations.
+#[must_use]
 pub fn std_dev(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
+    let first = values[0];
+    if first.is_finite() && values.iter().all(|&v| v == first) {
+        return 0.0;
+    }
+
     let n = values.len() as f64;
     let mean = values.iter().sum::<f64>() / n;
     let var = values
@@ -113,36 +139,127 @@ pub fn std_dev(values: &[f64]) -> f64 {
         })
         .sum::<f64>()
         / n;
-    var.sqrt()
+    if var.is_finite() || !values.iter().all(|v| v.is_finite()) {
+        return var.sqrt();
+    }
+
+    if mean.is_finite() {
+        let max_dev = values
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max((v - mean).abs()));
+        if max_dev == 0.0 {
+            return 0.0;
+        }
+        if max_dev.is_finite() {
+            let scaled_var = values
+                .iter()
+                .map(|&v| {
+                    let d = (v - mean) / max_dev;
+                    d * d
+                })
+                .sum::<f64>()
+                / n;
+            return max_dev * scaled_var.sqrt();
+        }
+    }
+
+    let max_abs = values.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let scaled_mean = values.iter().map(|&v| v / max_abs).sum::<f64>() / n;
+    let scaled_var = values
+        .iter()
+        .map(|&v| {
+            let d = v / max_abs - scaled_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    max_abs * scaled_var.sqrt()
+}
+
+/// Validates that a probability hyperparameter is finite and within `[0.0, 1.0]`.
+pub(crate) fn validate_probability(name: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(SlimError::InvalidConfig(format!(
+            "{name} must be between 0 and 1, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects contradictory optimization directions for built-in metrics.
+pub(crate) fn validate_fitness_direction(
+    metric: &FitnessMetric,
+    minimization: bool,
+) -> Result<()> {
+    if matches!(metric, FitnessMetric::Builtin(FitnessKind::R2)) && minimization {
+        return Err(SlimError::InvalidConfig(
+            "R2 is a maximization metric; set minimization = false".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_finite_matrix(name: &str, matrix: &Matrix) -> Result<()> {
+    for c in 0..matrix.n_cols() {
+        if !matrix.col(c).iter().all(|v| v.is_finite()) {
+            return Err(SlimError::InvalidInput(format!(
+                "{name} must contain only finite numbers (non-finite value in column {c})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_finite_slice(name: &str, values: &[f64]) -> Result<()> {
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err(SlimError::InvalidInput(format!(
+            "{name} must contain only finite numbers"
+        )));
+    }
+    Ok(())
 }
 
 /// Common algorithm parameters validated across GP, GSGP, and SLIM-GSGP entry points.
 #[derive(Debug, Clone, Copy)]
 pub struct CommonValidation<'a> {
+    /// Training feature matrix.
     pub x_train: &'a Matrix,
+    /// Training target vector.
     pub y_train: &'a [f64],
+    /// Optional test feature matrix.
     pub x_test: Option<&'a Matrix>,
+    /// Optional test target vector.
     pub y_test: Option<&'a [f64]>,
+    /// Population size (`>= 1`).
     pub pop_size: usize,
+    /// Number of evolutionary generations (`>= 1`).
     pub n_iter: usize,
+    /// Whether elite preservation is enabled.
     pub elitism: bool,
+    /// Number of elites preserved per generation when `elitism` is `true`.
     pub n_elites: usize,
+    /// Maximum initial tree depth (`2..=20`).
     pub init_depth: usize,
+    /// Probability of sampling a constant rather than a feature terminal (`0.0..=1.0`).
     pub prob_const: f64,
+    /// Non-empty slice of allowed binary tree operators.
     pub tree_functions: &'a [FunctionOp],
+    /// Non-empty slice of finite constant terminals.
     pub tree_constants: &'a [f64],
+    /// Number of worker threads (`>= 1`).
     pub n_jobs: usize,
+    /// Tournament pool size (`2..=100_000`).
     pub tournament_size: usize,
 }
 
-/// Validates shared dataset shapes and hyperparameters across GP, GSGP, and SLIM-GSGP.
+/// Validates shared dataset shapes, finiteness, and hyperparameters across GP, GSGP, and SLIM-GSGP.
 pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
-    if v.x_train.n_rows() != v.y_train.len() {
-        return Err(SlimError::ShapeMismatch {
-            expected: format!("y_train length {} matching x_train rows", v.x_train.n_rows()),
-            actual: format!("y_train length {}", v.y_train.len()),
-        });
-    }
+    check_matching_samples(v.x_train, v.y_train)?;
+    check_finite_matrix("x_train", v.x_train)?;
+    check_finite_slice("y_train", v.y_train)?;
 
     match (v.x_test, v.y_test) {
         (Some(x_test), Some(y_test)) => {
@@ -155,12 +272,9 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
                     actual: format!("{} columns", x_test.n_cols()),
                 });
             }
-            if x_test.n_rows() != y_test.len() {
-                return Err(SlimError::ShapeMismatch {
-                    expected: format!("y_test length {} matching x_test rows", x_test.n_rows()),
-                    actual: format!("y_test length {}", y_test.len()),
-                });
-            }
+            check_matching_samples(x_test, y_test)?;
+            check_finite_matrix("x_test", x_test)?;
+            check_finite_slice("y_test", y_test)?;
         }
         (Some(x_test), None) => {
             if x_test.n_cols() != v.x_train.n_cols() {
@@ -172,6 +286,7 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
                     actual: format!("{} columns", x_test.n_cols()),
                 });
             }
+            check_finite_matrix("x_test", x_test)?;
         }
         (None, Some(_)) => {
             return Err(SlimError::InvalidInput(
@@ -196,12 +311,13 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
             "init_depth must be at least 2".into(),
         ));
     }
-    if !v.prob_const.is_finite() || !(0.0..=1.0).contains(&v.prob_const) {
+    if v.init_depth > MAX_INIT_DEPTH {
         return Err(SlimError::InvalidConfig(format!(
-            "prob_const must be between 0 and 1, got {}",
-            v.prob_const
+            "init_depth must be at most {MAX_INIT_DEPTH}, got {}",
+            v.init_depth
         )));
     }
+    validate_probability("prob_const", v.prob_const)?;
     if v.tree_functions.is_empty() {
         return Err(SlimError::InvalidConfig(
             "tree_functions must be non-empty".into(),
@@ -226,6 +342,12 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
         return Err(SlimError::InvalidConfig(
             "tournament_size must be at least 2".into(),
         ));
+    }
+    if v.tournament_size > MAX_TOURNAMENT_SIZE {
+        return Err(SlimError::InvalidConfig(format!(
+            "tournament_size must be at most {MAX_TOURNAMENT_SIZE}, got {}",
+            v.tournament_size
+        )));
     }
     if v.elitism {
         if v.n_elites == 0 {
@@ -260,6 +382,7 @@ pub fn validate_ms_bounds(ms_lower: f64, ms_upper: f64) -> Result<()> {
 }
 
 /// Generates a process-unique lowercase hex run identifier from timestamp, atomic counter, and seed.
+#[must_use]
 pub fn new_run_id(seed: u64) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -281,6 +404,44 @@ pub fn build_thread_pool(n_jobs: usize) -> Result<Option<rayon::ThreadPool>> {
         .map_err(|err| {
             SlimError::InvalidConfig(format!("failed to build thread pool ({n_jobs} jobs): {err}"))
         })
+}
+
+/// Returns a cached shared Rayon thread pool for `n_jobs > 1`, `Ok(None)` for `n_jobs == 1`,
+/// or `Err(SlimError::InvalidConfig)` for `n_jobs == 0`.
+pub(crate) fn cached_thread_pool(n_jobs: usize) -> Result<Option<Arc<rayon::ThreadPool>>> {
+    if n_jobs == 0 {
+        return Err(SlimError::InvalidConfig(
+            "n_jobs must be at least 1".into(),
+        ));
+    }
+    if n_jobs == 1 {
+        return Ok(None);
+    }
+
+    let cache = THREAD_POOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let map = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(pool) = map.get(&n_jobs) {
+            return Ok(Some(Arc::clone(pool)));
+        }
+    }
+
+    let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_jobs)
+        .build()
+        .map_err(|err| {
+            SlimError::InvalidConfig(format!("failed to build thread pool ({n_jobs} jobs): {err}"))
+        })?;
+    let pool = Arc::new(built);
+
+    let mut map = cache.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = map.get(&n_jobs) {
+        return Ok(Some(Arc::clone(existing)));
+    }
+    if map.len() < MAX_CACHED_POOLS {
+        map.insert(n_jobs, Arc::clone(&pool));
+    }
+    Ok(Some(pool))
 }
 
 #[cfg(test)]
@@ -345,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_uniform_handles_equal_and_swapped_bounds() {
+    fn sample_uniform_handles_equal_swapped_and_huge_bounds() {
         let mut rng = ChaCha8Rng::seed_from_u64(5);
         assert_eq!(sample_uniform(0.5, 0.5, &mut rng), 0.5);
         assert!(sample_uniform(f64::NAN, 1.0, &mut rng).is_nan());
@@ -356,15 +517,39 @@ mod tests {
             let s = sample_uniform(5.0, 2.0, &mut rng);
             assert!((2.0..5.0).contains(&s));
         }
+
+        // Huge finite span whose difference overflows f64 must not panic or overflow.
+        let mut saw_neg = false;
+        let mut saw_pos = false;
+        for _ in 0..100 {
+            let v = sample_uniform(-1e308, 1e308, &mut rng);
+            assert!(v.is_finite());
+            assert!((-1e308..=1e308).contains(&v));
+            saw_neg |= v < 0.0;
+            saw_pos |= v > 0.0;
+        }
+        assert!(saw_neg && saw_pos);
     }
 
     #[test]
-    fn std_dev_matches_population_std() {
+    fn std_dev_matches_population_std_and_handles_constants_and_overflow() {
         assert_eq!(std_dev(&[]), 0.0);
         assert_eq!(std_dev(&[42.0]), 0.0);
         assert_eq!(std_dev(&[3.0, 3.0, 3.0]), 0.0);
+        assert_eq!(std_dev(&[0.1, 0.1, 0.1]), 0.0);
+
         let vals = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
         assert!((std_dev(&vals) - 2.0).abs() < 1e-12);
+
+        let huge_close = std_dev(&[1e200, 1e200 + 1e190]);
+        assert!(huge_close.is_finite());
+        assert!((huge_close - 5e189).abs() / 5e189 < 1e-5);
+
+        let huge_wide = std_dev(&[-1e308, 1e308]);
+        assert!(huge_wide.is_finite());
+        assert!((huge_wide - 1e308).abs() / 1e308 < 1e-12);
+
+        assert!(std_dev(&[f64::INFINITY, f64::INFINITY]).is_nan());
     }
 
     #[test]
@@ -427,6 +612,45 @@ mod tests {
         bad.x_test = None;
         assert!(validate_common_inputs(&bad).is_err());
 
+        // Non-finite values in X/y train/test
+        let x_nan = Matrix::from_rows(&[
+            vec![1.0, f64::NAN],
+            vec![2.0, 3.0],
+            vec![4.0, 5.0],
+            vec![6.0, 7.0],
+        ])
+        .unwrap();
+        let mut bad = base;
+        bad.x_train = &x_nan;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidInput(_))
+        ));
+
+        let y_inf = [1.0, f64::INFINITY, 3.0, 4.0];
+        let mut bad = base;
+        bad.y_train = &y_inf;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidInput(_))
+        ));
+
+        let x_te_inf = Matrix::from_rows(&[vec![1.0, f64::NEG_INFINITY], vec![2.0, 3.0]]).unwrap();
+        let mut bad = base;
+        bad.x_test = Some(&x_te_inf);
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidInput(_))
+        ));
+
+        let y_te_nan = [1.0, f64::NAN];
+        let mut bad = base;
+        bad.y_test = Some(&y_te_nan);
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidInput(_))
+        ));
+
         // Invalid hyperparameters
         let mut bad = base;
         bad.pop_size = 0;
@@ -439,6 +663,13 @@ mod tests {
         let mut bad = base;
         bad.init_depth = 1;
         assert!(validate_common_inputs(&bad).is_err());
+
+        let mut bad = base;
+        bad.init_depth = MAX_INIT_DEPTH + 1;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
 
         let mut bad = base;
         bad.prob_const = 1.5;
@@ -470,6 +701,13 @@ mod tests {
         assert!(validate_common_inputs(&bad).is_err());
 
         let mut bad = base;
+        bad.tournament_size = MAX_TOURNAMENT_SIZE + 1;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+
+        let mut bad = base;
         bad.n_elites = 0;
         assert!(validate_common_inputs(&bad).is_err());
 
@@ -481,6 +719,16 @@ mod tests {
         assert!(validate_ms_bounds(0.5, 0.5).is_ok());
         assert!(validate_ms_bounds(1.0, 0.0).is_err());
         assert!(validate_ms_bounds(0.0, f64::NAN).is_err());
+
+        assert!(validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::Rmse), true).is_ok());
+        assert!(validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::R2), false).is_ok());
+        assert!(matches!(
+            validate_fitness_direction(&FitnessMetric::Builtin(FitnessKind::R2), true),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        assert!(
+            validate_fitness_direction(&FitnessMetric::custom("c", |_, _| 0.0), true).is_ok()
+        );
     }
 
     #[test]
@@ -494,11 +742,21 @@ mod tests {
     }
 
     #[test]
-    fn build_thread_pool_returns_none_for_sequential_and_some_for_parallel() {
+    fn build_and_cached_thread_pool_behave_consistently() {
         assert!(build_thread_pool(0).unwrap().is_none());
         assert!(build_thread_pool(1).unwrap().is_none());
         let pool = build_thread_pool(2).unwrap().expect("expected thread pool");
         assert_eq!(pool.current_num_threads(), 2);
+
+        assert!(matches!(
+            cached_thread_pool(0),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        assert!(cached_thread_pool(1).unwrap().is_none());
+        let cached_a = cached_thread_pool(2).unwrap().expect("expected cached pool");
+        let cached_b = cached_thread_pool(2).unwrap().expect("expected cached pool");
+        assert_eq!(cached_a.current_num_threads(), 2);
+        assert!(Arc::ptr_eq(&cached_a, &cached_b));
     }
 
     #[test]

@@ -2,7 +2,8 @@ use rand::Rng;
 use std::cmp::Ordering;
 
 /// Orders fitness values best-first so `Ordering::Less` means `a` is better than `b`.
-/// `NaN` always compares worse than any non-`NaN` value.
+/// `NaN` always compares worse than any non-`NaN` value, and `-0.0` compares equal to `+0.0`
+/// so earliest-index tie-breaking remains stable across signed zeros.
 #[inline]
 fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
@@ -11,9 +12,9 @@ fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering {
         (false, true) => Ordering::Less,
         (false, false) => {
             if minimization {
-                a.total_cmp(&b)
+                a.partial_cmp(&b).unwrap_or(Ordering::Equal)
             } else {
-                b.total_cmp(&a)
+                b.partial_cmp(&a).unwrap_or(Ordering::Equal)
             }
         }
     }
@@ -27,6 +28,7 @@ fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering {
 /// # Panics
 ///
 /// Panics if `fitnesses` is empty or `pool_size == 0`.
+#[must_use]
 pub fn tournament_select_index<R: Rng>(
     fitnesses: &[f64],
     pool_size: usize,
@@ -61,6 +63,7 @@ pub fn tournament_select_index<R: Rng>(
 /// # Panics
 ///
 /// Panics if `fitnesses` is empty or `pool_size == 0`.
+#[must_use]
 pub fn select_distinct_parents<R: Rng>(
     fitnesses: &[f64],
     pool_size: usize,
@@ -95,6 +98,7 @@ pub fn select_distinct_parents<R: Rng>(
 /// # Panics
 ///
 /// Panics if `fitnesses` is empty.
+#[must_use]
 pub fn get_best_indices(
     fitnesses: &[f64],
     n_elites: usize,
@@ -272,6 +276,22 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn signed_zeros_preserve_earliest_index_stability() {
+        for minimization in [true, false] {
+            let (elites, best) = get_best_indices(&[0.0, -0.0], 2, minimization);
+            assert_eq!(best, 0);
+            assert_eq!(elites, vec![0, 1]);
+
+            let (elites_rev, best_rev) = get_best_indices(&[-0.0, 0.0], 2, minimization);
+            assert_eq!(best_rev, 0);
+            assert_eq!(elites_rev, vec![0, 1]);
+
+            assert_eq!(compare_best_first(0.0, -0.0, minimization), Ordering::Equal);
+            assert_eq!(compare_best_first(-0.0, 0.0, minimization), Ordering::Equal);
         }
     }
 }

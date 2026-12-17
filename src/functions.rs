@@ -1,3 +1,5 @@
+//! Scalar and vectorized mathematical primitives used by GP, GSGP, and SLIM-GSGP.
+
 use crate::types::FunctionOp;
 
 /// Denominator magnitude threshold below which protected division returns `1.0`.
@@ -5,18 +7,19 @@ pub const PROTECTED_DIV_THRESHOLD: f64 = 0.001;
 
 /// Protected scalar division matching Python `slim_gsgp.utils.utils.protected_div`.
 ///
-/// Returns `x1 / x2` when `|x2| > 0.001`, otherwise `1.0`.
+/// Returns `x1 / x2` when `|x2| > 0.001`, otherwise `1.0` (including when `x2` is `NaN`).
 #[inline]
+#[must_use]
 pub fn protected_div_scalar(x1: f64, x2: f64) -> f64 {
-    if x2.abs() > PROTECTED_DIV_THRESHOLD {
-        x1 / x2
-    } else {
-        1.0
-    }
+    let ok = x2.abs() > PROTECTED_DIV_THRESHOLD;
+    let num = if ok { x1 } else { 1.0 };
+    let den = if ok { x2 } else { 1.0 };
+    num / den
 }
 
 /// Applies a binary GP operator to two scalars without clamping.
 #[inline]
+#[must_use]
 pub fn apply_op_scalar(op: FunctionOp, x1: f64, x2: f64) -> f64 {
     match op {
         FunctionOp::Add => x1 + x2,
@@ -32,6 +35,7 @@ pub fn apply_op_scalar(op: FunctionOp, x1: f64, x2: f64) -> f64 {
 ///
 /// Panics if `lower > upper` or if either bound is `NaN`.
 #[inline]
+#[must_use]
 pub fn bound_value(val: f64, lower: f64, upper: f64) -> f64 {
     val.clamp(lower, upper)
 }
@@ -57,6 +61,7 @@ pub fn clamp_slice_in_place(vals: &mut [f64], lower: f64, upper: f64) {
 /// Short-circuits inputs where IEEE-754 `f64` saturates bit-identically to `1.0` (`x >= 37.0`)
 /// or underflows to `0.0` (`x <= -746.0`), avoiding costly libm `exp` calls on clamped extremes.
 #[inline]
+#[must_use]
 pub fn sigmoid(x: f64) -> f64 {
     if x >= 37.0 {
         1.0
@@ -70,11 +75,150 @@ pub fn sigmoid(x: f64) -> f64 {
     }
 }
 
+/// Applies the logistic sigmoid `1 / (1 + exp(-x))` to every element of `vals` in place.
+///
+/// Uses an AVX2+FMA 4-wide Cody-Waite + Estrin polynomial kernel on `x86_64` when supported
+/// at runtime (max absolute error `<= 2e-15`, deterministic across thread counts), falling
+/// back per lane to exact scalar [`sigmoid`] for extremes, subnormals, infinities, and `NaN`.
+#[inline]
+pub(crate) fn sigmoid_slice_in_place(vals: &mut [f64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                sigmoid_slice_avx2_fma(vals);
+            }
+            return;
+        }
+    }
+    for v in vals {
+        *v = sigmoid(*v);
+    }
+}
+
+/// AVX2+FMA 4-wide logistic sigmoid kernel over `vals`.
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports both `avx2` and `fma` instructions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_and_pd, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cvtepi32_epi64,
+        _mm256_cvtpd_epi32, _mm256_div_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd,
+        _mm256_movemask_pd, _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd, _mm_add_epi32, _mm_set1_epi32,
+        _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+    };
+
+    const INV_LN2: f64 = std::f64::consts::LOG2_E;
+    // Two-part Cody-Waite split of ln(2): ln2_hi + ln2_lo = ln(2) to ~110 bits.
+    // Computed at runtime via f64::from_bits for MSRV 1.80 compatibility (const f64::from_bits is 1.83+).
+    const LN2_HI_BITS: u64 = 0x3fe6_2e42_fefa_39ef;
+    const LN2_LO_BITS: u64 = 0x3c7a_bc9e_3b39_803f;
+
+    // Degree-12 Taylor coefficients 1/k! for exp(r) on |r| <= ln(2)/2 (truncation <= 1.7e-16).
+    const C2: f64 = 0.5;
+    const C3: f64 = 1.0 / 6.0;
+    const C4: f64 = 1.0 / 24.0;
+    const C5: f64 = 1.0 / 120.0;
+    const C6: f64 = 1.0 / 720.0;
+    const C7: f64 = 1.0 / 5_040.0;
+    const C8: f64 = 1.0 / 40_320.0;
+    const C9: f64 = 1.0 / 362_880.0;
+    const C10: f64 = 1.0 / 3_628_800.0;
+    const C11: f64 = 1.0 / 39_916_800.0;
+    const C12: f64 = 1.0 / 479_001_600.0;
+
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let lo_bound = _mm256_set1_pd(-708.0);
+    let hi_bound = _mm256_set1_pd(37.0);
+    let inv_ln2 = _mm256_set1_pd(INV_LN2);
+    let ln2_hi = _mm256_set1_pd(f64::from_bits(LN2_HI_BITS));
+    let ln2_lo = _mm256_set1_pd(f64::from_bits(LN2_LO_BITS));
+    let bias = _mm_set1_epi32(1023);
+
+    let c2 = _mm256_set1_pd(C2);
+    let c3 = _mm256_set1_pd(C3);
+    let c4 = _mm256_set1_pd(C4);
+    let c5 = _mm256_set1_pd(C5);
+    let c6 = _mm256_set1_pd(C6);
+    let c7 = _mm256_set1_pd(C7);
+    let c8 = _mm256_set1_pd(C8);
+    let c9 = _mm256_set1_pd(C9);
+    let c10 = _mm256_set1_pd(C10);
+    let c11 = _mm256_set1_pd(C11);
+    let c12 = _mm256_set1_pd(C12);
+
+    let mut chunks = vals.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        let ptr = chunk.as_mut_ptr();
+        // `chunk` has length 4, so unaligned 256-bit loads/stores are in-bounds.
+        let x = _mm256_loadu_pd(ptr);
+        // Ordered comparisons fail for NaN, Inf, and out-of-range inputs so they fall back.
+        let in_range = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GT_OQ>(x, lo_bound),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(x, hi_bound),
+        );
+        if _mm256_movemask_pd(in_range) == 0xF {
+            let z = _mm256_sub_pd(zero, x);
+            let k = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm256_mul_pd(z, inv_ln2),
+            );
+            let r = _mm256_fnmadd_pd(k, ln2_lo, _mm256_fnmadd_pd(k, ln2_hi, z));
+
+            // Estrin degree-12 polynomial evaluation for exp(r).
+            let r2 = _mm256_mul_pd(r, r);
+            let r4 = _mm256_mul_pd(r2, r2);
+            let r8 = _mm256_mul_pd(r4, r4);
+
+            let p01 = _mm256_add_pd(one, r);
+            let p23 = _mm256_fmadd_pd(c3, r, c2);
+            let p45 = _mm256_fmadd_pd(c5, r, c4);
+            let p67 = _mm256_fmadd_pd(c7, r, c6);
+            let p89 = _mm256_fmadd_pd(c9, r, c8);
+            let p1011 = _mm256_fmadd_pd(c11, r, c10);
+
+            let p03 = _mm256_fmadd_pd(p23, r2, p01);
+            let p47 = _mm256_fmadd_pd(p67, r2, p45);
+            let p1012 = _mm256_fmadd_pd(c12, r2, p1011);
+
+            let p07 = _mm256_fmadd_pd(p47, r4, p03);
+            let p812 = _mm256_fmadd_pd(p1012, r2, p89);
+            let poly = _mm256_fmadd_pd(p812, r8, p07);
+
+            // Reconstruct 2^k via IEEE-754 exponent shift (k in [-54, 1022]).
+            let ki = _mm256_cvtpd_epi32(k);
+            let exp_i64 = _mm256_cvtepi32_epi64(_mm_add_epi32(ki, bias));
+            let pow2k = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(exp_i64));
+
+            let exp_neg_x = _mm256_mul_pd(poly, pow2k);
+            let sig = _mm256_div_pd(one, _mm256_add_pd(one, exp_neg_x));
+            _mm256_storeu_pd(ptr, sig);
+        } else {
+            for v in chunk.iter_mut() {
+                *v = sigmoid(*v);
+            }
+        }
+    }
+    for v in chunks.into_remainder() {
+        *v = sigmoid(*v);
+    }
+}
+
 /// Elementwise arithmetic mean `(x1[i] + x2[i]) / 2.0`, matching Python `mean_`.
+///
+/// Computes `a * 0.5 + b * 0.5` to avoid intermediate overflow when `|a + b| > f64::MAX`.
 ///
 /// # Panics
 ///
 /// Panics if `x1.len() != x2.len()`.
+#[must_use]
 pub fn mean_slice(x1: &[f64], x2: &[f64]) -> Vec<f64> {
     assert_eq!(
         x1.len(),
@@ -85,7 +229,7 @@ pub fn mean_slice(x1: &[f64], x2: &[f64]) -> Vec<f64> {
     );
     x1.iter()
         .zip(x2.iter())
-        .map(|(&a, &b)| (a + b) * 0.5)
+        .map(|(&a, &b)| a * 0.5 + b * 0.5)
         .collect()
 }
 
@@ -99,10 +243,16 @@ mod tests {
         assert!((protected_div_scalar(6.0, 2.0) - 3.0).abs() < 1e-12);
         assert!((protected_div_scalar(6.0, -2.0) + 3.0).abs() < 1e-12);
         assert_eq!(protected_div_scalar(5.0, 0.0), 1.0);
+        assert_eq!(protected_div_scalar(5.0, -0.0), 1.0);
         assert_eq!(protected_div_scalar(5.0, 0.001), 1.0);
         assert_eq!(protected_div_scalar(5.0, -0.001), 1.0);
         assert_eq!(protected_div_scalar(5.0, 0.0005), 1.0);
         assert_eq!(protected_div_scalar(5.0, f64::NAN), 1.0);
+        assert_eq!(protected_div_scalar(f64::NAN, 0.0), 1.0);
+        assert_eq!(protected_div_scalar(f64::INFINITY, 0.0), 1.0);
+        assert!(protected_div_scalar(f64::NAN, 2.0).is_nan());
+        assert_eq!(protected_div_scalar(5.0, f64::INFINITY), 0.0);
+        assert_eq!(protected_div_scalar(5.0, f64::NEG_INFINITY).to_bits(), (-0.0_f64).to_bits());
         assert!((protected_div_scalar(1.0, 0.002) - 500.0).abs() < 1e-12);
     }
 
@@ -160,8 +310,95 @@ mod tests {
     }
 
     #[test]
-    fn mean_slice_computes_elementwise_average() {
-        assert_eq!(mean_slice(&[1.0, -4.0, 10.0], &[3.0, 4.0, 0.0]), vec![2.0, 0.0, 5.0]);
+    fn sigmoid_slice_in_place_matches_scalar_grid_and_edges() {
+        let grid_len = 10_001usize;
+        let mut inputs: Vec<f64> = (0..grid_len)
+            .map(|i| -800.0 + (1600.0 * (i as f64)) / ((grid_len - 1) as f64))
+            .collect();
+        inputs.extend_from_slice(&[
+            f64::NEG_INFINITY,
+            -1e12,
+            -746.0,
+            -745.5,
+            -708.5,
+            -708.0,
+            -707.5,
+            -1.0,
+            -0.346_573_590_279_972_64,
+            -0.0,
+            0.0,
+            0.346_573_590_279_972_64,
+            1.0,
+            36.999_999_999_999_99,
+            37.0,
+            37.5,
+            1e12,
+            f64::INFINITY,
+            f64::NAN,
+        ]);
+
+        let expected: Vec<f64> = inputs.iter().map(|&x| sigmoid(x)).collect();
+        let mut run1 = inputs.clone();
+        let mut run2 = inputs.clone();
+        sigmoid_slice_in_place(&mut run1);
+        sigmoid_slice_in_place(&mut run2);
+
+        for ((&x, &a1), (&a2, &e)) in inputs
+            .iter()
+            .zip(run1.iter())
+            .zip(run2.iter().zip(expected.iter()))
+        {
+            if e.is_nan() {
+                assert!(a1.is_nan(), "expected NaN at x={x}");
+                assert!(a2.is_nan());
+            } else {
+                assert_eq!(a1.to_bits(), a2.to_bits(), "nondeterminism at x={x}");
+                let err = (a1 - e).abs();
+                assert!(
+                    err <= 2e-15,
+                    "sigmoid_slice_in_place error {err:e} > 2e-15 at x={x} (actual={a1:?}, expected={e:?})"
+                );
+            }
+        }
+
+        // Exact edge values across all 4 SIMD lane alignments.
+        for pad in 0..4 {
+            let mut buf = vec![0.25; pad];
+            buf.extend_from_slice(&[
+                -746.0,
+                f64::NEG_INFINITY,
+                0.0,
+                -0.0,
+                37.0,
+                f64::INFINITY,
+                f64::NAN,
+            ]);
+            sigmoid_slice_in_place(&mut buf);
+            assert_eq!(buf[pad], 0.0);
+            assert_eq!(buf[pad + 1], 0.0);
+            assert_eq!(buf[pad + 2], 0.5);
+            assert_eq!(buf[pad + 3], 0.5);
+            assert_eq!(buf[pad + 4], 1.0);
+            assert_eq!(buf[pad + 5], 1.0);
+            assert!(buf[pad + 6].is_nan());
+        }
+
+        // Vectorized fast path (all 4 lanes strictly inside (-708.0, 37.0)) gives exact 0.5 at 0.0.
+        let mut zeros = [0.0, -0.0, 0.0, 0.0];
+        sigmoid_slice_in_place(&mut zeros);
+        assert_eq!(zeros, [0.5, 0.5, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn mean_slice_computes_elementwise_average_without_overflow() {
+        assert_eq!(
+            mean_slice(&[1.0, -4.0, 10.0], &[3.0, 4.0, 0.0]),
+            vec![2.0, 0.0, 5.0]
+        );
         assert!(mean_slice(&[], &[]).is_empty());
+        assert_eq!(
+            mean_slice(&[1e308, -1e308], &[1e308, -1e308]),
+            vec![1e308, -1e308]
+        );
     }
 }

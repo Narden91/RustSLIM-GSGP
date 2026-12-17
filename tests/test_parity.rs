@@ -224,6 +224,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         depth,
         fitness: None,
         test_fitness: None,
+        n_features: None,
     };
 
     // 1. standard_geometric_mutation

@@ -1,45 +1,122 @@
+use crate::fs_io::{ensure_parent_dir, MAX_JSON_FILE_BYTES};
 use crate::types::{LogLevel, Result, SlimError};
+use serde::Serialize;
 use std::ffi::OsString;
-use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fmt::{self, Write as _};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+pub use crate::fs_io::write_atomic;
 
 /// Run metadata written as the first three columns of every logged CSV row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunInfo {
+    /// Algorithm identifier (for example, `"StandardGP"`, `"StandardGSGP"`, or `"SLIM+SIG2"`).
     pub algo: String,
+    /// Unique identifier for the run, written to column 1 of every CSV row.
     pub run_id: String,
+    /// Human-readable dataset label written to column 2 and verbose progress tables.
     pub dataset_name: String,
 }
 
 /// Per-generation metrics passed to [`log_generation`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GenerationLog<'a> {
+    /// Random seed configured for the run.
     pub seed: u64,
+    /// Zero-based generation index.
     pub generation: usize,
+    /// Training fitness of the generation's best individual.
     pub elite_fit: f64,
+    /// Elapsed wall-clock time in seconds for this generation.
     pub timing: f64,
+    /// Total node count summed across the population.
     pub pop_nodes: usize,
+    /// Optional test fitness of the best individual (`None` if not evaluated).
     pub elite_test_fit: Option<f64>,
+    /// Node count of the generation's best individual.
     pub elite_nodes: usize,
+    /// Optional population diversity metric (recorded at [`LogLevel::Diversity`] and [`LogLevel::Full`]).
     pub diversity: Option<f64>,
+    /// Optional population fitness standard deviation (recorded at [`LogLevel::Diversity`] and [`LogLevel::Full`]).
     pub fit_std: Option<f64>,
+    /// Optional per-individual node counts (recorded at [`LogLevel::Population`] and [`LogLevel::Full`]).
     pub all_nodes: Option<&'a [usize]>,
+    /// Optional per-individual fitness values (recorded at [`LogLevel::Population`] and [`LogLevel::Full`]).
     pub all_fits: Option<&'a [f64]>,
 }
 
-fn ensure_parent_dir(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+/// Canonical settings record shared across GP, GSGP, and SLIM-GSGP logs.
+#[derive(Debug, Serialize)]
+pub(crate) struct CommonSettingsRecord<'a, E: Serialize> {
+    pub(crate) algo: &'static str,
+    pub(crate) dataset_name: &'a str,
+    pub(crate) pop_size: usize,
+    pub(crate) n_iter: usize,
+    pub(crate) elitism: bool,
+    pub(crate) n_elites: usize,
+    pub(crate) init_depth: usize,
+    pub(crate) prob_const: f64,
+    pub(crate) tree_functions: Vec<&'static str>,
+    pub(crate) tree_constants: &'a [f64],
+    pub(crate) fitness_function: &'a str,
+    pub(crate) minimization: bool,
+    pub(crate) initializer: &'static str,
+    pub(crate) tournament_size: usize,
+    pub(crate) n_jobs: usize,
+    pub(crate) seed: u64,
+    pub(crate) log_level: u8,
+    pub(crate) verbose: bool,
+    #[serde(flatten)]
+    pub(crate) extra: E,
+}
+
+/// Buffered append-only CSV writer reused across all generations of a single run.
+pub(crate) struct GenerationLogWriter {
+    writer: BufWriter<File>,
+    level: LogLevel,
+    buf: String,
+}
+
+impl GenerationLogWriter {
+    /// Opens `path` in append mode when `level != LogLevel::None`, creating parent directories.
+    ///
+    /// Returns `Ok(None)` without touching the filesystem when `level == LogLevel::None`.
+    pub(crate) fn open(path: &Path, level: LogLevel) -> Result<Option<Self>> {
+        if level == LogLevel::None {
+            return Ok(None);
+        }
+        ensure_parent_dir(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Some(Self {
+            writer: BufWriter::new(file),
+            level,
+            buf: String::with_capacity(256),
+        }))
     }
-    Ok(())
+
+    /// Formats and writes one generation CSV row to the buffered file writer.
+    pub(crate) fn write_generation(
+        &mut self,
+        run: &RunInfo,
+        entry: &GenerationLog<'_>,
+    ) -> Result<()> {
+        self.buf.clear();
+        format_generation_line(&mut self.buf, self.level, run, entry);
+        self.writer.write_all(self.buf.as_bytes())?;
+        Ok(())
+    }
+
+    /// Flushes all buffered CSV rows to the underlying file.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
 }
 
 /// Derives the sibling `<stem>_settings.csv` path for a given log CSV path.
+#[must_use]
 pub fn settings_log_path(log_path: &Path) -> PathBuf {
     let mut file_name = log_path
         .file_stem()
@@ -51,48 +128,6 @@ pub fn settings_log_path(log_path: &Path) -> PathBuf {
         Some(parent) => parent.join(file_name),
         None => PathBuf::from(file_name),
     }
-}
-
-/// Atomically writes `contents` to `path` via a sibling temporary file and rename.
-///
-/// Parent directories are created immediately before opening the temporary file.
-/// If writing, syncing, or renaming fails, the temporary file is removed before
-/// returning the error so no partial target or stale `.tmp` file is left behind.
-pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    ensure_parent_dir(path)?;
-
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = path
-        .file_name()
-        .filter(|n| !n.is_empty())
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("atomic"));
-    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
-
-    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => parent.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-
-    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
-    // Close handle before rename/remove so Windows does not reject open-file renames.
-    drop(file);
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    Ok(())
 }
 
 fn push_csv_escaped(buf: &mut String, field: &str) {
@@ -128,7 +163,7 @@ fn push_opt_f64(buf: &mut String, value: Option<f64>) {
     }
 }
 
-fn push_joined_usize(buf: &mut String, values: Option<&[usize]>) {
+fn push_joined<T: fmt::Display>(buf: &mut String, values: Option<&[T]>) {
     if let Some(xs) = values {
         for (i, v) in xs.iter().enumerate() {
             if i > 0 {
@@ -139,15 +174,51 @@ fn push_joined_usize(buf: &mut String, values: Option<&[usize]>) {
     }
 }
 
-fn push_joined_f64(buf: &mut String, values: Option<&[f64]>) {
-    if let Some(xs) = values {
-        for (i, v) in xs.iter().enumerate() {
-            if i > 0 {
-                buf.push(' ');
-            }
-            let _ = write!(buf, "{v}");
+fn format_generation_line(
+    line: &mut String,
+    level: LogLevel,
+    run_info: &RunInfo,
+    entry: &GenerationLog<'_>,
+) {
+    push_csv_escaped(line, &run_info.algo);
+    line.push(',');
+    push_csv_escaped(line, &run_info.run_id);
+    line.push(',');
+    push_csv_escaped(line, &run_info.dataset_name);
+    let _ = write!(
+        line,
+        ",{},{},{},{},{},",
+        entry.seed, entry.generation, entry.elite_fit, entry.timing, entry.pop_nodes
+    );
+    push_opt_f64(line, entry.elite_test_fit);
+    let _ = write!(line, ",{}", entry.elite_nodes);
+
+    match level {
+        LogLevel::Diversity => {
+            line.push(',');
+            push_opt_f64(line, entry.diversity);
+            line.push(',');
+            push_opt_f64(line, entry.fit_std);
         }
+        LogLevel::Population => {
+            line.push(',');
+            push_joined(line, entry.all_nodes);
+            line.push(',');
+            push_joined(line, entry.all_fits);
+        }
+        LogLevel::Full => {
+            line.push(',');
+            push_opt_f64(line, entry.diversity);
+            line.push(',');
+            push_opt_f64(line, entry.fit_std);
+            line.push(',');
+            push_joined(line, entry.all_nodes);
+            line.push(',');
+            push_joined(line, entry.all_fits);
+        }
+        LogLevel::Basic | LogLevel::None => {}
     }
+    let _ = writeln!(line, ",{}", level.as_u8());
 }
 
 /// Appends one headerless CSV row for a generation matching Python `logger.py` levels 1–4.
@@ -164,45 +235,7 @@ pub fn log_generation(
     }
 
     let mut line = String::with_capacity(128);
-    push_csv_escaped(&mut line, &run_info.algo);
-    line.push(',');
-    push_csv_escaped(&mut line, &run_info.run_id);
-    line.push(',');
-    push_csv_escaped(&mut line, &run_info.dataset_name);
-    let _ = write!(
-        line,
-        ",{},{},{},{},{},",
-        entry.seed, entry.generation, entry.elite_fit, entry.timing, entry.pop_nodes
-    );
-    push_opt_f64(&mut line, entry.elite_test_fit);
-    let _ = write!(line, ",{}", entry.elite_nodes);
-
-    match level {
-        LogLevel::Diversity => {
-            line.push(',');
-            push_opt_f64(&mut line, entry.diversity);
-            line.push(',');
-            push_opt_f64(&mut line, entry.fit_std);
-        }
-        LogLevel::Population => {
-            line.push(',');
-            push_joined_usize(&mut line, entry.all_nodes);
-            line.push(',');
-            push_joined_f64(&mut line, entry.all_fits);
-        }
-        LogLevel::Full => {
-            line.push(',');
-            push_opt_f64(&mut line, entry.diversity);
-            line.push(',');
-            push_opt_f64(&mut line, entry.fit_std);
-            line.push(',');
-            push_joined_usize(&mut line, entry.all_nodes);
-            line.push(',');
-            push_joined_f64(&mut line, entry.all_fits);
-        }
-        LogLevel::Basic | LogLevel::None => {}
-    }
-    let _ = writeln!(line, ",{}", level.as_u8());
+    format_generation_line(&mut line, level, run_info, entry);
 
     ensure_parent_dir(path)?;
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -284,8 +317,27 @@ fn parse_csv_rows(content: &str) -> Result<Vec<Vec<String>>> {
 /// from a headerless logger CSV file.
 ///
 /// When `experiment_id` is `None`, removes all rows sharing the last row's `run_id`.
+/// Files larger than 256 MiB are rejected with [`SlimError::InvalidInput`].
 pub fn drop_experiment_from_logger(experiment_id: Option<&str>, log_path: &Path) -> Result<()> {
-    let content = fs::read_to_string(log_path)?;
+    let file = File::open(log_path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_JSON_FILE_BYTES {
+        return Err(SlimError::InvalidInput(format!(
+            "log file '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes ({len} bytes)",
+            log_path.display()
+        )));
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(MAX_JSON_FILE_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_JSON_FILE_BYTES {
+        return Err(SlimError::InvalidInput(format!(
+            "log file '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes",
+            log_path.display()
+        )));
+    }
+    let content = String::from_utf8(raw)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
     let rows = parse_csv_rows(&content)?;
     if rows.is_empty() {
         return Ok(());
@@ -327,6 +379,7 @@ fn format_report_float(val: f64) -> String {
 }
 
 /// Formats a verbose progress table row (including the table header at generation 0).
+#[must_use]
 pub fn format_verbose_report(
     dataset: &str,
     generation: usize,
@@ -373,6 +426,8 @@ pub fn verbose_reporter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -421,6 +476,9 @@ mod tests {
         let entry = sample_entry(&nodes, &fits);
 
         log_generation(&path, LogLevel::None, &info, &entry).unwrap();
+        assert!(GenerationLogWriter::open(&path, LogLevel::None)
+            .unwrap()
+            .is_none());
         assert!(!path.exists());
         assert!(!dir.exists());
     }
@@ -474,6 +532,86 @@ mod tests {
         assert_eq!(rows4[0][14], "4");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generation_log_writer_matches_log_generation_byte_for_byte() {
+        let dir = temp_dir("writer_parity");
+        let info = sample_run_info("run-writer");
+        let nodes = [3, 5, 7];
+        let fits = [1.25, 2.5, 3.75];
+        let entry0 = sample_entry(&nodes, &fits);
+        let mut entry1 = entry0;
+        entry1.generation = 1;
+        entry1.elite_fit = 0.75;
+        assert_ne!(entry0, entry1);
+
+        for level in [
+            LogLevel::Basic,
+            LogLevel::Diversity,
+            LogLevel::Population,
+            LogLevel::Full,
+        ] {
+            let p_direct = dir.join(format!("direct_{}.csv", level.as_u8()));
+            let p_writer = dir.join(format!("writer_{}.csv", level.as_u8()));
+
+            log_generation(&p_direct, level, &info, &entry0).unwrap();
+            log_generation(&p_direct, level, &info, &entry1).unwrap();
+
+            let mut writer = GenerationLogWriter::open(&p_writer, level)
+                .unwrap()
+                .expect("expected active writer");
+            writer.write_generation(&info, &entry0).unwrap();
+            writer.write_generation(&info, &entry1).unwrap();
+            writer.flush().unwrap();
+
+            assert_eq!(
+                fs::read_to_string(&p_writer).unwrap(),
+                fs::read_to_string(&p_direct).unwrap()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn common_settings_record_flattens_extra_fields() {
+        #[derive(Debug, Serialize)]
+        struct Extra {
+            p_xo: f64,
+            test_elite: bool,
+        }
+
+        let consts = [2.0, -1.0];
+        let rec = CommonSettingsRecord {
+            algo: "StandardGP",
+            dataset_name: "airfoil",
+            pop_size: 20,
+            n_iter: 10,
+            elitism: true,
+            n_elites: 1,
+            init_depth: 4,
+            prob_const: 0.2,
+            tree_functions: vec!["add", "multiply"],
+            tree_constants: &consts,
+            fitness_function: "rmse",
+            minimization: true,
+            initializer: "rhh",
+            tournament_size: 2,
+            n_jobs: 1,
+            seed: 42,
+            log_level: 1,
+            verbose: false,
+            extra: Extra {
+                p_xo: 0.8,
+                test_elite: true,
+            },
+        };
+        let value: serde_json::Value = serde_json::to_value(&rec).unwrap();
+        assert_eq!(value["algo"], "StandardGP");
+        assert_eq!(value["p_xo"], 0.8);
+        assert_eq!(value["test_elite"], true);
+        assert_eq!(value["log_level"], 1);
     }
 
     #[test]

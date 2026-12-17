@@ -473,3 +473,106 @@ fn test_gp_ppb_regression_sanity() {
     assert!(elite.depth <= 15);
     assert!(!elite.get_tree_representation().is_empty());
 }
+
+#[test]
+fn test_gp_regressions_constant_r2_depth2_predict_io_and_settings_schema() {
+    let dir = temp_dir("regressions");
+
+    // (a) Constant-y R2 maximization picks a perfect 1.0 predictor rather than -inf.
+    let x_const = Matrix::from_rows(&[
+        vec![1.0, 2.0],
+        vec![2.0, 3.0],
+        vec![3.0, 4.0],
+        vec![4.0, 5.0],
+        vec![5.0, 6.0],
+        vec![6.0, 7.0],
+    ])
+    .unwrap();
+    let y_const = vec![3.0; 6];
+    let const_cfg = GpConfig {
+        pop_size: 40,
+        n_iter: 6,
+        init_depth: 2,
+        max_depth: Some(4),
+        prob_const: 0.6,
+        tree_constants: vec![3.0, 1.0, 2.0],
+        minimization: false,
+        fitness_function: FitnessMetric::from(FitnessKind::R2),
+        seed: 11,
+        ..GpConfig::default()
+    };
+    let const_elite = gp(&x_const, &y_const, None, None, &const_cfg).unwrap();
+    assert_eq!(const_elite.fitness, Some(1.0));
+    assert_eq!(const_elite.predict(&x_const).unwrap(), y_const);
+
+    // (b) Bounded mutation at max_depth == Some(2) succeeds and writes canonical settings JSON.
+    let log_path = dir.join("depth2.csv");
+    let settings_path = dir.join("depth2_settings.csv");
+    let depth2_cfg = GpConfig {
+        dataset_name: "depth2_toy".to_string(),
+        pop_size: 20,
+        n_iter: 8,
+        init_depth: 2,
+        max_depth: Some(2),
+        p_xo: 0.0,
+        prob_const: 0.5,
+        elitism: false,
+        n_elites: 0,
+        log_path: Some(log_path),
+        log_level: LogLevel::Basic,
+        verbose: false,
+        seed: 23,
+        ..GpConfig::default()
+    };
+    let elite = gp(&x_const, &y_const, None, None, &depth2_cfg).unwrap();
+    assert!(elite.depth <= 2);
+    assert_eq!(elite.depth, elite.expr.depth());
+    assert!(elite.fitness.unwrap().is_finite());
+
+    // (c) Trained elite rejects feature matrices with mismatched column count.
+    let wider_x = Matrix::from_rows(&[vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
+    assert_eq!(elite.n_features, Some(2));
+    assert!(matches!(
+        elite.predict(&wider_x),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+
+    // (d) load_from_file rejects missing files and corrupt JSON.
+    let missing_path = dir.join("missing.json");
+    assert!(matches!(
+        GpIndividual::load_from_file(&missing_path),
+        Err(SlimError::Io(_))
+    ));
+    let corrupt_path = dir.join("corrupt.json");
+    fs::write(&corrupt_path, "{ not valid json").unwrap();
+    assert!(matches!(
+        GpIndividual::load_from_file(&corrupt_path),
+        Err(SlimError::Serialization(_))
+    ));
+
+    // (e) *_settings.csv matches canonical CommonSettingsRecord schema.
+    let settings_line = fs::read_to_string(&settings_path)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("settings row present")
+        .to_string();
+    let (_, json_csv) = settings_line.split_once(',').expect("run_id,json");
+    let json_raw = json_csv
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("quoted JSON column")
+        .replace("\"\"", "\"");
+    assert!(json_raw.contains(r#""algo":"StandardGP""#));
+    let parsed: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+    assert_eq!(parsed["algo"], "StandardGP");
+    assert_eq!(parsed["verbose"], false);
+    assert_eq!(parsed["log_level"].as_u64(), Some(1));
+    assert_eq!(parsed["initializer"], "rhh");
+    assert_eq!(
+        parsed["tree_functions"],
+        serde_json::json!(["add", "subtract", "multiply", "divide"])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

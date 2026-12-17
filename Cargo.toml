@@ -2,9 +2,23 @@
 name = "slim_gsgp"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.80"
 license = "MIT"
+readme = "README.md"
 description = "Rust implementation of GP, Standard GSGP, and SLIM-GSGP (Semantic Learning algorithm based on Inflate and deflate Mutation)"
+keywords = ["genetic-programming", "gsgp", "slim-gsgp", "evolutionary", "symbolic-regression"]
+categories = ["algorithms", "science", "mathematics"]
+exclude = [
+    ".agents/",
+    ".claude/",
+    ".ignore",
+    ".mcp.json",
+    "figures/",
+    "graft/",
+    "log/",
+    "slim-main/",
+    "*.csv",
+]
 
 [features]
 default = ["datasets"]
@@ -16,3 +30,7 @@ rand_chacha = "0.3"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

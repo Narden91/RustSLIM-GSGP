@@ -1,44 +1,58 @@
 use super::block::{
-    clamp_into, combine_two_sigs_lhs_mut, combine_two_sigs_rhs_mut, one_tree_delta,
+    combine_two_sigs_lhs_mut, combine_two_sigs_rhs_mut, eval_clamped_slice, one_tree_delta,
     one_tree_delta_from_sigmoid, two_trees_delta_from_sigmoid, SlimBlock,
 };
 use super::config::SlimConfig;
-use super::individual::SlimIndividual;
-use super::population::SlimPopulation;
+use super::individual::{InflatedBlock, SlimIndividual};
+use super::population::{SlimPopulation, SlimWorkerScratch};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    try_map_maybe_parallel, write_settings_if_logged, BoundedExprCache, GenerationReport,
-    ReportConfig,
+    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig, ScratchPool,
 };
-use crate::fitness::evaluate_fitness;
-use crate::logger::RunInfo;
-use crate::selection::tournament_select_index;
-use crate::tree::{create_grow_random_tree, initialize_trees, EvalScratch, ExprKey, ExprNode, TreeSpec};
+use crate::fitness::PreparedMetric;
+use crate::logger::{GenerationLogWriter, RunInfo};
+use crate::selection::{get_best_indices, tournament_select_index};
+use crate::tree::{
+    create_grow_random_tree, initialize_trees, EvalScratch, ExprKey, ExprNode, TreeSpec,
+};
 use crate::types::{Matrix, Result, SlimVersion};
-use crate::utils::{build_thread_pool, new_run_id, sample_uniform};
+use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::sync::Arc;
 use std::time::Instant;
 
 const EXPR_CACHE_MAX_ENTRIES: usize = 4_096;
-const EXPR_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 type SlimExprCache = BoundedExprCache<Arc<Vec<f64>>>;
 
 #[inline]
 fn cache_entry_bytes(expr: &ExprNode, vec_len: usize) -> usize {
     vec_len
-        .saturating_mul(8)
-        .saturating_add(expr.node_count().saturating_mul(32))
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(expr.estimated_heap_bytes())
 }
 
-struct MutationCtx<'a> {
+/// Immutable per-run context shared across SLIM initialization, evolution, and reporting.
+struct SlimRunContext<'a> {
     x_train: &'a Matrix,
+    y_train: &'a [f64],
+    test_pair: Option<(&'a Matrix, &'a [f64])>,
     eager_x_test: Option<&'a Matrix>,
-    spec: &'a TreeSpec<'a>,
+    needs_per_gen_test: bool,
+    spec: TreeSpec<'a>,
     config: &'a SlimConfig,
     p_deflate: f64,
+    train_metric: PreparedMetric<'a>,
+    test_metric: Option<PreparedMetric<'a>>,
+    pool: Option<&'a rayon::ThreadPool>,
+    report_cfg: ReportConfig<'a>,
+}
+
+/// Persistent mutable evolution state recycled across all generations of a single SLIM run.
+struct SlimEvoState {
+    cache: SlimExprCache,
+    scratch_pool: ScratchPool<SlimWorkerScratch>,
 }
 
 struct TestEvalScratch {
@@ -55,6 +69,12 @@ impl TestEvalScratch {
             tmp_buf: Vec::new(),
         }
     }
+}
+
+/// Mutable per-run output state (buffered CSV writer and elite test evaluation buffers).
+struct SlimOutputState {
+    log_writer: Option<GenerationLogWriter>,
+    test_scratch: TestEvalScratch,
 }
 
 enum OffspringPlan {
@@ -137,7 +157,7 @@ fn plan_fallback_copy_or_deflate<R: Rng>(
 
 fn plan_deflate<R: Rng>(
     population: &SlimPopulation,
-    ctx: &MutationCtx<'_>,
+    ctx: &SlimRunContext<'_>,
     cache: &SlimExprCache,
     rng: &mut R,
 ) -> OffspringPlan {
@@ -154,7 +174,7 @@ fn plan_deflate<R: Rng>(
             OffspringPlan::Copy(p_idx)
         } else {
             let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
-            let block = sample_delta_block(parent.version, ms, cfg.init_depth, ctx.spec, rng);
+            let block = sample_delta_block(parent.version, ms, cfg.init_depth, &ctx.spec, rng);
             plan_inflate_block(p_idx, block, cache)
         }
     } else {
@@ -165,7 +185,7 @@ fn plan_deflate<R: Rng>(
 
 fn plan_inflate<R: Rng>(
     population: &SlimPopulation,
-    ctx: &MutationCtx<'_>,
+    ctx: &SlimRunContext<'_>,
     cache: &SlimExprCache,
     rng: &mut R,
 ) -> OffspringPlan {
@@ -183,7 +203,7 @@ fn plan_inflate<R: Rng>(
         return plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng);
     }
 
-    let block = sample_delta_block(cfg.slim_version, ms, cfg.init_depth, ctx.spec, rng);
+    let block = sample_delta_block(cfg.slim_version, ms, cfg.init_depth, &ctx.spec, rng);
     if cfg
         .max_depth
         .is_some_and(|max_d| parent.predicted_depth_with(&block) > max_d)
@@ -196,7 +216,7 @@ fn plan_inflate<R: Rng>(
 
 fn plan_offspring<R: Rng>(
     population: &SlimPopulation,
-    ctx: &MutationCtx<'_>,
+    ctx: &SlimRunContext<'_>,
     cache: &SlimExprCache,
     rng: &mut R,
 ) -> OffspringPlan {
@@ -205,6 +225,27 @@ fn plan_offspring<R: Rng>(
     } else {
         plan_inflate(population, ctx, cache, rng)
     }
+}
+
+/// Resolves a cached semantic vector or evaluates `tree` and emits a new cache entry.
+fn resolve_cached_tree(
+    tree: &ExprNode,
+    cached: Option<Arc<Vec<f64>>>,
+    logistic: bool,
+    x_train: &Matrix,
+    scratch: &mut EvalScratch,
+) -> Result<(Arc<Vec<f64>>, Option<(ExprNode, Arc<Vec<f64>>)>)> {
+    if let Some(sem) = cached {
+        return Ok((sem, None));
+    }
+    let vec = if logistic {
+        tree.eval_logistic_with_scratch(x_train, scratch)?
+    } else {
+        tree.eval_with_scratch(x_train, scratch)?
+    };
+    let sem = Arc::new(vec);
+    let entry = (tree.clone(), Arc::clone(&sem));
+    Ok((sem, Some(entry)))
 }
 
 fn eval_train_delta_block(
@@ -222,182 +263,182 @@ fn eval_train_delta_block(
             tree2,
             ms,
             operator,
-        } => match (cached_t1, cached_t2) {
-            (Some(s1), Some(s2)) => Ok((
-                two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator),
-                CacheUpdate::None,
-            )),
-            (Some(s1), None) => {
-                if cache_has_room {
-                    let s2 = Arc::new(tree2.eval_logistic_with_scratch(x_train, scratch)?);
-                    let sem = two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator);
-                    Ok((sem, CacheUpdate::One(tree2.clone(), s2)))
-                } else {
-                    let mut sig2 = tree2.eval_logistic_with_scratch(x_train, scratch)?;
-                    combine_two_sigs_rhs_mut(&s1, &mut sig2, *ms, *operator);
-                    Ok((sig2, CacheUpdate::None))
-                }
-            }
-            (None, Some(s2)) => {
-                if cache_has_room {
-                    let s1 = Arc::new(tree1.eval_logistic_with_scratch(x_train, scratch)?);
-                    let sem = two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator);
-                    Ok((sem, CacheUpdate::One(tree1.clone(), s1)))
-                } else {
-                    let mut sig1 = tree1.eval_logistic_with_scratch(x_train, scratch)?;
-                    combine_two_sigs_lhs_mut(&mut sig1, &s2, *ms, *operator);
-                    Ok((sig1, CacheUpdate::None))
-                }
-            }
-            (None, None) => {
-                if cache_has_room {
-                    let s1 = Arc::new(tree1.eval_logistic_with_scratch(x_train, scratch)?);
-                    if ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2) {
-                        let sem = two_trees_delta_from_sigmoid(&s1, &s1, *ms, *operator);
-                        Ok((sem, CacheUpdate::One(tree1.clone(), s1)))
-                    } else {
-                        let s2 = Arc::new(tree2.eval_logistic_with_scratch(x_train, scratch)?);
-                        let sem = two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator);
-                        Ok((sem, CacheUpdate::Two(tree1.clone(), s1, tree2.clone(), s2)))
+        } => {
+            if !cache_has_room {
+                let sem = match (cached_t1, cached_t2) {
+                    (Some(s1), Some(s2)) => {
+                        two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator)
                     }
-                } else {
-                    let sem = block.eval_with_scratch(x_train, scratch, tmp_buf)?;
-                    Ok((sem, CacheUpdate::None))
-                }
+                    (Some(s1), None) => {
+                        let mut sig2 = tree2.eval_logistic_with_scratch(x_train, scratch)?;
+                        combine_two_sigs_rhs_mut(&s1, &mut sig2, *ms, *operator);
+                        sig2
+                    }
+                    (None, Some(s2)) => {
+                        let mut sig1 = tree1.eval_logistic_with_scratch(x_train, scratch)?;
+                        combine_two_sigs_lhs_mut(&mut sig1, &s2, *ms, *operator);
+                        sig1
+                    }
+                    (None, None) => block.eval_with_scratch(x_train, scratch, tmp_buf)?,
+                };
+                return Ok((sem, CacheUpdate::None));
             }
-        },
-        SlimBlock::OneTreeDelta {
-            tree,
-            ms,
-            operator,
-            sigmoid: true,
-        } => match cached_t1 {
-            Some(sig) => Ok((
-                one_tree_delta_from_sigmoid(&sig, *ms, *operator),
-                CacheUpdate::None,
-            )),
-            None => {
-                if cache_has_room {
-                    let sig = Arc::new(tree.eval_logistic_with_scratch(x_train, scratch)?);
-                    let sem = one_tree_delta_from_sigmoid(&sig, *ms, *operator);
-                    Ok((sem, CacheUpdate::One(tree.clone(), sig)))
-                } else {
-                    let sem = block.eval_with_scratch(x_train, scratch, tmp_buf)?;
-                    Ok((sem, CacheUpdate::None))
-                }
-            }
-        },
-        SlimBlock::OneTreeDelta {
-            tree,
-            ms,
-            operator,
-            sigmoid: false,
-        } => match cached_t1 {
-            Some(raw) => Ok((
-                one_tree_delta(&raw, *ms, *operator, false),
-                CacheUpdate::None,
-            )),
-            None => {
-                if cache_has_room {
-                    let raw = Arc::new(tree.eval_with_scratch(x_train, scratch)?);
-                    let sem = one_tree_delta(&raw, *ms, *operator, false);
-                    Ok((sem, CacheUpdate::One(tree.clone(), raw)))
-                } else {
-                    let sem = block.eval_with_scratch(x_train, scratch, tmp_buf)?;
-                    Ok((sem, CacheUpdate::None))
-                }
-            }
-        },
-        SlimBlock::Base(_) => {
-            let sem = block.eval_with_scratch(x_train, scratch, tmp_buf)?;
-            Ok((sem, CacheUpdate::None))
+
+            let (s1, u1) = resolve_cached_tree(tree1, cached_t1, true, x_train, scratch)?;
+            let (s2, u2) = if cached_t2.is_none()
+                && ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2)
+            {
+                (Arc::clone(&s1), None)
+            } else {
+                resolve_cached_tree(tree2, cached_t2, true, x_train, scratch)?
+            };
+            let sem = two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator);
+            let update = match (u1, u2) {
+                (None, None) => CacheUpdate::None,
+                (Some((e, s)), None) | (None, Some((e, s))) => CacheUpdate::One(e, s),
+                (Some((e1, s1)), Some((e2, s2))) => CacheUpdate::Two(e1, s1, e2, s2),
+            };
+            Ok((sem, update))
         }
+        SlimBlock::OneTreeDelta {
+            tree,
+            ms,
+            operator,
+            sigmoid,
+        } => {
+            if !cache_has_room && cached_t1.is_none() {
+                let sem = block.eval_with_scratch(x_train, scratch, tmp_buf)?;
+                return Ok((sem, CacheUpdate::None));
+            }
+            let (val, update) = resolve_cached_tree(tree, cached_t1, *sigmoid, x_train, scratch)?;
+            let sem = if *sigmoid {
+                one_tree_delta_from_sigmoid(&val, *ms, *operator)
+            } else {
+                one_tree_delta(&val, *ms, *operator, false)
+            };
+            let cache_update = match update {
+                Some((e, s)) => CacheUpdate::One(e, s),
+                None => CacheUpdate::None,
+            };
+            Ok((sem, cache_update))
+        }
+        SlimBlock::Base(_) => Ok((
+            block.eval_with_scratch(x_train, scratch, tmp_buf)?,
+            CacheUpdate::None,
+        )),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_generation(
-    population: &SlimPopulation,
-    test_pair: Option<(&Matrix, &[f64])>,
-    needs_per_gen_test: bool,
-    generation: usize,
-    timing: f64,
-    config: &SlimConfig,
-    report_cfg: &ReportConfig<'_>,
+fn eval_elite_test_fitness(
+    ctx: &SlimRunContext<'_>,
+    ind: &SlimIndividual,
     test_scratch: &mut TestEvalScratch,
-) -> Result<(Vec<SlimIndividual>, SlimIndividual)> {
-    let n_elites = effective_elites(config.elitism, config.n_elites);
-    let (mut elites, mut elite) = population.select_elites(n_elites, config.minimization);
-
-    if needs_per_gen_test {
-        if let Some((x_test, y_test)) = test_pair {
-            if elite.test_fitness.is_none() {
-                if config.reconstruct {
-                    let preds = elite.predict_with_scratch(
-                        x_test,
-                        &mut test_scratch.scratch,
-                        &mut test_scratch.block_buf,
-                        &mut test_scratch.tmp_buf,
-                    )?;
-                    elite.test_fitness =
-                        Some(evaluate_fitness(&config.fitness_function, y_test, &preds));
-                } else {
-                    elite.evaluate_test_fitness(y_test, &config.fitness_function);
-                }
-                // Propagate evaluated test_fitness to the surviving best elite to skip re-eval.
-                if let Some(first_elite) = elites.first_mut() {
-                    first_elite.test_fitness = elite.test_fitness;
-                }
-            }
-        }
+) -> Result<Option<f64>> {
+    if !ctx.needs_per_gen_test || ind.test_fitness.is_some() {
+        return Ok(ind.test_fitness);
     }
+    let (Some((x_test, y_test)), Some(metric)) = (ctx.test_pair, ctx.test_metric.as_ref()) else {
+        return Ok(None);
+    };
+    if ctx.config.reconstruct {
+        let preds = ind.predict_with_scratch(
+            x_test,
+            &mut test_scratch.scratch,
+            &mut test_scratch.block_buf,
+            &mut test_scratch.tmp_buf,
+        )?;
+        Ok(Some(metric.evaluate(y_test, &preds)))
+    } else {
+        Ok(ind.compute_test_fitness_from_semantics(y_test, metric))
+    }
+}
+
+fn finalize_generation(
+    ctx: &SlimRunContext<'_>,
+    population: &SlimPopulation,
+    gen_timing: (usize, f64),
+    out: &mut SlimOutputState,
+) -> Result<(Vec<SlimIndividual>, Option<SlimIndividual>)> {
+    let (generation, timing) = gen_timing;
+    let is_final = generation == ctx.config.n_iter;
+    let n_elites = if is_final {
+        0
+    } else {
+        effective_elites(ctx.config.elitism, ctx.config.n_elites)
+    };
+    let (elite_indices, best_idx) =
+        get_best_indices(&population.fit, n_elites, ctx.config.minimization);
+
+    let (elites, final_elite, elite_fit, elite_test_fit, elite_nodes) = if is_final {
+        let mut best = population.individuals[best_idx].clone();
+        best.test_fitness = eval_elite_test_fitness(ctx, &best, &mut out.test_scratch)?;
+        let fit = best.fitness.unwrap_or(f64::NAN);
+        let test_fit = best.test_fitness;
+        let nodes = best.nodes_count;
+        (Vec::new(), Some(best), fit, test_fit, nodes)
+    } else {
+        let mut elites: Vec<SlimIndividual> = elite_indices
+            .iter()
+            .map(|&i| population.individuals[i].clone())
+            .collect();
+        let best_ref = elites
+            .first()
+            .unwrap_or(&population.individuals[best_idx]);
+        let test_fit = eval_elite_test_fitness(ctx, best_ref, &mut out.test_scratch)?;
+        let fit = best_ref.fitness.unwrap_or(f64::NAN);
+        let nodes = best_ref.nodes_count;
+        // Propagate evaluated test_fitness to the surviving best elite to skip re-eval.
+        if let Some(first_elite) = elites.first_mut() {
+            first_elite.test_fitness = test_fit;
+        }
+        (elites, None, fit, test_fit, nodes)
+    };
 
     let report = GenerationReport {
         generation,
         timing,
-        elite_fit: elite.fitness.unwrap_or(f64::NAN),
-        elite_test_fit: elite.test_fitness,
-        elite_nodes: elite.nodes_count,
+        elite_fit,
+        elite_test_fit,
+        elite_nodes,
         pop_nodes: population.nodes_count,
     };
     report_generation(
-        report_cfg,
+        &ctx.report_cfg,
+        out.log_writer.as_mut(),
         report,
         &population.fit,
-        |_| population.semantic_diversity(config.slim_version.operator()),
+        |_| population.semantic_diversity_with_pool(ctx.pool),
         || population.individuals.iter().map(|i| i.nodes_count).collect(),
     )?;
 
-    Ok((elites, elite))
+    Ok((elites, final_elite))
 }
 
 fn initialize_generation_zero<R: Rng>(
-    y_train: &[f64],
-    ctx: &MutationCtx<'_>,
-    pool: Option<&rayon::ThreadPool>,
+    ctx: &SlimRunContext<'_>,
+    scratch_pool: &mut ScratchPool<SlimWorkerScratch>,
     rng: &mut R,
 ) -> Result<(SlimPopulation, f64)> {
     let cfg = ctx.config;
     let start = Instant::now();
-    let init_trees = initialize_trees(cfg.initializer, cfg.pop_size, cfg.init_depth, ctx.spec, rng);
-    let population = SlimPopulation::initialize(
+    let init_trees = initialize_trees(cfg.initializer, cfg.pop_size, cfg.init_depth, &ctx.spec, rng);
+    let population = SlimPopulation::initialize_and_evaluate(
         init_trees,
-        ctx.x_train,
-        y_train,
+        (ctx.x_train, ctx.y_train),
         ctx.eager_x_test,
         cfg,
-        pool,
+        &ctx.train_metric,
+        ctx.pool,
+        scratch_pool,
     )?;
     Ok((population, start.elapsed().as_secs_f64()))
 }
 
 fn evolve_generation<R: Rng>(
+    ctx: &SlimRunContext<'_>,
     population: &SlimPopulation,
-    elites: &[SlimIndividual],
-    y_train: &[f64],
-    ctx: &MutationCtx<'_>,
-    cache: &mut SlimExprCache,
-    pool: Option<&rayon::ThreadPool>,
+    elites: Vec<SlimIndividual>,
+    evo: &mut SlimEvoState,
     rng: &mut R,
 ) -> Result<(SlimPopulation, f64)> {
     let cfg = ctx.config;
@@ -408,44 +449,53 @@ fn evolve_generation<R: Rng>(
     let n_offspring = cfg.pop_size.saturating_sub(elite_count);
     let mut plans = Vec::with_capacity(n_offspring);
     for _ in 0..n_offspring {
-        plans.push(plan_offspring(population, ctx, cache, rng));
+        plans.push(plan_offspring(population, ctx, &evo.cache, rng));
     }
 
     // Phase 2 (parallel/sequential): evaluate cache misses, update train_agg, and score fitness
-    // in a single fused pass with per-worker scratch buffers.
+    // in a single fused L1-tiled pass using persistent per-worker scratch buffers.
     let n_train = ctx.x_train.n_rows();
-    let min_entry_bytes = n_train.saturating_mul(8).saturating_add(32);
-    let cache_has_room = cache.has_room(min_entry_bytes);
+    let min_entry_bytes = n_train
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(std::mem::size_of::<ExprNode>());
+    let cache_has_room = evo.cache.has_room(min_entry_bytes);
     let parents = &population.individuals;
     let x_train = ctx.x_train;
+    let y_train = ctx.y_train;
     let eager_x_test = ctx.eager_x_test;
-    let metric = &cfg.fitness_function;
+    let train_metric = ctx.train_metric;
     let reconstruct = cfg.reconstruct;
 
     let built = if plans.is_empty() {
         Vec::new()
     } else {
-        try_map_maybe_parallel(
+        evo.scratch_pool.try_map(
             plans,
-            pool,
-            || (EvalScratch::new(), Vec::new(), Vec::new()),
-            |(scratch, tmp_buf, clamp_buf), plan| match plan {
+            ctx.pool,
+            SlimWorkerScratch::new,
+            |w, plan| match plan {
                 OffspringPlan::Copy(p_idx) => {
                     let mut child = parents[p_idx].clone_as_offspring(reconstruct);
                     if child.fitness.is_none() {
                         if let Some(agg) = child.train_agg_slice() {
-                            clamp_into(agg, clamp_buf);
-                            child.fitness = Some(evaluate_fitness(metric, y_train, clamp_buf));
+                            child.fitness = Some(eval_clamped_slice(
+                                agg,
+                                y_train,
+                                &train_metric,
+                                &mut w.clamp_buf,
+                            ));
                         }
                     }
                     Ok((child, CacheUpdate::None))
                 }
                 OffspringPlan::Deflate { p_idx, remove_idx } => {
-                    let mut child = parents[p_idx].without_block(remove_idx, reconstruct);
-                    if let Some(agg) = child.train_agg_slice() {
-                        clamp_into(agg, clamp_buf);
-                        child.fitness = Some(evaluate_fitness(metric, y_train, clamp_buf));
-                    }
+                    let child = parents[p_idx].without_block(
+                        remove_idx,
+                        reconstruct,
+                        y_train,
+                        &train_metric,
+                        &mut w.clamp_buf,
+                    );
                     Ok((child, CacheUpdate::None))
                 }
                 OffspringPlan::Inflate {
@@ -461,23 +511,26 @@ fn evolve_generation<R: Rng>(
                         cached_t2,
                         x_train,
                         cache_has_room,
-                        scratch,
-                        tmp_buf,
+                        &mut w.eval,
+                        &mut w.tmp_buf,
                     )?;
                     let test_block_sem = match (parent.test_semantics(), eager_x_test) {
                         (Some(_), Some(xt)) => {
-                            Some(block.eval_with_scratch(xt, scratch, tmp_buf)?)
+                            Some(block.eval_with_scratch(xt, &mut w.eval, &mut w.tmp_buf)?)
                         }
                         _ => None,
                     };
-                    let mut child = parent.inflate_with_semantics(
-                        block,
-                        train_block_sem,
-                        test_block_sem,
+                    let child = parent.with_inflated_block(
+                        InflatedBlock {
+                            block,
+                            train_sem: train_block_sem,
+                            test_sem: test_block_sem,
+                        },
                         reconstruct,
-                        clamp_buf,
+                        y_train,
+                        &train_metric,
+                        &mut w.clamp_buf,
                     );
-                    child.fitness = Some(evaluate_fitness(metric, y_train, clamp_buf));
                     Ok((child, cache_update))
                 }
             },
@@ -487,29 +540,27 @@ fn evolve_generation<R: Rng>(
     // Phase 3 (sequential): insert new cache entries in deterministic plan order and assemble.
     let mut offs = Vec::with_capacity(cfg.pop_size);
     if cfg.elitism {
-        offs.extend(elites.iter().cloned());
+        offs.extend(elites);
     }
     for (child, cache_update) in built {
-        if cache_has_room {
-            match cache_update {
-                CacheUpdate::None => {}
-                CacheUpdate::One(expr, sem) => {
-                    let bytes = cache_entry_bytes(&expr, sem.len());
-                    cache.insert(&expr, sem, bytes);
-                }
-                CacheUpdate::Two(expr1, sem1, expr2, sem2) => {
-                    let bytes1 = cache_entry_bytes(&expr1, sem1.len());
-                    cache.insert(&expr1, sem1, bytes1);
-                    let bytes2 = cache_entry_bytes(&expr2, sem2.len());
-                    cache.insert(&expr2, sem2, bytes2);
-                }
+        match cache_update {
+            CacheUpdate::None => {}
+            CacheUpdate::One(expr, sem) => {
+                let bytes = cache_entry_bytes(&expr, sem.len());
+                evo.cache.insert_owned(expr, sem, bytes);
+            }
+            CacheUpdate::Two(expr1, sem1, expr2, sem2) => {
+                let bytes1 = cache_entry_bytes(&expr1, sem1.len());
+                evo.cache.insert_owned(expr1, sem1, bytes1);
+                let bytes2 = cache_entry_bytes(&expr2, sem2.len());
+                evo.cache.insert_owned(expr2, sem2, bytes2);
             }
         }
         offs.push(child);
     }
     offs.truncate(cfg.pop_size);
 
-    let next_pop = SlimPopulation::from_individuals(offs);
+    let next_pop = SlimPopulation::new(offs);
     Ok((next_pop, start.elapsed().as_secs_f64()))
 }
 
@@ -522,6 +573,10 @@ fn build_run_info(config: &SlimConfig) -> RunInfo {
 }
 
 /// Runs the SLIM-GSGP evolutionary algorithm and returns the best individual from the final generation.
+///
+/// The returned elite carries `n_features = Some(x_train.n_cols())` so subsequent
+/// [`SlimIndividual::predict`] and [`SlimIndividual::evaluate`] calls reject matrices with
+/// mismatched feature counts.
 ///
 /// When CSV logging is enabled at [`LogLevel::Diversity`](crate::types::LogLevel::Diversity) or
 /// [`LogLevel::Full`](crate::types::LogLevel::Full), population semantic diversity is computed
@@ -539,85 +594,91 @@ pub fn slim(
     let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
     let test_elite = test_pair.is_some();
     let eager_x_test = test_pair.and_then(|(xt, _)| (!config.reconstruct).then_some(xt));
-    let needs_per_gen_test =
-        config.verbose || active_log_path(config.log_path.as_deref(), config.log_level).is_some();
+    let log_path = active_log_path(config.log_path.as_deref(), config.log_level);
+    let needs_per_gen_test = config.verbose || log_path.is_some();
 
-    let pool = build_thread_pool(config.n_jobs)?;
+    let pool = cached_thread_pool(config.n_jobs)?;
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let spec = TreeSpec {
-        functions: &config.tree_functions,
-        n_features: x_train.n_cols(),
-        constants: &config.tree_constants,
-        prob_const: config.prob_const,
-    };
     let run_info = build_run_info(config);
-    let report_cfg = ReportConfig {
-        log_path: config.log_path.as_deref(),
-        log_level: config.log_level,
-        verbose: config.verbose,
-        seed: config.seed,
-        run_info: &run_info,
-    };
-    let mut_ctx = MutationCtx {
+    let ctx = SlimRunContext {
         x_train,
+        y_train,
+        test_pair,
         eager_x_test,
-        spec: &spec,
+        needs_per_gen_test,
+        spec: TreeSpec {
+            functions: &config.tree_functions,
+            n_features: x_train.n_cols(),
+            constants: &config.tree_constants,
+            prob_const: config.prob_const,
+        },
         config,
         p_deflate: 1.0 - config.p_inflate,
+        train_metric: PreparedMetric::prepare(&config.fitness_function, y_train),
+        test_metric: test_pair.map(|(_, yt)| PreparedMetric::prepare(&config.fitness_function, yt)),
+        pool: pool.as_deref(),
+        report_cfg: ReportConfig {
+            log_path: config.log_path.as_deref(),
+            log_level: config.log_level,
+            verbose: config.verbose,
+            seed: config.seed,
+            run_info: &run_info,
+        },
     };
-    let mut expr_cache = SlimExprCache::new(EXPR_CACHE_MAX_ENTRIES, EXPR_CACHE_MAX_BYTES);
-    let mut test_scratch = TestEvalScratch::new();
+    let mut evo = SlimEvoState {
+        cache: SlimExprCache::new(EXPR_CACHE_MAX_ENTRIES, SlimExprCache::DEFAULT_MAX_BYTES),
+        scratch_pool: ScratchPool::new(),
+    };
+    let mut out = SlimOutputState {
+        log_writer: match log_path {
+            Some(path) => GenerationLogWriter::open(path, config.log_level)?,
+            None => None,
+        },
+        test_scratch: TestEvalScratch::new(),
+    };
 
     let (mut population, gen0_timing) =
-        initialize_generation_zero(y_train, &mut_ctx, pool.as_ref(), &mut rng)?;
-    let (mut elites, mut elite) = finalize_generation(
-        &population,
-        test_pair,
-        needs_per_gen_test,
-        0,
-        gen0_timing,
-        config,
-        &report_cfg,
-        &mut test_scratch,
-    )?;
+        initialize_generation_zero(&ctx, &mut evo.scratch_pool, &mut rng)?;
+    let (mut elites, mut final_elite) =
+        finalize_generation(&ctx, &population, (0, gen0_timing), &mut out)?;
 
     for generation in 1..=config.n_iter {
-        let (next_pop, gen_timing) = evolve_generation(
-            &population,
-            &elites,
-            y_train,
-            &mut_ctx,
-            &mut expr_cache,
-            pool.as_ref(),
-            &mut rng,
-        )?;
+        let (next_pop, gen_timing) =
+            evolve_generation(&ctx, &population, elites, &mut evo, &mut rng)?;
         population = next_pop;
-        (elites, elite) = finalize_generation(
-            &population,
-            test_pair,
-            needs_per_gen_test,
-            generation,
-            gen_timing,
-            config,
-            &report_cfg,
-            &mut test_scratch,
-        )?;
-    }
-
-    if let Some((x_test, y_test)) = test_pair {
-        if config.reconstruct {
-            elite.populate_test_semantics_and_fitness(
-                x_test,
-                y_test,
-                &config.fitness_function,
-                &mut test_scratch.scratch,
-                &mut test_scratch.tmp_buf,
-            )?;
-        } else if elite.test_fitness.is_none() {
-            elite.evaluate_test_fitness(y_test, &config.fitness_function);
+        let (next_elites, maybe_elite) =
+            finalize_generation(&ctx, &population, (generation, gen_timing), &mut out)?;
+        elites = next_elites;
+        if maybe_elite.is_some() {
+            final_elite = maybe_elite;
         }
     }
 
+    let mut elite = final_elite.unwrap_or_else(|| {
+        let (_, best_idx) = get_best_indices(&population.fit, 0, config.minimization);
+        population.individuals[best_idx].clone()
+    });
+
+    if let Some((x_test, y_test)) = test_pair {
+        if let Some(test_metric) = ctx.test_metric.as_ref() {
+            if config.reconstruct {
+                elite.populate_test_semantics_and_fitness(
+                    x_test,
+                    y_test,
+                    test_metric,
+                    &mut out.test_scratch.scratch,
+                    &mut out.test_scratch.tmp_buf,
+                )?;
+            } else if elite.test_fitness.is_none() {
+                elite.evaluate_test_fitness(y_test, test_metric);
+            }
+        }
+    }
+    elite.n_features = Some(x_train.n_cols());
+
+    if let Some(mut writer) = out.log_writer {
+        writer.flush()?;
+    }
     write_settings_if_logged(
         config.log_path.as_deref(),
         config.log_level,
@@ -630,8 +691,25 @@ pub fn slim(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logger::settings_log_path;
     use crate::tree::ExprNode;
-    use crate::types::{default_constants, FunctionOp};
+    use crate::types::{default_constants, FunctionOp, LogLevel};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slim_gsgp_engine_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
 
     fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
         ExprNode::Binary {
@@ -639,27 +717,6 @@ mod tests {
             left: Box::new(left),
             right: Box::new(right),
         }
-    }
-
-    fn inflate_mutation<R: Rng>(
-        parent: &SlimIndividual,
-        ms: f64,
-        ctx: &MutationCtx<'_>,
-        rng: &mut R,
-    ) -> Result<SlimIndividual> {
-        let cfg = ctx.config;
-        let block = sample_delta_block(parent.version, ms, cfg.init_depth, ctx.spec, rng);
-        parent.with_appended_block(block, ctx.x_train, ctx.eager_x_test, cfg.reconstruct)
-    }
-
-    fn deflate_mutation<R: Rng>(
-        parent: &SlimIndividual,
-        reconstruct: bool,
-        rng: &mut R,
-    ) -> SlimIndividual {
-        debug_assert!(parent.size > 1, "deflate_mutation requires size > 1");
-        let mut_point = rng.gen_range(1..parent.size);
-        parent.without_block(mut_point, reconstruct)
     }
 
     #[test]
@@ -685,13 +742,7 @@ mod tests {
             reconstruct: true,
             ..SlimConfig::default()
         };
-        let ctx = MutationCtx {
-            x_train: &x_train,
-            eager_x_test: Some(&x_test),
-            spec: &spec,
-            config: &cfg,
-            p_deflate: 1.0 - cfg.p_inflate,
-        };
+        let prepared = PreparedMetric::prepare(&cfg.fitness_function, &y_train);
         let pop = SlimPopulation::initialize(
             vec![base_expr.clone()],
             &x_train,
@@ -703,7 +754,10 @@ mod tests {
         .unwrap();
         let p0 = &pop.individuals[0];
 
-        let p1 = inflate_mutation(p0, 0.3, &ctx, &mut rng).unwrap();
+        let b1 = sample_delta_block(p0.version, 0.3, cfg.init_depth, &spec, &mut rng);
+        let p1 = p0
+            .with_appended_block(b1, &x_train, &y_train, &prepared, Some(&x_test), true)
+            .unwrap();
         assert_eq!(p1.size, 2);
         assert_eq!(p1.nodes_collection.len(), 2);
         assert_eq!(p1.nodes_count, p1.nodes_collection.iter().sum::<usize>() + 1);
@@ -716,7 +770,10 @@ mod tests {
             p1.aggregated_test_semantics().unwrap()
         );
 
-        let p2 = inflate_mutation(&p1, 0.7, &ctx, &mut rng).unwrap();
+        let b2 = sample_delta_block(p1.version, 0.7, cfg.init_depth, &spec, &mut rng);
+        let p2 = p1
+            .with_appended_block(b2, &x_train, &y_train, &prepared, Some(&x_test), true)
+            .unwrap();
         assert_eq!(p2.size, 3);
         assert_eq!(
             p2.predict(&x_train).unwrap(),
@@ -727,7 +784,9 @@ mod tests {
             p2.aggregated_test_semantics().unwrap()
         );
 
-        let deflated = deflate_mutation(&p2, true, &mut rng);
+        let mut clamp_buf = Vec::new();
+        let remove_idx = rng.gen_range(1..p2.size);
+        let deflated = p2.without_block(remove_idx, true, &y_train, &prepared, &mut clamp_buf);
         assert_eq!(deflated.size, 2);
         // Block 0 (base GP tree) is never removed by deflate.
         assert_eq!(
@@ -746,6 +805,7 @@ mod tests {
 
     #[test]
     fn reconstruct_and_parallel_modes_match_bit_for_bit_across_variants_and_logging() {
+        let dir = temp_dir("bit_exact_logging");
         let x_train = Matrix::from_rows(&[
             vec![1.0, -2.0, 0.5],
             vec![3.0, 0.25, -1.5],
@@ -778,10 +838,12 @@ mod tests {
                 test_elite: true,
                 n_jobs: 1,
                 seed: 123,
+                verbose: false,
                 ..SlimConfig::default()
             };
             let recon_1t =
                 slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &base_cfg).unwrap();
+            assert_eq!(recon_1t.n_features, Some(x_train.n_cols()));
 
             let mut par_cfg = base_cfg.clone();
             par_cfg.n_jobs = 4;
@@ -792,6 +854,31 @@ mod tests {
             no_recon_cfg.reconstruct = false;
             let no_recon_1t =
                 slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &no_recon_cfg).unwrap();
+
+            // Active CSV logging triggers per-generation elite test evaluation via predict();
+            // verify it matches lazy final evaluation bit-for-bit and writes settings with algo/verbose.
+            let tag = version.as_str().replace('*', "_mul_").replace('+', "_plus_");
+            let log_basic_path = dir.join(format!("{tag}_basic.csv"));
+            let mut logged_basic_cfg = base_cfg.clone();
+            logged_basic_cfg.log_path = Some(log_basic_path.clone());
+            logged_basic_cfg.log_level = LogLevel::Basic;
+            logged_basic_cfg.verbose = false;
+            let logged_1t =
+                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &logged_basic_cfg).unwrap();
+
+            let log_full_1t_path = dir.join(format!("{tag}_full_1t.csv"));
+            let log_full_4t_path = dir.join(format!("{tag}_full_4t.csv"));
+            let mut full_1t_cfg = base_cfg.clone();
+            full_1t_cfg.log_path = Some(log_full_1t_path.clone());
+            full_1t_cfg.log_level = LogLevel::Full;
+            let full_1t =
+                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &full_1t_cfg).unwrap();
+
+            let mut full_4t_cfg = full_1t_cfg;
+            full_4t_cfg.log_path = Some(log_full_4t_path.clone());
+            full_4t_cfg.n_jobs = 4;
+            let full_4t =
+                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &full_4t_cfg).unwrap();
 
             assert_eq!(
                 recon_1t.fitness.unwrap().to_bits(),
@@ -815,6 +902,54 @@ mod tests {
                 no_recon_1t.test_fitness.unwrap().to_bits(),
                 "{version}: reconstruct=true vs false test fitness"
             );
+
+            // Per-gen logged test evaluation must match lazy evaluation bit-for-bit.
+            assert_eq!(
+                recon_1t.fitness.unwrap().to_bits(),
+                logged_1t.fitness.unwrap().to_bits(),
+                "{version}: logged vs unlogged train fitness"
+            );
+            assert_eq!(
+                recon_1t.test_fitness.unwrap().to_bits(),
+                logged_1t.test_fitness.unwrap().to_bits(),
+                "{version}: logged per-gen vs lazy test fitness"
+            );
+            assert_eq!(recon_1t.blocks, logged_1t.blocks, "{version}: logged vs unlogged blocks");
+            assert_eq!(
+                full_1t.test_fitness.unwrap().to_bits(),
+                full_4t.test_fitness.unwrap().to_bits(),
+                "{version}: full logged 1t vs 4t test fitness"
+            );
+
+            // Verify logged Basic CSV final row matches elite test fitness and settings record includes algo & verbose.
+            let basic_csv = fs::read_to_string(&log_basic_path).unwrap();
+            let basic_lines: Vec<&str> = basic_csv.lines().filter(|l| !l.is_empty()).collect();
+            assert_eq!(basic_lines.len(), base_cfg.n_iter + 1);
+            let last_cols: Vec<&str> = basic_lines.last().unwrap().split(',').collect();
+            let logged_final_test: f64 = last_cols[8].parse().unwrap();
+            assert_eq!(
+                logged_final_test.to_bits(),
+                recon_1t.test_fitness.unwrap().to_bits(),
+                "{version}: CSV final row test fitness mismatch"
+            );
+
+            let settings_csv = fs::read_to_string(settings_log_path(&log_basic_path)).unwrap();
+            assert!(settings_csv.contains("\"\"algo\"\""));
+            assert!(settings_csv.contains("\"\"verbose\"\":false"));
+
+            // Verify Full CSV diversity column matches bit-for-bit between 1t and 4t.
+            let full_1t_csv = fs::read_to_string(&log_full_1t_path).unwrap();
+            let full_4t_csv = fs::read_to_string(&log_full_4t_path).unwrap();
+            let f1_lines: Vec<&str> = full_1t_csv.lines().filter(|l| !l.is_empty()).collect();
+            let f4_lines: Vec<&str> = full_4t_csv.lines().filter(|l| !l.is_empty()).collect();
+            assert_eq!(f1_lines.len(), f4_lines.len());
+            for (l1, l4) in f1_lines.iter().zip(f4_lines.iter()) {
+                let c1: Vec<&str> = l1.split(',').collect();
+                let c4: Vec<&str> = l4.split(',').collect();
+                assert_eq!(c1[10], c4[10], "{version}: 1t vs 4t semantic diversity mismatch");
+                assert_eq!(c1[11], c4[11], "{version}: 1t vs 4t fit_std mismatch");
+            }
+
             assert_eq!(
                 recon_1t.predict(&x_test).unwrap(),
                 recon_1t.aggregated_test_semantics().unwrap(),
@@ -826,5 +961,7 @@ mod tests {
                 "{version}: lazy vs eager aggregated_test_semantics"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

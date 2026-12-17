@@ -1,27 +1,29 @@
-use super::config::{settings_record, validate_gp_inputs, GpConfig, ALGO_NAME};
+use super::config::{settings_record, GpConfig, ALGO_NAME};
 use super::individual::GpIndividual;
-use super::population::GpPopulation;
+use super::population::{GpEvalScratch, GpPopulation};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig,
+    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig, ScratchPool,
 };
 use crate::diversity::niche_entropy;
-use crate::logger::RunInfo;
+use crate::fitness::PreparedMetric;
+use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
 use crate::tree::{
-    crossover_trees, initialize_trees, mutate_tree_subtree, EvalScratch, ExprNode, TreeSpec,
+    crossover_trees, crossover_trees_bounded, initialize_trees, mutate_tree_subtree,
+    mutate_tree_subtree_bounded, EvalScratch, TreeSpec,
 };
 use crate::types::{Matrix, Result};
-use crate::utils::{build_thread_pool, new_run_id};
+use crate::utils::{cached_thread_pool, new_run_id};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 const NICHE_ENTROPY_BINS: usize = 10;
 const MAX_OPERATOR_RETRIES: usize = 64;
 const FIT_CACHE_MAX_ENTRIES: usize = 8_192;
-const FIT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Below this row count, direct evaluation is cheaper than cloning AST keys into the fitness cache.
 const FIT_CACHE_MIN_ROWS: usize = 128;
 
@@ -29,13 +31,15 @@ struct RunContext<'a> {
     x_train: &'a Matrix,
     y_train: &'a [f64],
     test_pair: Option<(&'a Matrix, &'a [f64])>,
+    train_metric: PreparedMetric<'a>,
+    test_metric: Option<PreparedMetric<'a>>,
     n_elites: usize,
     config: &'a GpConfig,
     spec: TreeSpec<'a>,
     run_info: RunInfo,
     log_path: Option<&'a Path>,
     needs_per_gen_test: bool,
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl<'a> RunContext<'a> {
@@ -47,6 +51,9 @@ impl<'a> RunContext<'a> {
         config: &'a GpConfig,
     ) -> Result<Self> {
         let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
+        let train_metric = PreparedMetric::prepare(&config.fitness_function, y_train);
+        let test_metric =
+            test_pair.map(|(_, yt)| PreparedMetric::prepare(&config.fitness_function, yt));
         let n_elites = effective_elites(config.elitism, config.n_elites);
         let spec = TreeSpec {
             functions: &config.tree_functions,
@@ -61,12 +68,14 @@ impl<'a> RunContext<'a> {
         };
         let log_path = active_log_path(config.log_path.as_deref(), config.log_level);
         let needs_per_gen_test = test_pair.is_some() && (config.verbose || log_path.is_some());
-        let pool = build_thread_pool(config.n_jobs)?;
+        let pool = cached_thread_pool(config.n_jobs)?;
 
         Ok(Self {
             x_train,
             y_train,
             test_pair,
+            train_metric,
+            test_metric,
             n_elites,
             config,
             spec,
@@ -89,6 +98,16 @@ impl<'a> RunContext<'a> {
 }
 
 /// Runs Standard Genetic Programming and returns the best individual from the final generation.
+///
+/// The returned elite has [`GpIndividual::n_features`] populated from `x_train.n_cols()` so
+/// subsequent calls to [`GpIndividual::predict`] validate feature dimensionality.
+///
+/// # Errors
+///
+/// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] if dataset
+/// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
+/// [`GpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
+/// logging fails.
 pub fn gp(
     x_train: &Matrix,
     y_train: &[f64],
@@ -96,41 +115,76 @@ pub fn gp(
     y_test: Option<&[f64]>,
     config: &GpConfig,
 ) -> Result<GpIndividual> {
-    validate_gp_inputs(x_train, y_train, x_test, y_test, config)?;
+    config.validate(x_train, y_train, x_test, y_test)?;
 
     let ctx = RunContext::new(x_train, y_train, x_test, y_test, config)?;
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let mut fit_cache = if x_train.n_rows() >= FIT_CACHE_MIN_ROWS {
-        BoundedExprCache::<f64>::new(FIT_CACHE_MAX_ENTRIES, FIT_CACHE_MAX_BYTES)
+        BoundedExprCache::<f64>::new(
+            FIT_CACHE_MAX_ENTRIES,
+            BoundedExprCache::<f64>::DEFAULT_MAX_BYTES,
+        )
     } else {
         BoundedExprCache::new(0, 0)
     };
+    let mut eval_scratch = ScratchPool::<GpEvalScratch>::new();
     let mut test_scratch = EvalScratch::new();
-    let mut test_pred_buf = match ctx.test_pair {
-        Some((x_test, _)) => Vec::with_capacity(x_test.n_rows()),
-        None => Vec::new(),
+    let mut test_pred_buf = Vec::new();
+    let mut log_writer = match ctx.log_path {
+        Some(path) => GenerationLogWriter::open(path, config.log_level)?,
+        None => None,
     };
 
-    let (mut population, init_elapsed) = initialize_population(&ctx, &mut fit_cache, &mut rng)?;
-    let (mut elites, mut elite) =
-        select_elites(&population, &ctx, &mut test_scratch, &mut test_pred_buf)?;
-    emit_generation_report(0, &elite, &population, init_elapsed, &ctx)?;
+    let (mut population, init_elapsed) =
+        initialize_population(&ctx, &mut fit_cache, &mut eval_scratch, &mut rng)?;
+    let (mut elite_indices, mut best_idx) =
+        select_elites(&mut population, &ctx, &mut test_scratch, &mut test_pred_buf)?;
+    emit_generation_report(
+        0,
+        &population.individuals[best_idx],
+        &population,
+        init_elapsed,
+        &ctx,
+        log_writer.as_mut(),
+    )?;
 
     for generation in 1..=config.n_iter {
-        let (next_pop, gen_elapsed) =
-            evolve_generation(&population, &elites, &ctx, &mut fit_cache, &mut rng)?;
+        let elites = if config.elitism {
+            elite_indices
+                .iter()
+                .map(|&idx| population.individuals[idx].clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (next_pop, gen_elapsed) = evolve_generation(
+            &population,
+            elites,
+            &ctx,
+            &mut fit_cache,
+            &mut eval_scratch,
+            &mut rng,
+        )?;
         population = next_pop;
-        let (next_elites, next_elite) =
-            select_elites(&population, &ctx, &mut test_scratch, &mut test_pred_buf)?;
-        elites = next_elites;
-        elite = next_elite;
-        emit_generation_report(generation, &elite, &population, gen_elapsed, &ctx)?;
+        let (next_elites, next_best) =
+            select_elites(&mut population, &ctx, &mut test_scratch, &mut test_pred_buf)?;
+        elite_indices = next_elites;
+        best_idx = next_best;
+        emit_generation_report(
+            generation,
+            &population.individuals[best_idx],
+            &population,
+            gen_elapsed,
+            &ctx,
+            log_writer.as_mut(),
+        )?;
     }
 
-    if let Some((x_test, y_test)) = ctx.test_pair {
+    let mut elite = population.individuals.swap_remove(best_idx);
+    if let (Some((x_test, y_test)), Some(test_metric)) = (ctx.test_pair, ctx.test_metric.as_ref()) {
         if elite.test_fitness.is_none() {
-            elite.evaluate_with_scratch(
-                &ctx.config.fitness_function,
+            elite.evaluate_prepared(
+                test_metric,
                 x_test,
                 y_test,
                 true,
@@ -138,6 +192,11 @@ pub fn gp(
                 &mut test_pred_buf,
             )?;
         }
+    }
+    elite.n_features = Some(x_train.n_cols());
+
+    if let Some(mut writer) = log_writer {
+        writer.flush()?;
     }
 
     let settings = settings_record(config, ctx.n_elites, ctx.test_pair.is_some());
@@ -154,6 +213,7 @@ pub fn gp(
 fn initialize_population<R: Rng>(
     ctx: &RunContext<'_>,
     fit_cache: &mut BoundedExprCache<f64>,
+    eval_scratch: &mut ScratchPool<GpEvalScratch>,
     rng: &mut R,
 ) -> Result<(GpPopulation, f64)> {
     let start = Instant::now();
@@ -171,65 +231,61 @@ fn initialize_population<R: Rng>(
             .collect(),
     );
     population.evaluate_cached(
-        &ctx.config.fitness_function,
+        &ctx.train_metric,
         ctx.x_train,
         ctx.y_train,
-        ctx.pool.as_ref(),
+        ctx.pool.as_deref(),
         fit_cache,
+        eval_scratch,
     )?;
     let elapsed = start.elapsed().as_secs_f64();
     Ok((population, elapsed))
 }
 
 fn select_elites(
-    population: &GpPopulation,
+    population: &mut GpPopulation,
     ctx: &RunContext<'_>,
     test_scratch: &mut EvalScratch,
     test_pred_buf: &mut Vec<f64>,
-) -> Result<(Vec<GpIndividual>, GpIndividual)> {
+) -> Result<(Vec<usize>, usize)> {
     let (elite_indices, best_idx) =
         get_best_indices(&population.fit, ctx.n_elites, ctx.config.minimization);
-    let mut elites: Vec<GpIndividual> = elite_indices
-        .iter()
-        .map(|&idx| population.individuals[idx].clone())
-        .collect();
-    let mut elite = population.individuals[best_idx].clone();
 
-    if ctx.needs_per_gen_test && elite.test_fitness.is_none() {
-        if let Some((x_test, y_test)) = ctx.test_pair {
-            elite.evaluate_with_scratch(
-                &ctx.config.fitness_function,
+    if ctx.needs_per_gen_test && population.individuals[best_idx].test_fitness.is_none() {
+        if let (Some((x_test, y_test)), Some(test_metric)) =
+            (ctx.test_pair, ctx.test_metric.as_ref())
+        {
+            population.individuals[best_idx].evaluate_prepared(
+                test_metric,
                 x_test,
                 y_test,
                 true,
                 test_scratch,
                 test_pred_buf,
             )?;
-            // `get_best_indices` always places `best_idx` first when `elites` is non-empty.
-            if let Some(first_elite) = elites.first_mut() {
-                first_elite.test_fitness = elite.test_fitness;
-            }
         }
     }
 
-    Ok((elites, elite))
+    Ok((elite_indices, best_idx))
 }
 
 fn evolve_generation<R: Rng>(
     population: &GpPopulation,
-    elites: &[GpIndividual],
+    elites: Vec<GpIndividual>,
     ctx: &RunContext<'_>,
     fit_cache: &mut BoundedExprCache<f64>,
+    eval_scratch: &mut ScratchPool<GpEvalScratch>,
     rng: &mut R,
 ) -> Result<(GpPopulation, f64)> {
     let gen_start = Instant::now();
     let mut next_pop = breed_population(population, elites, ctx.config, &ctx.spec, rng);
     next_pop.evaluate_cached(
-        &ctx.config.fitness_function,
+        &ctx.train_metric,
         ctx.x_train,
         ctx.y_train,
-        ctx.pool.as_ref(),
+        ctx.pool.as_deref(),
         fit_cache,
+        eval_scratch,
     )?;
     let gen_elapsed = gen_start.elapsed().as_secs_f64();
     Ok((next_pop, gen_elapsed))
@@ -237,31 +293,33 @@ fn evolve_generation<R: Rng>(
 
 fn breed_population<R: Rng>(
     population: &GpPopulation,
-    elites: &[GpIndividual],
+    elites: Vec<GpIndividual>,
     config: &GpConfig,
     spec: &TreeSpec<'_>,
     rng: &mut R,
 ) -> GpPopulation {
-    let mut offspring = Vec::with_capacity(config.pop_size + 1);
+    let mut offspring = Vec::with_capacity(config.pop_size);
     if config.elitism {
-        offspring.extend(elites.iter().cloned());
+        offspring.extend(elites);
     }
 
     while offspring.len() < config.pop_size {
+        let remaining = config.pop_size.saturating_sub(offspring.len());
         if rng.gen::<f64>() < config.p_xo {
-            breed_crossover(population, config, rng, &mut offspring);
+            breed_crossover(population, config, remaining > 1, rng, &mut offspring);
         } else {
             breed_mutation(population, config, spec, rng, &mut offspring);
         }
     }
 
-    offspring.truncate(config.pop_size);
+    debug_assert_eq!(offspring.len(), config.pop_size);
     GpPopulation::new(offspring)
 }
 
 fn breed_crossover<R: Rng>(
     population: &GpPopulation,
     config: &GpConfig,
+    need_second: bool,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
 ) {
@@ -272,9 +330,10 @@ fn breed_crossover<R: Rng>(
         rng,
     );
     push_crossover_children(
-        &population.individuals[i1].expr,
-        &population.individuals[i2].expr,
+        &population.individuals[i1],
+        &population.individuals[i2],
         config.max_depth,
+        need_second,
         rng,
         offspring,
     );
@@ -294,7 +353,7 @@ fn breed_mutation<R: Rng>(
         rng,
     );
     let child = perform_mutation(
-        &population.individuals[i1].expr,
+        &population.individuals[i1],
         config.init_depth,
         config.max_depth,
         spec,
@@ -304,61 +363,72 @@ fn breed_mutation<R: Rng>(
 }
 
 fn push_crossover_children<R: Rng>(
-    p1: &ExprNode,
-    p2: &ExprNode,
+    p1: &GpIndividual,
+    p2: &GpIndividual,
     max_depth: Option<usize>,
+    need_second: bool,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
 ) {
     let Some(limit) = max_depth else {
-        let (c1, c2) = crossover_trees(p1, p2, rng);
+        let (c1, c2) = crossover_trees(&p1.expr, &p2.expr, rng);
         offspring.push(GpIndividual::from_expr(c1));
-        offspring.push(GpIndividual::from_expr(c2));
+        if need_second {
+            offspring.push(GpIndividual::from_expr(c2));
+        }
         return;
     };
 
-    for _ in 0..MAX_OPERATOR_RETRIES {
-        let (c1, c2) = crossover_trees(p1, p2, rng);
-        let d1 = c1.depth();
-        let d2 = c2.depth();
-        let ok1 = d1 <= limit;
-        let ok2 = d2 <= limit;
-        if ok1 || ok2 {
-            if ok1 {
-                offspring.push(GpIndividual::from_expr_with_depth(c1, d1));
-            }
-            if ok2 {
-                offspring.push(GpIndividual::from_expr_with_depth(c2, d2));
-            }
-            return;
+    if let Some((c1, c2)) = crossover_trees_bounded(
+        &p1.expr,
+        p1.node_count,
+        &p2.expr,
+        p2.node_count,
+        limit,
+        need_second,
+        MAX_OPERATOR_RETRIES,
+        rng,
+    ) {
+        if let Some((expr1, depth1)) = c1 {
+            offspring.push(GpIndividual::from_expr_with_depth(expr1, depth1));
         }
+        if let Some((expr2, depth2)) = c2 {
+            offspring.push(GpIndividual::from_expr_with_depth(expr2, depth2));
+        }
+        return;
     }
 
     // Fall back to parents (both satisfy depth <= limit) so crossover cannot infinite-loop.
-    offspring.push(GpIndividual::from_expr(p1.clone()));
-    offspring.push(GpIndividual::from_expr(p2.clone()));
+    offspring.push(GpIndividual::from_expr_with_depth(p1.expr.clone(), p1.depth));
+    if need_second {
+        offspring.push(GpIndividual::from_expr_with_depth(p2.expr.clone(), p2.depth));
+    }
 }
 
 fn perform_mutation<R: Rng>(
-    parent: &ExprNode,
+    parent: &GpIndividual,
     init_depth: usize,
     max_depth: Option<usize>,
     spec: &TreeSpec<'_>,
     rng: &mut R,
 ) -> GpIndividual {
     let Some(limit) = max_depth else {
-        return GpIndividual::from_expr(mutate_tree_subtree(parent, init_depth, spec, rng));
+        return GpIndividual::from_expr(mutate_tree_subtree(&parent.expr, init_depth, spec, rng));
     };
 
-    for _ in 0..MAX_OPERATOR_RETRIES {
-        let candidate = mutate_tree_subtree(parent, init_depth, spec, rng);
-        let depth = candidate.depth();
-        if depth <= limit {
-            return GpIndividual::from_expr_with_depth(candidate, depth);
-        }
+    if let Some((candidate, depth)) = mutate_tree_subtree_bounded(
+        &parent.expr,
+        parent.node_count,
+        init_depth,
+        limit,
+        spec,
+        MAX_OPERATOR_RETRIES,
+        rng,
+    ) {
+        return GpIndividual::from_expr_with_depth(candidate, depth);
     }
 
-    GpIndividual::from_expr(parent.clone())
+    GpIndividual::from_expr_with_depth(parent.expr.clone(), parent.depth)
 }
 
 fn population_node_counts(population: &GpPopulation) -> Vec<usize> {
@@ -375,6 +445,7 @@ fn emit_generation_report(
     population: &GpPopulation,
     timing: f64,
     ctx: &RunContext<'_>,
+    writer: Option<&mut GenerationLogWriter>,
 ) -> Result<()> {
     let report = GenerationReport {
         generation,
@@ -386,6 +457,7 @@ fn emit_generation_report(
     };
     report_generation(
         &ctx.report_config(),
+        writer,
         report,
         &population.fit,
         |cached_nodes| match cached_nodes {
@@ -399,7 +471,8 @@ fn emit_generation_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::InitializerKind;
+    use crate::tree::ExprNode;
+    use crate::types::{FunctionOp, InitializerKind, SlimError};
 
     #[test]
     fn tight_depth_and_tiny_pop_never_hang() {
@@ -419,6 +492,7 @@ mod tests {
             let elite = gp(&x, &y, None, None, &cfg).unwrap();
             assert!(elite.depth <= 2);
             assert!(elite.test_fitness.is_none());
+            assert_eq!(elite.n_features, Some(x.n_cols()));
         }
 
         let single_cfg = GpConfig {
@@ -431,6 +505,40 @@ mod tests {
         };
         let elite = gp(&x, &y, None, None, &single_cfg).unwrap();
         assert!(elite.fitness.is_some());
+        assert_eq!(elite.n_features, Some(x.n_cols()));
+
+        let wrong_x = Matrix::from_rows(&[vec![1.0, 2.0, 3.0]]).unwrap();
+        assert!(matches!(
+            elite.predict(&wrong_x),
+            Err(SlimError::ShapeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn mutation_at_max_depth_two_produces_distinct_valid_children() {
+        let funcs = FunctionOp::default_set();
+        let consts = crate::types::default_constants();
+        let spec = TreeSpec {
+            functions: &funcs,
+            n_features: 4,
+            constants: &consts,
+            prob_const: 0.3,
+        };
+        let parent = GpIndividual::from_expr(ExprNode::Binary {
+            op: FunctionOp::Add,
+            left: Box::new(ExprNode::Terminal(0)),
+            right: Box::new(ExprNode::Terminal(1)),
+        });
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut changed = 0usize;
+        for _ in 0..32 {
+            let child = perform_mutation(&parent, 2, Some(2), &spec, &mut rng);
+            assert!(child.depth <= 2);
+            if child.expr != parent.expr {
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "max_depth == Some(2) mutation must not be a no-op");
     }
 
     #[test]
@@ -452,6 +560,7 @@ mod tests {
             let elite = gp(&x, &y, None, None, &cfg).unwrap();
             assert!(elite.depth <= 6);
             assert!(elite.fitness.is_some());
+            assert_eq!(elite.n_features, Some(x.n_cols()));
         }
     }
 
@@ -460,7 +569,6 @@ mod tests {
         use crate::fitness::rmse;
         use crate::types::FitnessMetric;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
 
         let (x, y) = super::super::small_dataset();
         let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![6.0, 7.0]]).unwrap();
@@ -509,15 +617,39 @@ mod tests {
 
         let elite_lazy = gp(&x, &y, Some(&x_test), Some(&y_test), &cfg_lazy).unwrap();
         let elite_logged = gp(&x, &y, Some(&x_test), Some(&y_test), &cfg_logged).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
 
         // Lazy mode evaluates test fitness only once after the evolution loop.
         assert_eq!(lazy_test_calls.load(Ordering::Relaxed), 1);
-        // Logged mode evaluates test fitness only when a new elite is found, skipping repeats.
+        // Logged mode evaluates test fitness at generation 0 and whenever a new elite is found.
         let logged_calls = logged_test_calls.load(Ordering::Relaxed);
-        assert!((1..=n_iter).contains(&logged_calls), "logged_calls={logged_calls}");
+        assert!(
+            (1..=n_iter + 1).contains(&logged_calls),
+            "logged_calls={logged_calls}"
+        );
+
+        // When all individuals survive via elitism, test fitness is evaluated exactly once.
+        let preserved_calls = Arc::new(AtomicUsize::new(0));
+        let preserved_counter = Arc::clone(&preserved_calls);
+        let cfg_preserved = GpConfig {
+            pop_size: 6,
+            n_iter: 5,
+            elitism: true,
+            n_elites: 6,
+            log_path: Some(dir.join("gp_preserved.csv")),
+            fitness_function: FitnessMetric::custom("counting_rmse", move |yt, yp| {
+                if yt.len() == test_len {
+                    preserved_counter.fetch_add(1, Ordering::Relaxed);
+                }
+                rmse(yt, yp)
+            }),
+            ..cfg_lazy
+        };
+        gp(&x, &y, Some(&x_test), Some(&y_test), &cfg_preserved).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(preserved_calls.load(Ordering::Relaxed), 1);
 
         assert_eq!(elite_lazy.expr, elite_logged.expr);
+        assert_eq!(elite_lazy.n_features, elite_logged.n_features);
         assert_eq!(
             elite_lazy.fitness.unwrap().to_bits(),
             elite_logged.fitness.unwrap().to_bits()

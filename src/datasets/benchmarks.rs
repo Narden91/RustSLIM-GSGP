@@ -35,21 +35,37 @@ impl BenchmarkSpec {
 /// Built-in benchmark datasets bundled with `slim_gsgp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BenchmarkDataset {
+    /// Residential Building Sale Price dataset (372 samples, 107 features).
     ResidBuildSalePrice,
+    /// Istanbul Stock Exchange dataset (536 samples, 7 features).
     Istanbul,
+    /// NASA Airfoil Self-Noise dataset (1,503 samples, 5 features).
     Airfoil,
+    /// Bike Sharing daily count dataset (731 samples, 13 features).
     BikeSharing,
+    /// Boston Housing dataset (506 samples, 13 features).
     Boston,
+    /// Breast Cancer Wisconsin diagnostic dataset (569 samples, 30 features).
     BreastCancer,
+    /// Concrete Slump Test dataset (103 samples, 7 features).
     ConcreteSlump,
+    /// Concrete Compressive Strength dataset (1,005 samples, 8 features).
     ConcreteStrength,
+    /// Diabetes progression dataset (442 samples, 10 features).
     Diabetes,
+    /// Energy Efficiency heating load dataset (768 samples, 8 features).
     EfficiencyHeating,
+    /// Energy Efficiency cooling load dataset (768 samples, 8 features).
     EfficiencyCooling,
+    /// Forest Fires burned area dataset (513 samples, 43 features).
     ForestFires,
+    /// Parkinsons Telemonitoring total UPDRS dataset (5,875 samples, 19 features).
     ParkinsonUpdrs,
+    /// LD50 toxicity dataset (234 samples, 626 features).
     Ld50,
+    /// Plasma Protein Binding (`PPB`) dataset (131 samples, 626 features).
     Ppb,
+    /// Human Oral Bioavailability dataset (358 samples, 241 features).
     Bioav,
 }
 
@@ -159,11 +175,13 @@ impl BenchmarkDataset {
     }
 
     /// Returns all 16 bundled benchmark datasets in canonical order.
+    #[must_use]
     pub const fn all() -> &'static [BenchmarkDataset] {
         &ALL_BENCHMARKS
     }
 
     /// Returns the snake_case identifier matching the loader name.
+    #[must_use]
     pub const fn name(&self) -> &'static str {
         self.spec().name
     }

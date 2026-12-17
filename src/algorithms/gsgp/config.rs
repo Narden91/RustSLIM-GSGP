@@ -1,9 +1,12 @@
-use crate::algorithms::common::validate_probability;
+use crate::logger::CommonSettingsRecord;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Result,
 };
-use crate::utils::{validate_common_inputs, validate_ms_bounds, CommonValidation};
+use crate::utils::{
+    validate_common_inputs, validate_fitness_direction, validate_ms_bounds, validate_probability,
+    CommonValidation,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -11,21 +14,27 @@ use std::path::PathBuf;
 pub(super) const ALGO_NAME: &str = "StandardGSGP";
 
 /// Geometric semantic mutation operator used by Standard GSGP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum GsgpMutator {
-    /// `t + ms * (sigmoid(r1) - sigmoid(r2))` (matches `standard_geometric_mutation`).
+    /// Additive two-tree mutation: `t + ms * (sigmoid(r1) - sigmoid(r2))`
+    /// (matches Python `standard_geometric_mutation`).
     #[default]
     StandardTwoTrees,
-    /// `t + ms * (1.0 - 2.0 / (1.0 + |r1|))` using raw `r1` (matches `standard_one_tree_geometric_mutation`).
+    /// Additive one-tree mutation: `t + ms * (1.0 - 2.0 / (1.0 + |r1|))` using raw `r1`
+    /// (matches Python `standard_one_tree_geometric_mutation`).
     StandardOneTree,
-    /// `t * (1.0 + ms * (sigmoid(r1) - sigmoid(r2)))` (matches `product_two_trees_geometric_mutation`).
+    /// Multiplicative two-tree mutation: `t * (1.0 + ms * (sigmoid(r1) - sigmoid(r2)))`
+    /// (matches Python `product_two_trees_geometric_mutation`).
     ProductTwoTrees,
-    /// `t * (1.0 + ms * (1.0 - 2.0 / (1.0 + |r1|)))` using raw `r1` (matches `product_one_trees_geometric_mutation`).
+    /// Multiplicative one-tree mutation: `t * (1.0 + ms * (1.0 - 2.0 / (1.0 + |r1|)))` using raw `r1`
+    /// (matches Python `product_one_trees_geometric_mutation`).
     ProductOneTree,
 }
 
 impl GsgpMutator {
-    pub const fn name(self) -> &'static str {
+    /// Returns the canonical snake-case mutator identifier recorded in settings logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::StandardTwoTrees => "standard_geometric_mutation",
             Self::StandardOneTree => "standard_one_tree_geometric_mutation",
@@ -33,40 +42,70 @@ impl GsgpMutator {
             Self::ProductOneTree => "product_one_trees_geometric_mutation",
         }
     }
+
+    /// Returns the canonical mutator identifier (alias for [`Self::as_str`]).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.as_str()
+    }
 }
 
 impl fmt::Display for GsgpMutator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        f.write_str(self.as_str())
     }
 }
 
 /// Configuration for Standard GSGP, with defaults matching `gsgp_config.py` and `main_gsgp.py`.
 #[derive(Debug, Clone)]
 pub struct GsgpConfig {
+    /// Dataset name recorded in CSV logs and verbose progress tables.
     pub dataset_name: String,
+    /// Number of individuals per generation (`>= 1`).
     pub pop_size: usize,
+    /// Number of evolutionary generations to execute (`>= 1`).
     pub n_iter: usize,
+    /// Probability of applying geometric semantic crossover (`0.0..=1.0`); mutation uses `1.0 - p_xo`.
     pub p_xo: f64,
+    /// Whether top individuals are copied unchanged into the next generation.
     pub elitism: bool,
+    /// Number of elite individuals preserved per generation when [`Self::elitism`] is `true`.
     pub n_elites: usize,
+    /// Maximum depth for initialized base trees and random mutation/crossover trees (`2..=20`).
     pub init_depth: usize,
+    /// Inclusive lower bound for sampling the mutation step `ms` (finite, `<= ms_upper`).
     pub ms_lower: f64,
+    /// Exclusive upper bound (or exact value when `ms_lower == ms_upper`) for sampling `ms`.
     pub ms_upper: f64,
+    /// Geometric semantic mutation operator applied when crossover is not selected.
     pub mutator: GsgpMutator,
+    /// Optional destination path for per-generation CSV logs (writes only when `log_level != None`).
     pub log_path: Option<PathBuf>,
+    /// Deterministic PRNG seed controlling initialization, selection, and random trees.
     pub seed: u64,
+    /// CSV logging verbosity level (`0..=4`).
     pub log_level: LogLevel,
+    /// Whether to print a per-generation progress table to stdout.
     pub verbose: bool,
+    /// Whether to store the shared expression DAG so [`super::GsgpTree::predict`] is available.
     pub reconstruct: bool,
+    /// Scalar fitness metric used to rank individuals and score elites.
     pub fitness_function: FitnessMetric,
+    /// Initial population tree generation strategy.
     pub initializer: InitializerKind,
+    /// Whether lower fitness values are better (`true`) or higher values are better (`false`).
     pub minimization: bool,
+    /// Probability of sampling a constant leaf rather than a feature terminal (`0.0..=1.0`).
     pub prob_const: f64,
+    /// Non-empty set of binary operators allowed inside base and random trees.
     pub tree_functions: Vec<FunctionOp>,
+    /// Non-empty set of finite numeric constants allowed as leaf terminals.
     pub tree_constants: Vec<f64>,
+    /// Number of Rayon worker threads (`1` for sequential execution).
     pub n_jobs: usize,
+    /// Number of candidates sampled per tournament selection (`2..=100_000`).
     pub tournament_size: usize,
+    /// Whether to evaluate the elite on `(x_test, y_test)` when test data are provided.
     pub test_elite: bool,
 }
 
@@ -101,100 +140,89 @@ impl Default for GsgpConfig {
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct GsgpSettingsSummary<'a> {
-    algo: &'static str,
-    dataset_name: &'a str,
-    pop_size: usize,
-    n_iter: usize,
-    p_xo: f64,
-    p_m: f64,
-    elitism: bool,
-    n_elites: usize,
-    init_depth: usize,
-    ms_lower: f64,
-    ms_upper: f64,
-    mutator: GsgpMutator,
-    seed: u64,
-    log_level: LogLevel,
-    verbose: bool,
-    reconstruct: bool,
-    fitness_function: &'a str,
-    initializer: InitializerKind,
-    minimization: bool,
-    prob_const: f64,
-    tree_functions: &'a [FunctionOp],
-    tree_constants: &'a [f64],
-    n_jobs: usize,
-    tournament_size: usize,
-    test_elite: bool,
+impl GsgpConfig {
+    /// Validates dataset shapes, finiteness, and all GSGP hyperparameters before running evolution.
+    pub fn validate(
+        &self,
+        x_train: &Matrix,
+        y_train: &[f64],
+        x_test: Option<&Matrix>,
+        y_test: Option<&[f64]>,
+    ) -> Result<()> {
+        validate_common_inputs(&CommonValidation {
+            x_train,
+            y_train,
+            x_test,
+            y_test,
+            pop_size: self.pop_size,
+            n_iter: self.n_iter,
+            elitism: self.elitism,
+            n_elites: self.n_elites,
+            init_depth: self.init_depth,
+            prob_const: self.prob_const,
+            tree_functions: &self.tree_functions,
+            tree_constants: &self.tree_constants,
+            n_jobs: self.n_jobs,
+            tournament_size: self.tournament_size,
+        })?;
+        validate_probability("p_xo", self.p_xo)?;
+        validate_ms_bounds(self.ms_lower, self.ms_upper)?;
+        validate_fitness_direction(&self.fitness_function, self.minimization)?;
+        Ok(())
+    }
 }
 
-pub(super) fn validate_gsgp_config(
-    x_train: &Matrix,
-    y_train: &[f64],
-    x_test: Option<&Matrix>,
-    y_test: Option<&[f64]>,
-    config: &GsgpConfig,
-) -> Result<()> {
-    validate_common_inputs(&CommonValidation {
-        x_train,
-        y_train,
-        x_test,
-        y_test,
-        pop_size: config.pop_size,
-        n_iter: config.n_iter,
-        elitism: config.elitism,
-        n_elites: config.n_elites,
-        init_depth: config.init_depth,
-        prob_const: config.prob_const,
-        tree_functions: &config.tree_functions,
-        tree_constants: &config.tree_constants,
-        n_jobs: config.n_jobs,
-        tournament_size: config.tournament_size,
-    })?;
-    validate_ms_bounds(config.ms_lower, config.ms_upper)?;
-    validate_probability("p_xo", config.p_xo)?;
-    Ok(())
+#[derive(Debug, Serialize)]
+pub(super) struct GsgpSettingsExtra {
+    p_xo: f64,
+    p_m: f64,
+    ms_lower: f64,
+    ms_upper: f64,
+    mutator: &'static str,
+    reconstruct: bool,
+    test_elite: bool,
 }
 
 pub(super) fn settings_summary(
     config: &GsgpConfig,
     effective_n_elites: usize,
     effective_test_elite: bool,
-) -> GsgpSettingsSummary<'_> {
-    GsgpSettingsSummary {
+) -> CommonSettingsRecord<'_, GsgpSettingsExtra> {
+    CommonSettingsRecord {
         algo: ALGO_NAME,
         dataset_name: &config.dataset_name,
         pop_size: config.pop_size,
         n_iter: config.n_iter,
-        p_xo: config.p_xo,
-        p_m: 1.0 - config.p_xo,
         elitism: config.elitism,
         n_elites: effective_n_elites,
         init_depth: config.init_depth,
-        ms_lower: config.ms_lower,
-        ms_upper: config.ms_upper,
-        mutator: config.mutator,
-        seed: config.seed,
-        log_level: config.log_level,
-        verbose: config.verbose,
-        reconstruct: config.reconstruct,
-        fitness_function: config.fitness_function.name(),
-        initializer: config.initializer,
-        minimization: config.minimization,
         prob_const: config.prob_const,
-        tree_functions: &config.tree_functions,
+        tree_functions: config.tree_functions.iter().map(|op| op.name()).collect(),
         tree_constants: &config.tree_constants,
-        n_jobs: config.n_jobs,
+        fitness_function: config.fitness_function.name(),
+        minimization: config.minimization,
+        initializer: config.initializer.name(),
         tournament_size: config.tournament_size,
-        test_elite: effective_test_elite,
+        n_jobs: config.n_jobs,
+        seed: config.seed,
+        log_level: config.log_level.as_u8(),
+        verbose: config.verbose,
+        extra: GsgpSettingsExtra {
+            p_xo: config.p_xo,
+            p_m: 1.0 - config.p_xo,
+            ms_lower: config.ms_lower,
+            ms_upper: config.ms_upper,
+            mutator: config.mutator.as_str(),
+            reconstruct: config.reconstruct,
+            test_elite: effective_test_elite,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::SlimError;
 
     #[test]
     fn defaults_match_python_gsgp_config() {
@@ -226,18 +254,103 @@ mod tests {
     }
 
     #[test]
-    fn settings_summary_sets_derived_fields() {
+    fn mutator_as_str_and_display_match_canonical_names() {
+        let cases = [
+            (GsgpMutator::StandardTwoTrees, "standard_geometric_mutation"),
+            (
+                GsgpMutator::StandardOneTree,
+                "standard_one_tree_geometric_mutation",
+            ),
+            (
+                GsgpMutator::ProductTwoTrees,
+                "product_two_trees_geometric_mutation",
+            ),
+            (
+                GsgpMutator::ProductOneTree,
+                "product_one_trees_geometric_mutation",
+            ),
+        ];
+        for (mutator, expected) in cases {
+            assert_eq!(mutator.as_str(), expected);
+            assert_eq!(mutator.name(), expected);
+            assert_eq!(mutator.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn validate_checks_p_xo_ms_bounds_and_fitness_direction() {
+        let x = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+        let y = [1.0, 2.0];
+        let valid = GsgpConfig {
+            pop_size: 4,
+            n_iter: 2,
+            init_depth: 3,
+            ..GsgpConfig::default()
+        };
+        assert!(valid.validate(&x, &y, None, None).is_ok());
+
+        let bad_pxo = GsgpConfig {
+            p_xo: 1.5,
+            ..valid.clone()
+        };
+        assert!(matches!(
+            bad_pxo.validate(&x, &y, None, None),
+            Err(SlimError::InvalidConfig(_))
+        ));
+
+        let bad_ms = GsgpConfig {
+            ms_lower: 2.0,
+            ms_upper: 1.0,
+            ..valid.clone()
+        };
+        assert!(matches!(
+            bad_ms.validate(&x, &y, None, None),
+            Err(SlimError::InvalidConfig(_))
+        ));
+
+        let bad_r2 = GsgpConfig {
+            fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+            minimization: true,
+            ..valid.clone()
+        };
+        assert!(matches!(
+            bad_r2.validate(&x, &y, None, None),
+            Err(SlimError::InvalidConfig(_))
+        ));
+
+        let ok_r2 = GsgpConfig {
+            fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
+            minimization: false,
+            ..valid
+        };
+        assert!(ok_r2.validate(&x, &y, None, None).is_ok());
+    }
+
+    #[test]
+    fn settings_summary_uses_canonical_common_record_schema() {
         let cfg = GsgpConfig {
             p_xo: 0.25,
             elitism: false,
             n_elites: 3,
+            mutator: GsgpMutator::ProductOneTree,
+            verbose: true,
+            log_level: LogLevel::Diversity,
             ..GsgpConfig::default()
         };
         let summary = settings_summary(&cfg, 0, false);
-        assert_eq!(summary.algo, ALGO_NAME);
-        assert_eq!(summary.p_xo, 0.25);
-        assert_eq!(summary.p_m, 0.75);
-        assert_eq!(summary.n_elites, 0);
-        assert!(!summary.test_elite);
+        let value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(value["algo"], ALGO_NAME);
+        assert_eq!(value["p_xo"], 0.25);
+        assert_eq!(value["p_m"], 0.75);
+        assert_eq!(value["n_elites"], 0);
+        assert_eq!(value["test_elite"], false);
+        assert_eq!(value["log_level"], 2);
+        assert_eq!(value["initializer"], "rhh");
+        assert_eq!(value["mutator"], "product_one_trees_geometric_mutation");
+        assert_eq!(value["verbose"], true);
+        assert_eq!(
+            value["tree_functions"],
+            serde_json::json!(["add", "subtract", "multiply", "divide"])
+        );
     }
 }

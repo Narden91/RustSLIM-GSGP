@@ -3,11 +3,15 @@ use crate::types::{FunctionOp, InitializerKind};
 use rand::Rng;
 
 /// Grammar specification for generating and mutating expression trees.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreeSpec<'a> {
+    /// Allowed binary function operators for internal nodes.
     pub functions: &'a [FunctionOp],
+    /// Number of available input features (`x0..x{n_features - 1}`).
     pub n_features: usize,
+    /// Pool of numeric constants sampled for constant leaves.
     pub constants: &'a [f64],
+    /// Probability of sampling a constant rather than a feature when emitting a leaf.
     pub prob_const: f64,
 }
 
@@ -20,6 +24,7 @@ pub struct TreeSpec<'a> {
 /// # Panics
 ///
 /// Panics if `spec.n_features == 0` and `spec.constants` is empty.
+#[must_use]
 pub fn create_grow_random_tree<R: Rng>(
     depth: usize,
     spec: &TreeSpec<'_>,
@@ -31,13 +36,22 @@ pub fn create_grow_random_tree<R: Rng>(
     }
 
     let n_leaf_symbols = if spec.prob_const > 0.0 {
-        spec.n_features + spec.constants.len()
+        spec.n_features.saturating_add(spec.constants.len())
     } else {
         spec.n_features
     };
-    let total_symbols = n_leaf_symbols + spec.functions.len();
+    let total_symbols = n_leaf_symbols.saturating_add(spec.functions.len());
     let p_terminal = n_leaf_symbols as f64 / total_symbols as f64;
+    create_grow_random_tree_inner(depth, spec, first_call, p_terminal, rng)
+}
 
+fn create_grow_random_tree_inner<R: Rng>(
+    depth: usize,
+    spec: &TreeSpec<'_>,
+    first_call: bool,
+    p_terminal: f64,
+    rng: &mut R,
+) -> ExprNode {
     if !first_call && (depth <= 1 || rng.gen::<f64>() < p_terminal) {
         random_leaf(spec, rng)
     } else {
@@ -45,8 +59,20 @@ pub fn create_grow_random_tree<R: Rng>(
         let next_depth = depth.saturating_sub(1);
         ExprNode::Binary {
             op,
-            left: Box::new(create_grow_random_tree(next_depth, spec, false, rng)),
-            right: Box::new(create_grow_random_tree(next_depth, spec, false, rng)),
+            left: Box::new(create_grow_random_tree_inner(
+                next_depth,
+                spec,
+                false,
+                p_terminal,
+                rng,
+            )),
+            right: Box::new(create_grow_random_tree_inner(
+                next_depth,
+                spec,
+                false,
+                p_terminal,
+                rng,
+            )),
         }
     }
 }
@@ -58,6 +84,7 @@ pub fn create_grow_random_tree<R: Rng>(
 /// # Panics
 ///
 /// Panics if `spec.n_features == 0` and `spec.constants` is empty.
+#[must_use]
 pub fn create_full_random_tree<R: Rng>(
     depth: usize,
     spec: &TreeSpec<'_>,
@@ -84,6 +111,7 @@ pub fn create_full_random_tree<R: Rng>(
 /// # Panics
 ///
 /// Panics if `pop_size > 0` and `spec.n_features == 0` with empty `spec.constants`.
+#[must_use]
 pub fn initialize_trees<R: Rng>(
     kind: InitializerKind,
     pop_size: usize,
@@ -111,13 +139,17 @@ fn initialize_rhh_trees<R: Rng>(
     let mut population = Vec::with_capacity(pop_size);
     if init_depth >= 2 {
         let n_bins = init_depth - 1;
-        let half_per_bin = pop_size / (2 * n_bins);
-        for curr_depth in 2..=init_depth {
-            for _ in 0..half_per_bin {
-                population.push(create_full_random_tree(curr_depth, spec, rng));
-            }
-            for _ in 0..half_per_bin {
-                population.push(create_grow_random_tree(curr_depth, spec, true, rng));
+        let half_per_bin = n_bins
+            .checked_mul(2)
+            .map_or(0, |denom| pop_size / denom);
+        if half_per_bin > 0 {
+            for curr_depth in 2..=init_depth {
+                for _ in 0..half_per_bin {
+                    population.push(create_full_random_tree(curr_depth, spec, rng));
+                }
+                for _ in 0..half_per_bin {
+                    population.push(create_grow_random_tree(curr_depth, spec, true, rng));
+                }
             }
         }
     }
@@ -154,6 +186,8 @@ mod tests {
         let funcs = FunctionOp::default_set();
         let consts = default_constants();
         let spec = default_spec(&funcs, &consts, 0.3);
+        let spec_copy: TreeSpec<'_> = spec;
+        assert_eq!(spec, spec_copy);
         let mut rng = ChaCha8Rng::seed_from_u64(42);
 
         for depth in 2..=5 {
@@ -217,5 +251,31 @@ mod tests {
             initialize_trees(InitializerKind::Full, 4, 0, &spec, &mut rng).len(),
             4
         );
+
+        // Extreme init_depth where `2 * (init_depth - 1)` overflows usize must not panic.
+        let extreme_depth = (1usize << (usize::BITS - 1)) + 1;
+        let high_leaf_funcs = [FunctionOp::Add];
+        let high_leaf_spec = TreeSpec {
+            functions: &high_leaf_funcs,
+            n_features: 32,
+            constants: &consts,
+            prob_const: 0.2,
+        };
+        assert!(initialize_trees(
+            InitializerKind::Rhh,
+            0,
+            extreme_depth,
+            &high_leaf_spec,
+            &mut rng
+        )
+        .is_empty());
+        let extreme_pop = initialize_trees(
+            InitializerKind::Rhh,
+            3,
+            extreme_depth,
+            &high_leaf_spec,
+            &mut rng,
+        );
+        assert_eq!(extreme_pop.len(), 3);
     }
 }

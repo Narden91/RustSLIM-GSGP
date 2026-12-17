@@ -47,16 +47,30 @@
 //!   so multiplicative overflows do not yield `NaN` pairwise distances.
 //! - Uses portable JSON (`serde_json`) for `save_to_file`/`load_from_file` instead of Python `dill`,
 //!   and only writes CSV logs when `log_path` is explicitly provided (`Some(...)`).
+//! - Returns `1.0` from [`fitness::r2_score`] when both `y_true` and `y_pred` are identically
+//!   constant (preventing `-inf > NaN` selection inversions), and rejects non-finite `X`/`y`
+//!   values during [`utils::validate_common_inputs`].
 
+/// Evolutionary algorithms: Standard GP, Standard GSGP, and SLIM-GSGP.
 pub mod algorithms;
+/// Delimited numeric dataset parsing and bundled regression benchmarks.
 pub mod datasets;
+/// Population structural and semantic diversity metrics.
 pub mod diversity;
+/// Scalar regression fitness metrics and residual helpers.
 pub mod fitness;
+pub(crate) mod fs_io;
+/// Protected arithmetic operators, clamping, and logistic activation.
 pub mod functions;
+/// CSV experiment logging, settings records, and verbose progress reporting.
 pub mod logger;
+/// Tournament selection and `NaN`-safe elitist ranking.
 pub mod selection;
+/// Expression trees, initialization strategies, genetic operators, and serialization.
 pub mod tree;
+/// Core domain types, matrices, datasets, configuration enums, and errors.
 pub mod types;
+/// Input validation, train/test splitting, sampling, and thread-pool utilities.
 pub mod utils;
 
 pub use algorithms::{gp, gsgp, slim};

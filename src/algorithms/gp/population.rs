@@ -1,22 +1,49 @@
 use super::individual::GpIndividual;
-use crate::algorithms::common::{self, BoundedExprCache};
-use crate::fitness::evaluate_fitness;
-use crate::tree::{EvalScratch, ExprNode};
-use crate::types::{FitnessMetric, Matrix, Result, SlimError};
-use crate::utils::{build_thread_pool, check_matching_samples};
+use crate::algorithms::common::{BoundedExprCache, FxHasher, ScratchPool};
+use crate::fitness::PreparedMetric;
+use crate::tree::{EvalScratch, ExprKey, ExprNode};
+use crate::types::{FitnessMetric, Matrix, Result};
+use crate::utils::{cached_thread_pool, check_matching_samples};
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+/// Maximum node count eligible for cross-generation GP fitness caching.
+///
+/// Skipping bloated trees avoids deep AST cloning overhead on unshared deep misses.
+pub(super) const GP_CACHE_MAX_NODES: usize = 64;
+
+/// Reusable per-worker scratch buffers for GP fitness evaluation.
+pub(super) struct GpEvalScratch {
+    eval: EvalScratch,
+    pred_buf: Vec<f64>,
+}
+
+impl GpEvalScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            eval: EvalScratch::new(),
+            pred_buf: Vec::new(),
+        }
+    }
+}
 
 /// Population of GP individuals and their cached fitness vector.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GpPopulation {
+    /// Individuals currently in the population.
     pub individuals: Vec<GpIndividual>,
+    /// Total number of expression tree nodes summed across `individuals`.
     pub nodes_count: usize,
+    /// Cached fitness scores aligned 1-to-1 with `individuals` after evaluation.
     pub fit: Vec<f64>,
 }
 
 impl GpPopulation {
     /// Creates a population and sums node counts across all individuals.
+    #[must_use]
     pub fn new(individuals: Vec<GpIndividual>) -> Self {
-        let nodes_count = individuals.iter().map(|ind| ind.node_count).sum();
+        let nodes_count = sum_node_counts(&individuals);
         Self {
             individuals,
             nodes_count,
@@ -24,17 +51,42 @@ impl GpPopulation {
         }
     }
 
+    /// Returns the number of individuals in the population.
     #[inline]
+    #[must_use]
     pub fn len(&self) -> usize {
         self.individuals.len()
     }
 
+    /// Returns `true` if the population contains no individuals.
     #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.individuals.is_empty()
     }
 
-    /// Evaluates all individuals on `(x, y)` using `n_jobs` worker threads (1 = sequential).
+    /// Returns a read-only slice of the individuals in this population.
+    #[inline]
+    #[must_use]
+    pub fn individuals(&self) -> &[GpIndividual] {
+        &self.individuals
+    }
+
+    /// Returns the total number of expression tree nodes across all individuals, saturating on overflow.
+    #[inline]
+    #[must_use]
+    pub fn total_nodes(&self) -> usize {
+        sum_node_counts(&self.individuals)
+    }
+
+    /// Evaluates all individuals on `(x, y)` using `n_jobs` worker threads (`1` runs sequentially).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SlimError::InvalidConfig`] if `n_jobs == 0`,
+    /// [`crate::SlimError::ShapeMismatch`] if `x.n_rows() != y.len()` or an individual's recorded
+    /// `n_features` mismatches `x.n_cols()`, or [`crate::SlimError::InvalidInput`] if a tree
+    /// terminal index exceeds `x.n_cols()`.
     pub fn evaluate(
         &mut self,
         metric: &FitnessMetric,
@@ -42,11 +94,8 @@ impl GpPopulation {
         y: &[f64],
         n_jobs: usize,
     ) -> Result<()> {
-        if n_jobs == 0 {
-            return Err(SlimError::InvalidConfig("n_jobs must be at least 1".into()));
-        }
-        let pool = build_thread_pool(n_jobs)?;
-        self.evaluate_with_pool(metric, x, y, pool.as_ref())
+        let pool = cached_thread_pool(n_jobs)?;
+        self.evaluate_with_pool(metric, x, y, pool.as_deref())
     }
 
     pub(super) fn evaluate_with_pool(
@@ -62,19 +111,36 @@ impl GpPopulation {
             return Ok(());
         }
 
-        let n_rows = x.n_rows();
-        let indices: Vec<usize> = (0..self.individuals.len()).collect();
+        let prepared = PreparedMetric::prepare(metric, y);
+        let mut scratch_pool = ScratchPool::<GpEvalScratch>::new();
+        let mut work: Vec<usize> = (0..self.individuals.len()).collect();
+        if pool.is_some() && work.len() > 1 {
+            let individuals = &self.individuals;
+            work.sort_unstable_by(|&a, &b| {
+                individuals[b]
+                    .node_count
+                    .cmp(&individuals[a].node_count)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+
         let individuals = &self.individuals;
-        let fits = common::try_map_maybe_parallel(
-            indices,
-            pool,
-            || (EvalScratch::new(), Vec::with_capacity(n_rows)),
-            |(scratch, pred_buf), idx| {
-                eval_expr_fit(&individuals[idx].expr, metric, x, y, scratch, pred_buf)
-            },
-        )?;
-        for (ind, &f) in self.individuals.iter_mut().zip(fits.iter()) {
-            ind.fitness = Some(f);
+        let evaluated = scratch_pool.try_map(work, pool, GpEvalScratch::new, |scratch, idx| {
+            let fit = eval_ind_prepared(
+                &individuals[idx],
+                &prepared,
+                x,
+                y,
+                &mut scratch.eval,
+                &mut scratch.pred_buf,
+            )?;
+            Ok((idx, fit))
+        })?;
+
+        let mut fits = vec![0.0_f64; self.individuals.len()];
+        for (idx, f) in evaluated {
+            self.individuals[idx].fitness = Some(f);
+            fits[idx] = f;
         }
         self.fit = fits;
         Ok(())
@@ -82,49 +148,123 @@ impl GpPopulation {
 
     pub(super) fn evaluate_cached(
         &mut self,
-        metric: &FitnessMetric,
+        metric: &PreparedMetric<'_>,
         x: &Matrix,
         y: &[f64],
         pool: Option<&rayon::ThreadPool>,
         cache: &mut BoundedExprCache<f64>,
+        scratch_pool: &mut ScratchPool<GpEvalScratch>,
     ) -> Result<()> {
         check_matching_samples(x, y)?;
+        if self.individuals.is_empty() {
+            self.fit.clear();
+            return Ok(());
+        }
 
+        let min_entry_bytes =
+            std::mem::size_of::<ExprNode>().saturating_add(std::mem::size_of::<f64>());
+        let mut cache_open = cache.has_room(min_entry_bytes);
         let mut fits = vec![0.0_f64; self.individuals.len()];
-        let mut misses = Vec::new();
+        let mut cache_hit_indices = Vec::new();
+        let mut unique_misses = Vec::with_capacity(self.individuals.len());
+        let mut duplicate_misses = Vec::new();
 
-        for (idx, ind) in self.individuals.iter_mut().enumerate() {
-            if let Some(f) = ind.fitness {
-                fits[idx] = f;
-            } else if let Some(&f) = cache.get(&ind.expr) {
-                ind.fitness = Some(f);
-                fits[idx] = f;
-            } else {
-                misses.push(idx);
+        if cache_open {
+            let mut seen: HashMap<&ExprKey, usize, BuildHasherDefault<FxHasher>> =
+                HashMap::with_hasher(BuildHasherDefault::default());
+            for (idx, ind) in self.individuals.iter().enumerate() {
+                if let Some(f) = ind.fitness {
+                    fits[idx] = f;
+                    continue;
+                }
+                if ind.node_count > GP_CACHE_MAX_NODES {
+                    unique_misses.push(idx);
+                    continue;
+                }
+                if let Some(&f) = cache.get(&ind.expr) {
+                    fits[idx] = f;
+                    cache_hit_indices.push(idx);
+                    continue;
+                }
+                match seen.entry(ExprKey::from_ref(&ind.expr)) {
+                    Entry::Occupied(occ) => duplicate_misses.push((idx, *occ.get())),
+                    Entry::Vacant(vac) => {
+                        vac.insert(idx);
+                        unique_misses.push(idx);
+                    }
+                }
+            }
+        } else {
+            for (idx, ind) in self.individuals.iter().enumerate() {
+                if let Some(f) = ind.fitness {
+                    fits[idx] = f;
+                    continue;
+                }
+                if ind.node_count <= GP_CACHE_MAX_NODES {
+                    if let Some(&f) = cache.get(&ind.expr) {
+                        fits[idx] = f;
+                        cache_hit_indices.push(idx);
+                        continue;
+                    }
+                }
+                unique_misses.push(idx);
             }
         }
 
-        if !misses.is_empty() {
-            let n_rows = x.n_rows();
+        if !unique_misses.is_empty() {
+            if pool.is_some() && unique_misses.len() > 1 {
+                // Longest-Processing-Time-first dispatch prevents tail stragglers on parallel pools.
+                let individuals = &self.individuals;
+                unique_misses.sort_unstable_by(|&a, &b| {
+                    individuals[b]
+                        .node_count
+                        .cmp(&individuals[a].node_count)
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+
             let individuals = &self.individuals;
-            let evaluated = common::try_map_maybe_parallel(
-                misses,
-                pool,
-                || (EvalScratch::new(), Vec::with_capacity(n_rows)),
-                |(scratch, pred_buf), idx| {
-                    let fit =
-                        eval_expr_fit(&individuals[idx].expr, metric, x, y, scratch, pred_buf)?;
+            let mut evaluated =
+                scratch_pool.try_map(unique_misses, pool, GpEvalScratch::new, |scratch, idx| {
+                    let fit = eval_ind_prepared(
+                        &individuals[idx],
+                        metric,
+                        x,
+                        y,
+                        &mut scratch.eval,
+                        &mut scratch.pred_buf,
+                    )?;
                     Ok((idx, fit))
-                },
-            )?;
+                })?;
+
+            if pool.is_some() && cache_open && evaluated.len() > 1 {
+                // Restore original population order so bounded cache insertion is bit-identical across n_jobs.
+                evaluated.sort_unstable_by_key(|&(idx, _)| idx);
+            }
 
             for (idx, f) in evaluated {
                 let ind = &mut self.individuals[idx];
                 ind.fitness = Some(f);
                 fits[idx] = f;
-                let entry_bytes = ind.node_count.saturating_mul(32).saturating_add(8);
-                cache.insert(&ind.expr, f, entry_bytes);
+                if cache_open && ind.node_count <= GP_CACHE_MAX_NODES {
+                    let entry_bytes = ind
+                        .expr
+                        .estimated_heap_bytes()
+                        .saturating_add(std::mem::size_of::<f64>());
+                    cache.insert(&ind.expr, f, entry_bytes);
+                    cache_open = cache.has_room(min_entry_bytes);
+                }
             }
+
+            for (dup_idx, rep_idx) in duplicate_misses {
+                let f = fits[rep_idx];
+                self.individuals[dup_idx].fitness = Some(f);
+                fits[dup_idx] = f;
+            }
+        }
+
+        for idx in cache_hit_indices {
+            self.individuals[idx].fitness = Some(fits[idx]);
         }
 
         self.fit = fits;
@@ -132,16 +272,24 @@ impl GpPopulation {
     }
 }
 
-fn eval_expr_fit(
-    expr: &ExprNode,
-    metric: &FitnessMetric,
+#[inline]
+fn sum_node_counts(individuals: &[GpIndividual]) -> usize {
+    individuals
+        .iter()
+        .fold(0usize, |acc, ind| acc.saturating_add(ind.node_count))
+}
+
+fn eval_ind_prepared(
+    ind: &GpIndividual,
+    metric: &PreparedMetric<'_>,
     x: &Matrix,
     y: &[f64],
     scratch: &mut EvalScratch,
     pred_buf: &mut Vec<f64>,
 ) -> Result<f64> {
-    expr.eval_into(x, scratch, pred_buf)?;
-    Ok(evaluate_fitness(metric, y, pred_buf))
+    ind.check_n_features(x)?;
+    ind.expr
+        .eval_prepared_fitness(x, y, metric, scratch, pred_buf)
 }
 
 #[cfg(test)]
@@ -171,17 +319,29 @@ mod tests {
         let mut par = GpPopulation::new(trees);
         assert_eq!(seq.len(), 3);
         assert!(!seq.is_empty());
+        assert_eq!(seq.individuals().len(), 3);
         assert_eq!(seq.nodes_count, 5);
+        assert_eq!(seq.total_nodes(), 5);
 
         seq.evaluate(&metric, &x, &y, 1).unwrap();
         par.evaluate(&metric, &x, &y, 2).unwrap();
-        assert_eq!(seq.fit, par.fit);
-        assert_eq!(seq.individuals, par.individuals);
+        assert_eq!(seq, par);
         assert!(seq.evaluate(&metric, &x, &y, 0).is_err());
     }
 
     #[test]
-    fn evaluate_cached_reuses_hits_and_elites_and_matches_uncached_bit_exact() {
+    fn total_nodes_saturates_on_overflow() {
+        let mut a = GpIndividual::from_expr(ExprNode::Terminal(0));
+        let mut b = GpIndividual::from_expr(ExprNode::Terminal(1));
+        a.node_count = usize::MAX;
+        b.node_count = 10;
+        let pop = GpPopulation::new(vec![a, b]);
+        assert_eq!(pop.nodes_count, usize::MAX);
+        assert_eq!(pop.total_nodes(), usize::MAX);
+    }
+
+    #[test]
+    fn evaluate_cached_dedups_skips_bloated_and_matches_uncached_bit_exact() {
         let (x, y) = super::super::small_dataset();
         let e_add = ExprNode::Binary {
             op: FunctionOp::Add,
@@ -203,22 +363,33 @@ mod tests {
             left: Box::new(e_mul.clone()),
             right: Box::new(ExprNode::Constant(0.25)),
         };
+        let mut e_bloated = ExprNode::Terminal(0);
+        for _ in 0..40 {
+            e_bloated = ExprNode::Binary {
+                op: FunctionOp::Add,
+                left: Box::new(e_bloated),
+                right: Box::new(ExprNode::Constant(0.0)),
+            };
+        }
+        assert!(e_bloated.node_count() > GP_CACHE_MAX_NODES);
 
         let gen0_inds = vec![
             GpIndividual::from_expr(e_add.clone()),
             GpIndividual::from_expr(e_mul.clone()),
             GpIndividual::from_expr(e_div.clone()),
             GpIndividual::from_expr(e_add.clone()),
+            GpIndividual::from_expr(e_bloated.clone()),
+            GpIndividual::from_expr(e_bloated.clone()),
         ];
 
         let metric = FitnessMetric::from(FitnessKind::Rmse);
-        let pool4 = build_thread_pool(4).unwrap();
+        let pool4 = cached_thread_pool(4).unwrap();
 
         let mut uncached_1t = GpPopulation::new(gen0_inds.clone());
         let mut uncached_4t = GpPopulation::new(gen0_inds.clone());
         uncached_1t.evaluate_with_pool(&metric, &x, &y, None).unwrap();
         uncached_4t
-            .evaluate_with_pool(&metric, &x, &y, pool4.as_ref())
+            .evaluate_with_pool(&metric, &x, &y, pool4.as_deref())
             .unwrap();
 
         let eval_calls_1t = Arc::new(AtomicUsize::new(0));
@@ -227,6 +398,7 @@ mod tests {
             counter_1t.fetch_add(1, Ordering::Relaxed);
             rmse(yt, yp)
         });
+        let prepared_1t = PreparedMetric::prepare(&counting_metric_1t, &y);
 
         let eval_calls_4t = Arc::new(AtomicUsize::new(0));
         let counter_4t = Arc::clone(&eval_calls_4t);
@@ -234,18 +406,82 @@ mod tests {
             counter_4t.fetch_add(1, Ordering::Relaxed);
             rmse(yt, yp)
         });
+        let prepared_4t = PreparedMetric::prepare(&counting_metric_4t, &y);
 
-        let mut cache_1t = BoundedExprCache::<f64>::new(64, 64 * 1024);
-        let mut cache_4t = BoundedExprCache::<f64>::new(64, 64 * 1024);
+        let mut cache_1t =
+            BoundedExprCache::<f64>::new(64, BoundedExprCache::<f64>::DEFAULT_MAX_BYTES);
+        let mut cache_4t =
+            BoundedExprCache::<f64>::new(64, BoundedExprCache::<f64>::DEFAULT_MAX_BYTES);
+        let mut scratch_1t = ScratchPool::<GpEvalScratch>::new();
+        let mut scratch_4t = ScratchPool::<GpEvalScratch>::new();
 
         let mut cached_1t = GpPopulation::new(gen0_inds.clone());
         let mut cached_4t = GpPopulation::new(gen0_inds);
         cached_1t
-            .evaluate_cached(&counting_metric_1t, &x, &y, None, &mut cache_1t)
+            .evaluate_cached(&prepared_1t, &x, &y, None, &mut cache_1t, &mut scratch_1t)
             .unwrap();
         cached_4t
-            .evaluate_cached(&counting_metric_4t, &x, &y, pool4.as_ref(), &mut cache_4t)
+            .evaluate_cached(
+                &prepared_4t,
+                &x,
+                &y,
+                pool4.as_deref(),
+                &mut cache_4t,
+                &mut scratch_4t,
+            )
             .unwrap();
+
+        // Small duplicates (`e_add`) deduplicate once; bloated trees (> GP_CACHE_MAX_NODES) skip hashing -> 5 evals.
+        assert_eq!(eval_calls_1t.load(Ordering::Relaxed), 5);
+        assert_eq!(eval_calls_4t.load(Ordering::Relaxed), 5);
+        // Bloated tree (> GP_CACHE_MAX_NODES) must not be inserted into the cross-generation cache.
+        assert!(cache_1t.get(&e_bloated).is_none());
+        assert!(cache_4t.get(&e_bloated).is_none());
+        assert!(cache_1t.get(&e_add).is_some());
+
+        // Disabled cache (0 capacity, matching small-N fast path) skips intra-gen dedup hashing completely.
+        let calls_before_disabled_1t = eval_calls_1t.load(Ordering::Relaxed);
+        let calls_before_disabled_4t = eval_calls_4t.load(Ordering::Relaxed);
+        let dup_pair = vec![
+            GpIndividual::from_expr(e_add.clone()),
+            GpIndividual::from_expr(e_add),
+        ];
+        let mut disabled_cache = BoundedExprCache::<f64>::new(0, 0);
+        let mut disabled_1t = GpPopulation::new(dup_pair.clone());
+        let mut disabled_4t = GpPopulation::new(dup_pair);
+        disabled_1t
+            .evaluate_cached(
+                &prepared_1t,
+                &x,
+                &y,
+                None,
+                &mut disabled_cache,
+                &mut scratch_1t,
+            )
+            .unwrap();
+        disabled_4t
+            .evaluate_cached(
+                &prepared_4t,
+                &x,
+                &y,
+                pool4.as_deref(),
+                &mut disabled_cache,
+                &mut scratch_4t,
+            )
+            .unwrap();
+        assert_eq!(
+            eval_calls_1t.load(Ordering::Relaxed) - calls_before_disabled_1t,
+            2
+        );
+        assert_eq!(
+            eval_calls_4t.load(Ordering::Relaxed) - calls_before_disabled_4t,
+            2
+        );
+        assert_eq!(
+            disabled_1t.fit[0].to_bits(),
+            disabled_4t.fit[0].to_bits()
+        );
+        assert_eq!(disabled_1t.fit[0].to_bits(), uncached_1t.fit[0].to_bits());
 
         for i in 0..cached_1t.len() {
             let ref_bits = uncached_1t.fit[i].to_bits();
@@ -256,7 +492,7 @@ mod tests {
             assert_eq!(cached_4t.individuals[i].fitness.unwrap().to_bits(), ref_bits);
         }
 
-        // Gen 1: surviving elite (pre-evaluated), two previously cached exprs, and one new expr.
+        // Gen 1: surviving elite, two cached exprs, one novel small expr, and the uncached bloated expr.
         let calls_before_gen1_1t = eval_calls_1t.load(Ordering::Relaxed);
         let calls_before_gen1_4t = eval_calls_4t.load(Ordering::Relaxed);
         let surviving_elite = cached_1t.individuals[0].clone();
@@ -267,6 +503,7 @@ mod tests {
             GpIndividual::from_expr(e_mul),
             GpIndividual::from_expr(e_div),
             GpIndividual::from_expr(e_new),
+            GpIndividual::from_expr(e_bloated),
         ];
 
         let mut gen1_uncached_1t = GpPopulation::new(gen1_inds.clone());
@@ -275,26 +512,33 @@ mod tests {
             .evaluate_with_pool(&metric, &x, &y, None)
             .unwrap();
         gen1_uncached_4t
-            .evaluate_with_pool(&metric, &x, &y, pool4.as_ref())
+            .evaluate_with_pool(&metric, &x, &y, pool4.as_deref())
             .unwrap();
 
         let mut gen1_cached_1t = GpPopulation::new(gen1_inds.clone());
         let mut gen1_cached_4t = GpPopulation::new(gen1_inds);
         gen1_cached_1t
-            .evaluate_cached(&counting_metric_1t, &x, &y, None, &mut cache_1t)
+            .evaluate_cached(&prepared_1t, &x, &y, None, &mut cache_1t, &mut scratch_1t)
             .unwrap();
         gen1_cached_4t
-            .evaluate_cached(&counting_metric_4t, &x, &y, pool4.as_ref(), &mut cache_4t)
+            .evaluate_cached(
+                &prepared_4t,
+                &x,
+                &y,
+                pool4.as_deref(),
+                &mut cache_4t,
+                &mut scratch_4t,
+            )
             .unwrap();
 
-        // Only the single novel expression should have been evaluated in Gen 1.
+        // Only `e_new` and the uncached `e_bloated` should have been evaluated in Gen 1.
         assert_eq!(
             eval_calls_1t.load(Ordering::Relaxed) - calls_before_gen1_1t,
-            1
+            2
         );
         assert_eq!(
             eval_calls_4t.load(Ordering::Relaxed) - calls_before_gen1_4t,
-            1
+            2
         );
 
         for i in 0..gen1_cached_1t.len() {

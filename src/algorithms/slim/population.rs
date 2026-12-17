@@ -1,13 +1,12 @@
-use super::block::{clamp_into, eval_clamped_slice};
+use super::block::eval_clamped_slice;
 use super::config::SlimConfig;
 use super::individual::SlimIndividual;
 use crate::algorithms::common::ScratchPool;
-use crate::diversity::gsgp_pop_div_from_vectors_with_pool;
+use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
 use crate::fitness::PreparedMetric;
 use crate::tree::{EvalScratch, ExprNode};
-use crate::types::{Matrix, Result};
-use std::collections::HashMap;
-use std::sync::Arc;
+use crate::types::{Matrix, Result, CLAMP_MAX, CLAMP_MIN};
+use std::borrow::Cow;
 
 /// Reusable per-worker scratch buffers persisted across SLIM generations via [`ScratchPool`].
 pub(super) struct SlimWorkerScratch {
@@ -141,43 +140,23 @@ impl SlimPopulation {
     }
 
     /// Computes population semantic diversity over clamped aggregated training semantics,
-    /// pointer-deduplicating shared `train_agg` `Arc`s before clamping to avoid redundant
-    /// allocations for elites and copied offspring.
+    /// borrowing shared `train_agg` slices zero-copy and falling back to aggregating blocks
+    /// when `train_agg` is absent.
     pub(super) fn semantic_diversity_with_pool(&self, pool: Option<&rayon::ThreadPool>) -> f64 {
-        let n = self.individuals.len();
-        if n <= 1 {
+        if self.individuals.len() <= 1 {
             return 0.0;
         }
 
-        let mut unique_clamped: Vec<Vec<f64>> = Vec::with_capacity(n);
-        let mut ref_indices: Vec<usize> = Vec::with_capacity(n);
-        let mut seen: HashMap<*const Vec<f64>, usize> = HashMap::with_capacity(n);
-
-        for ind in &self.individuals {
-            if let Some(arc) = ind.train_agg_arc() {
-                let key = Arc::as_ptr(arc);
-                if let Some(&idx) = seen.get(&key) {
-                    ref_indices.push(idx);
-                } else {
-                    let mut clamped = Vec::with_capacity(arc.len());
-                    clamp_into(arc, &mut clamped);
-                    let idx = unique_clamped.len();
-                    seen.insert(key, idx);
-                    unique_clamped.push(clamped);
-                    ref_indices.push(idx);
-                }
-            } else {
-                let idx = unique_clamped.len();
-                unique_clamped.push(ind.aggregated_train_semantics().unwrap_or_default());
-                ref_indices.push(idx);
-            }
-        }
-
-        let refs: Vec<&[f64]> = ref_indices
+        let semantics: Vec<Cow<'_, [f64]>> = self
+            .individuals
             .iter()
-            .map(|&idx| unique_clamped[idx].as_slice())
+            .map(|ind| match ind.train_agg_slice() {
+                Some(slice) => Cow::Borrowed(slice),
+                None => Cow::Owned(ind.aggregated_train_semantics().unwrap_or_default()),
+            })
             .collect();
-        gsgp_pop_div_from_vectors_with_pool(&refs, pool)
+        let refs: Vec<&[f64]> = semantics.iter().map(Cow::as_ref).collect();
+        gsgp_pop_div_from_vectors_clamped_with_pool(&refs, CLAMP_MIN, CLAMP_MAX, pool)
     }
 }
 

@@ -389,19 +389,19 @@ fn push_crossover_children<R: Rng>(
         MAX_OPERATOR_RETRIES,
         rng,
     ) {
-        if let Some((expr1, depth1)) = c1 {
-            offspring.push(GpIndividual::from_expr_with_depth(expr1, depth1));
+        if let Some((expr1, _)) = c1 {
+            offspring.push(GpIndividual::from_expr(expr1));
         }
-        if let Some((expr2, depth2)) = c2 {
-            offspring.push(GpIndividual::from_expr_with_depth(expr2, depth2));
+        if let Some((expr2, _)) = c2 {
+            offspring.push(GpIndividual::from_expr(expr2));
         }
         return;
     }
 
     // Fall back to parents (both satisfy depth <= limit) so crossover cannot infinite-loop.
-    offspring.push(GpIndividual::from_expr_with_depth(p1.expr.clone(), p1.depth));
+    offspring.push(GpIndividual::from_expr(p1.expr.clone()));
     if need_second {
-        offspring.push(GpIndividual::from_expr_with_depth(p2.expr.clone(), p2.depth));
+        offspring.push(GpIndividual::from_expr(p2.expr.clone()));
     }
 }
 
@@ -416,7 +416,7 @@ fn perform_mutation<R: Rng>(
         return GpIndividual::from_expr(mutate_tree_subtree(&parent.expr, init_depth, spec, rng));
     };
 
-    if let Some((candidate, depth)) = mutate_tree_subtree_bounded(
+    if let Some((candidate, _)) = mutate_tree_subtree_bounded(
         &parent.expr,
         parent.node_count,
         init_depth,
@@ -425,10 +425,10 @@ fn perform_mutation<R: Rng>(
         MAX_OPERATOR_RETRIES,
         rng,
     ) {
-        return GpIndividual::from_expr_with_depth(candidate, depth);
+        return GpIndividual::from_expr(candidate);
     }
 
-    GpIndividual::from_expr_with_depth(parent.expr.clone(), parent.depth)
+    GpIndividual::from_expr(parent.expr.clone())
 }
 
 fn population_node_counts(population: &GpPopulation) -> Vec<usize> {

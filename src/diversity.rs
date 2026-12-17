@@ -340,23 +340,12 @@ fn compute_row_block(
     block_sum
 }
 
-/// Semantic population diversity with optional Rayon thread-pool parallelization.
-///
-/// Deduplicates pointer-identical slices, computes direct `(a - b)^2` pairwise Euclidean
-/// distances in cache-tiled 4x2 SIMD blocks with overflow-safe rescaling, and reduces row
-/// blocks in fixed ascending order so parallel and sequential runs are bit-identical.
-///
-/// # Panics
-///
-/// Panics if any two semantic vectors have different lengths.
-#[must_use]
-pub(crate) fn gsgp_pop_div_from_vectors_with_pool(
-    sem_vectors: &[&[f64]],
-    pool: Option<&rayon::ThreadPool>,
-) -> f64 {
+fn dedup_sem_vectors<'a>(
+    sem_vectors: &[&'a [f64]],
+) -> Option<(Vec<&'a [f64]>, Vec<usize>, usize)> {
     let n = sem_vectors.len();
     if n <= 1 {
-        return 0.0;
+        return None;
     }
 
     let dim = sem_vectors[0].len();
@@ -369,11 +358,11 @@ pub(crate) fn gsgp_pop_div_from_vectors_with_pool(
         );
     }
     if dim == 0 {
-        return 0.0;
+        return None;
     }
 
     // Pointer-deduplicate slices in deterministic first-seen order.
-    let mut unique_vecs: Vec<&[f64]> = Vec::with_capacity(n);
+    let mut unique_vecs: Vec<&'a [f64]> = Vec::with_capacity(n);
     let mut weights: Vec<usize> = Vec::with_capacity(n);
     let mut seen: HashMap<(*const f64, usize), usize> = HashMap::with_capacity(n);
     for &v in sem_vectors {
@@ -388,6 +377,16 @@ pub(crate) fn gsgp_pop_div_from_vectors_with_pool(
         }
     }
 
+    Some((unique_vecs, weights, dim))
+}
+
+fn compute_diversity_from_unique(
+    unique_vecs: &[&[f64]],
+    weights: &[usize],
+    n: usize,
+    dim: usize,
+    pool: Option<&rayon::ThreadPool>,
+) -> f64 {
     // Preserve exact IEEE-754 `||v - v|| = NaN` when a duplicated vector contains NaN or Inf.
     for (&v, &w) in unique_vecs.iter().zip(weights.iter()) {
         if w > 1 && v.iter().any(|x| !x.is_finite()) {
@@ -405,18 +404,91 @@ pub(crate) fn gsgp_pop_div_from_vectors_with_pool(
         let block_sums: Vec<f64> = p.install(|| {
             (0..n_blocks)
                 .into_par_iter()
-                .map(|blk| compute_row_block(blk * 4, &unique_vecs, &weights, dim))
+                .map(|blk| compute_row_block(blk * 4, unique_vecs, weights, dim))
                 .collect()
         });
         block_sums.into_iter().sum()
     } else {
         (0..n_blocks)
-            .map(|blk| compute_row_block(blk * 4, &unique_vecs, &weights, dim))
+            .map(|blk| compute_row_block(blk * 4, unique_vecs, weights, dim))
             .sum()
     };
 
     let n_f = n as f64;
     (2.0 * upper_sum) / (n_f * n_f)
+}
+
+/// Semantic population diversity with optional Rayon thread-pool parallelization.
+///
+/// Deduplicates pointer-identical slices, computes direct `(a - b)^2` pairwise Euclidean
+/// distances in cache-tiled 4x2 SIMD blocks with overflow-safe rescaling, and reduces row
+/// blocks in fixed ascending order so parallel and sequential runs are bit-identical.
+///
+/// # Panics
+///
+/// Panics if any two semantic vectors have different lengths.
+#[must_use]
+pub(crate) fn gsgp_pop_div_from_vectors_with_pool(
+    sem_vectors: &[&[f64]],
+    pool: Option<&rayon::ThreadPool>,
+) -> f64 {
+    let Some((unique_vecs, weights, dim)) = dedup_sem_vectors(sem_vectors) else {
+        return 0.0;
+    };
+    compute_diversity_from_unique(&unique_vecs, &weights, sem_vectors.len(), dim, pool)
+}
+
+/// Semantic population diversity with optional Rayon parallelization, lazily clamping any
+/// out-of-range or `±Inf` slices to `[min, max]` after a single pointer-deduplication pass.
+///
+/// Slices whose entries already lie in `[min, max]` are borrowed zero-copy; only unique slices
+/// containing out-of-range values (or `NaN`) are copied and clamped.
+///
+/// # Panics
+///
+/// Panics if `min > max`, either bound is `NaN`, or any two semantic vectors have different
+/// lengths.
+#[must_use]
+pub(crate) fn gsgp_pop_div_from_vectors_clamped_with_pool(
+    sem_vectors: &[&[f64]],
+    min: f64,
+    max: f64,
+    pool: Option<&rayon::ThreadPool>,
+) -> f64 {
+    assert!(
+        min <= max,
+        "clamping bounds require min <= max and non-NaN, got [{min}, {max}]"
+    );
+    let Some((unique_vecs, weights, dim)) = dedup_sem_vectors(sem_vectors) else {
+        return 0.0;
+    };
+
+    let mut clamped_store: Vec<Vec<f64>> = Vec::new();
+    let mut clamped_slots: Vec<Option<usize>> = Vec::new();
+    for (i, &v) in unique_vecs.iter().enumerate() {
+        if !v.iter().all(|x| (min..=max).contains(x)) {
+            if clamped_slots.is_empty() {
+                clamped_slots.resize(unique_vecs.len(), None);
+            }
+            let idx = clamped_store.len();
+            clamped_store.push(v.iter().map(|&x| x.clamp(min, max)).collect());
+            clamped_slots[i] = Some(idx);
+        }
+    }
+
+    if clamped_store.is_empty() {
+        return compute_diversity_from_unique(&unique_vecs, &weights, sem_vectors.len(), dim, pool);
+    }
+
+    let effective_vecs: Vec<&[f64]> = unique_vecs
+        .iter()
+        .zip(&clamped_slots)
+        .map(|(&v, slot)| match *slot {
+            Some(idx) => clamped_store[idx].as_slice(),
+            None => v,
+        })
+        .collect();
+    compute_diversity_from_unique(&effective_vecs, &weights, sem_vectors.len(), dim, pool)
 }
 
 /// Semantic population diversity as average pairwise Euclidean distance:
@@ -576,6 +648,74 @@ mod tests {
         }
         let reference = (2.0 * upper) / ((n as f64) * (n as f64));
         assert!((seq - reference).abs() / reference < 1e-13);
+    }
+
+    #[test]
+    fn gsgp_pop_div_clamped_matches_preclamped_bit_for_bit() {
+        let (min, max) = (-100.0_f64, 100.0_f64);
+        let dim = 29usize;
+        let unique_count = 22usize;
+
+        // Mix strictly in-range slices, out-of-range finite slices, and +/-Inf slices.
+        let raw_unique: Vec<Vec<f64>> = (0..unique_count)
+            .map(|i| {
+                (0..dim)
+                    .map(|k| match (i, k) {
+                        (0, 0) => f64::INFINITY,
+                        (1, 3) => f64::NEG_INFINITY,
+                        (2, _) => ((k as f64) - 10.0) * 50.0,
+                        _ if i % 4 == 0 => ((i * 19 + k * 7) as f64 * 0.13).sin() * 250.0,
+                        _ => ((i * 17 + k * 11) as f64 * 0.09).cos() * 40.0,
+                    })
+                    .collect()
+            })
+            .collect();
+        let preclamped_unique: Vec<Vec<f64>> = raw_unique
+            .iter()
+            .map(|v| v.iter().map(|&x| x.clamp(min, max)).collect())
+            .collect();
+
+        // Duplicate both in-range and +/-Inf pointers to exercise single-pass pointer dedup.
+        let dup_indices = [0usize, 0, 1, 3, 3, 5, 19];
+        let mut raw_refs: Vec<&[f64]> = raw_unique.iter().map(Vec::as_slice).collect();
+        let mut pre_refs: Vec<&[f64]> = preclamped_unique.iter().map(Vec::as_slice).collect();
+        for &idx in &dup_indices {
+            raw_refs.push(raw_unique[idx].as_slice());
+            pre_refs.push(preclamped_unique[idx].as_slice());
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("test rayon pool");
+
+        let clamped_seq = gsgp_pop_div_from_vectors_clamped_with_pool(&raw_refs, min, max, None);
+        let clamped_par =
+            gsgp_pop_div_from_vectors_clamped_with_pool(&raw_refs, min, max, Some(&pool));
+        let pre_seq = gsgp_pop_div_from_vectors_with_pool(&pre_refs, None);
+        let pre_par = gsgp_pop_div_from_vectors_with_pool(&pre_refs, Some(&pool));
+
+        assert!(clamped_seq.is_finite() && clamped_seq > 0.0);
+        assert_eq!(clamped_seq.to_bits(), pre_seq.to_bits());
+        assert_eq!(clamped_par.to_bits(), pre_par.to_bits());
+        assert_eq!(clamped_seq.to_bits(), clamped_par.to_bits());
+
+        // Fast zero-copy path when every vector already lies within [min, max].
+        let fast_clamped =
+            gsgp_pop_div_from_vectors_clamped_with_pool(&pre_refs, min, max, Some(&pool));
+        assert_eq!(fast_clamped.to_bits(), pre_par.to_bits());
+
+        // Clamping finite bounds turns duplicated +Inf into finite `max` (0.0), while NaN stays NaN.
+        let inf_v = [f64::INFINITY, 1.0];
+        let nan_v = [f64::NAN, 1.0];
+        assert_eq!(
+            gsgp_pop_div_from_vectors_clamped_with_pool(&[&inf_v, &inf_v], min, max, None),
+            0.0
+        );
+        assert!(
+            gsgp_pop_div_from_vectors_clamped_with_pool(&[&nan_v, &nan_v], min, max, None)
+                .is_nan()
+        );
     }
 
     #[test]

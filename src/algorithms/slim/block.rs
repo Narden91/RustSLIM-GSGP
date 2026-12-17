@@ -142,40 +142,9 @@ impl SlimBlock {
         scratch: &mut EvalScratch,
         tmp_buf: &mut Vec<f64>,
     ) -> Result<Vec<f64>> {
-        match self {
-            Self::Base(expr) => expr.eval_with_scratch(x, scratch),
-            Self::TwoTreeDelta {
-                tree1,
-                tree2,
-                ms,
-                operator,
-            } => {
-                let mut sig1 = tree1.eval_logistic_with_scratch(x, scratch)?;
-                tree2.eval_logistic_into(x, scratch, tmp_buf)?;
-                combine_two_sigs_lhs_mut(&mut sig1, tmp_buf, *ms, *operator);
-                Ok(sig1)
-            }
-            Self::OneTreeDelta {
-                tree,
-                ms,
-                operator,
-                sigmoid: true,
-            } => {
-                let mut sig = tree.eval_logistic_with_scratch(x, scratch)?;
-                apply_one_sig_delta_in_place(&mut sig, *ms, *operator);
-                Ok(sig)
-            }
-            Self::OneTreeDelta {
-                tree,
-                ms,
-                operator,
-                sigmoid: false,
-            } => {
-                let mut raw = tree.eval_with_scratch(x, scratch)?;
-                apply_one_abs_delta_in_place(&mut raw, *ms, *operator);
-                Ok(raw)
-            }
-        }
+        let mut out = Vec::new();
+        self.eval_into(x, scratch, &mut out, tmp_buf)?;
+        Ok(out)
     }
 
     /// Evaluates this block directly into `out`, reusing `scratch`, `out`, and `tmp_buf`

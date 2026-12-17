@@ -9,7 +9,7 @@ use crate::tree::{EvalScratch, ExprNode};
 use crate::types::{
     FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN,
 };
-use crate::utils::check_matching_samples;
+use crate::utils::{check_matching_samples, check_n_features};
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::Path;
 use std::sync::Arc;
@@ -372,11 +372,6 @@ impl SlimIndividual {
         self.train_agg.as_deref().map(Vec::as_slice)
     }
 
-    #[inline]
-    pub(super) fn train_agg_arc(&self) -> Option<&Arc<Vec<f64>>> {
-        self.train_agg.as_ref()
-    }
-
     /// Returns the aggregated, clamped training semantics if cached.
     #[must_use]
     pub fn aggregated_train_semantics(&self) -> Option<Vec<f64>> {
@@ -426,14 +421,7 @@ impl SlimIndividual {
                 "reconstruct was set to false; predict() is unavailable",
             ));
         };
-        if let Some(expected) = self.n_features {
-            if x.n_cols() != expected {
-                return Err(SlimError::ShapeMismatch {
-                    expected: format!("{expected} features"),
-                    actual: format!("{} features", x.n_cols()),
-                });
-            }
-        }
+        check_n_features(self.n_features, x)?;
         let Some((first, rest)) = blocks.split_first() else {
             return Err(SlimError::InvalidInput(
                 "cannot predict with an empty SLIM individual".into(),
@@ -473,6 +461,9 @@ impl SlimIndividual {
     }
 
     /// Formats the individual's block chain matching `individual.py` and `show_individual`.
+    ///
+    /// Kept for upstream Python `slim_gsgp` parity; [`crate::explain`] provides human-readable
+    /// mathematical and hierarchical tree explanations.
     pub fn get_tree_representation(&self) -> Result<String> {
         let Some(blocks) = &self.blocks else {
             return Err(SlimError::PredictionUnavailable(

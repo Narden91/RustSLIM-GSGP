@@ -7,10 +7,9 @@ use super::operators::{
 use super::tree::{GsgpNode, GsgpStructure, GsgpTree};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, ReportConfig,
-    ScratchPool,
+    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig, ScratchPool,
 };
-use crate::diversity::gsgp_pop_div_from_vectors_with_pool;
+use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
 use crate::fitness::PreparedMetric;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
@@ -19,15 +18,11 @@ use crate::types::{Matrix, Result, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 const RANDOM_CACHE_MAX_ENTRIES: usize = 4_096;
-
-type FxBuildHasher = BuildHasherDefault<FxHasher>;
 
 #[derive(Clone)]
 struct CachedSem {
@@ -866,34 +861,11 @@ fn compute_semantic_diversity(
     population: &[GsgpTree],
     pool: Option<&rayon::ThreadPool>,
 ) -> f64 {
-    let mut clamped_store: Vec<Vec<f64>> = Vec::new();
-    let mut seen: HashMap<*const f64, Option<usize>, FxBuildHasher> =
-        HashMap::with_capacity_and_hasher(population.len(), FxBuildHasher::default());
-    let mut slots: Vec<Option<usize>> = Vec::with_capacity(population.len());
-
-    for ind in population {
-        let slice = ind.train_semantics.as_slice();
-        let slot = *seen.entry(slice.as_ptr()).or_insert_with(|| {
-            if slice.iter().all(|v| (CLAMP_MIN..=CLAMP_MAX).contains(v)) {
-                None
-            } else {
-                let idx = clamped_store.len();
-                clamped_store.push(slice.iter().map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX)).collect());
-                Some(idx)
-            }
-        });
-        slots.push(slot);
-    }
-
     let sem_slices: Vec<&[f64]> = population
         .iter()
-        .zip(&slots)
-        .map(|(ind, slot)| match *slot {
-            Some(idx) => clamped_store[idx].as_slice(),
-            None => ind.train_semantics.as_slice(),
-        })
+        .map(|ind| ind.train_semantics.as_slice())
         .collect();
-    gsgp_pop_div_from_vectors_with_pool(&sem_slices, pool)
+    gsgp_pop_div_from_vectors_clamped_with_pool(&sem_slices, CLAMP_MIN, CLAMP_MAX, pool)
 }
 
 fn log_and_report(

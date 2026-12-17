@@ -1,10 +1,10 @@
-use crate::fs_io::{ensure_parent_dir, MAX_JSON_FILE_BYTES};
+use crate::fs_io::{ensure_parent_dir, read_bounded};
 use crate::types::{LogLevel, Result, SlimError};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 pub use crate::fs_io::write_atomic;
@@ -319,22 +319,7 @@ fn parse_csv_rows(content: &str) -> Result<Vec<Vec<String>>> {
 /// When `experiment_id` is `None`, removes all rows sharing the last row's `run_id`.
 /// Files larger than 256 MiB are rejected with [`SlimError::InvalidInput`].
 pub fn drop_experiment_from_logger(experiment_id: Option<&str>, log_path: &Path) -> Result<()> {
-    let file = File::open(log_path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_JSON_FILE_BYTES {
-        return Err(SlimError::InvalidInput(format!(
-            "log file '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes ({len} bytes)",
-            log_path.display()
-        )));
-    }
-    let mut raw = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.take(MAX_JSON_FILE_BYTES + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_JSON_FILE_BYTES {
-        return Err(SlimError::InvalidInput(format!(
-            "log file '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes",
-            log_path.display()
-        )));
-    }
+    let raw = read_bounded(log_path, "log file")?;
     let content = String::from_utf8(raw)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 

@@ -11,11 +11,11 @@ categories = ["algorithms", "science", "mathematics"]
 exclude = [
     ".agents/",
     ".claude/",
-    ".ignore",
-    ".mcp.json",
     "figures/",
     "graft/",
     "log/",
+    "results/",
+    "scripts/",
     "slim-main/",
     "*.csv",
 ]

@@ -2,22 +2,21 @@
 /target/
 Cargo.lock
 
-# Regenerable Graft codebase index cache
+# Local tooling and generated outputs
 /graft/
-
-# Runtime logs and benchmark outputs
 /log/
+/results/
 *.csv
+.agents/
+.claude/
 
-# Python caches and environments (for reference slim-main)
+# Python caches and local reference copy
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
 *.egg-info/
 slim-main/*
-.claude/
-
 
 # Editors and OS metadata
 .idea/

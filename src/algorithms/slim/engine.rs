@@ -33,6 +33,17 @@ fn cache_entry_bytes(expr: &ExprNode, vec_len: usize) -> usize {
         .saturating_add(expr.estimated_heap_bytes())
 }
 
+/// Read-only per-generation best-individual snapshot passed to [`slim_with_observer`].
+#[derive(Debug, Clone, Copy)]
+pub struct SlimGenerationSnapshot<'a> {
+    /// Generation index (`0` for initialization, `1..=n_iter` for evolution).
+    pub generation: usize,
+    /// Best individual in this generation.
+    pub elite: &'a SlimIndividual,
+    /// Test fitness evaluated for `elite` on this generation, if enabled and available.
+    pub elite_test_fitness: Option<f64>,
+}
+
 /// Immutable per-run context shared across SLIM initialization, evolution, and reporting.
 struct SlimRunContext<'a> {
     x_train: &'a Matrix,
@@ -353,12 +364,16 @@ fn eval_elite_test_fitness(
     }
 }
 
-fn finalize_generation(
+fn finalize_generation<F>(
     ctx: &SlimRunContext<'_>,
     population: &SlimPopulation,
     gen_timing: (usize, f64),
     out: &mut SlimOutputState,
-) -> Result<(Vec<SlimIndividual>, Option<SlimIndividual>)> {
+    on_generation: &mut F,
+) -> Result<(Vec<SlimIndividual>, Option<SlimIndividual>)>
+where
+    F: FnMut(SlimGenerationSnapshot<'_>),
+{
     let (generation, timing) = gen_timing;
     let is_final = generation == ctx.config.n_iter;
     let n_elites = if is_final {
@@ -410,6 +425,16 @@ fn finalize_generation(
         |_| population.semantic_diversity_with_pool(ctx.pool),
         || population.individuals.iter().map(|i| i.nodes_count).collect(),
     )?;
+
+    let best_ref = final_elite
+        .as_ref()
+        .or_else(|| elites.first())
+        .unwrap_or(&population.individuals[best_idx]);
+    on_generation(SlimGenerationSnapshot {
+        generation,
+        elite: best_ref,
+        elite_test_fitness: elite_test_fit,
+    });
 
     Ok((elites, final_elite))
 }
@@ -572,30 +597,25 @@ fn build_run_info(config: &SlimConfig) -> RunInfo {
     }
 }
 
-/// Runs the SLIM-GSGP evolutionary algorithm and returns the best individual from the final generation.
-///
-/// The returned elite carries `n_features = Some(x_train.n_cols())` so subsequent
-/// [`SlimIndividual::predict`] and [`SlimIndividual::evaluate`] calls reject matrices with
-/// mismatched feature counts.
-///
-/// When CSV logging is enabled at [`LogLevel::Diversity`](crate::types::LogLevel::Diversity) or
-/// [`LogLevel::Full`](crate::types::LogLevel::Full), population semantic diversity is computed
-/// over aggregated semantics clamped to `[CLAMP_MIN, CLAMP_MAX]` (`[-1e12, 1e12]`) to prevent
-/// `inf - inf = NaN` distances under multiplicative variants.
-pub fn slim(
+fn slim_inner<F>(
     x_train: &Matrix,
     y_train: &[f64],
     x_test: Option<&Matrix>,
     y_test: Option<&[f64]>,
     config: &SlimConfig,
-) -> Result<SlimIndividual> {
-    config.validate_inputs(x_train, y_train, x_test, y_test)?;
+    record_test: bool,
+    mut on_generation: F,
+) -> Result<SlimIndividual>
+where
+    F: FnMut(SlimGenerationSnapshot<'_>),
+{
+    config.validate(x_train, y_train, x_test, y_test)?;
 
     let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
     let test_elite = test_pair.is_some();
     let eager_x_test = test_pair.and_then(|(xt, _)| (!config.reconstruct).then_some(xt));
     let log_path = active_log_path(config.log_path.as_deref(), config.log_level);
-    let needs_per_gen_test = config.verbose || log_path.is_some();
+    let needs_per_gen_test = config.verbose || log_path.is_some() || record_test;
 
     let pool = cached_thread_pool(config.n_jobs)?;
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
@@ -640,14 +660,19 @@ pub fn slim(
     let (mut population, gen0_timing) =
         initialize_generation_zero(&ctx, &mut evo.scratch_pool, &mut rng)?;
     let (mut elites, mut final_elite) =
-        finalize_generation(&ctx, &population, (0, gen0_timing), &mut out)?;
+        finalize_generation(&ctx, &population, (0, gen0_timing), &mut out, &mut on_generation)?;
 
     for generation in 1..=config.n_iter {
         let (next_pop, gen_timing) =
             evolve_generation(&ctx, &population, elites, &mut evo, &mut rng)?;
         population = next_pop;
-        let (next_elites, maybe_elite) =
-            finalize_generation(&ctx, &population, (generation, gen_timing), &mut out)?;
+        let (next_elites, maybe_elite) = finalize_generation(
+            &ctx,
+            &population,
+            (generation, gen_timing),
+            &mut out,
+            &mut on_generation,
+        )?;
         elites = next_elites;
         if maybe_elite.is_some() {
             final_elite = maybe_elite;
@@ -686,6 +711,63 @@ pub fn slim(
         &config.settings_snapshot(test_elite),
     )?;
     Ok(elite)
+}
+
+/// Runs the SLIM-GSGP evolutionary algorithm and returns the best individual from the final generation.
+///
+/// The returned elite carries `n_features = Some(x_train.n_cols())` so subsequent
+/// [`SlimIndividual::predict`] and [`SlimIndividual::evaluate`] calls reject matrices with
+/// mismatched feature counts.
+///
+/// When CSV logging is enabled at [`LogLevel::Diversity`](crate::types::LogLevel::Diversity) or
+/// [`LogLevel::Full`](crate::types::LogLevel::Full), population semantic diversity is computed
+/// over aggregated semantics clamped to `[CLAMP_MIN, CLAMP_MAX]` (`[-1e12, 1e12]`) to prevent
+/// `inf - inf = NaN` distances under multiplicative variants.
+pub fn slim(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &SlimConfig,
+) -> Result<SlimIndividual> {
+    slim_inner(x_train, y_train, x_test, y_test, config, false, |_| {})
+}
+
+/// Runs SLIM-GSGP and invokes `on_generation` sequentially after each generation `0..=n_iter`.
+///
+/// Produces bit-identical evolution and final elite to [`slim`], including across `n_jobs = 1`
+/// and `n_jobs > 1`. When `record_test` is `true` and test evaluation is active
+/// (`config.test_elite && x_test.is_some() && y_test.is_some()`), evaluates the generation elite's
+/// test fitness on every generation and supplies it in
+/// [`SlimGenerationSnapshot::elite_test_fitness`].
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidConfig`](crate::types::SlimError::InvalidConfig),
+/// [`SlimError::InvalidInput`](crate::types::SlimError::InvalidInput), or
+/// [`SlimError::ShapeMismatch`](crate::types::SlimError::ShapeMismatch) if inputs or `config` fail
+/// validation, or [`SlimError::Io`](crate::types::SlimError::Io) if CSV logging fails.
+pub fn slim_with_observer<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &SlimConfig,
+    record_test: bool,
+    on_generation: F,
+) -> Result<SlimIndividual>
+where
+    F: FnMut(SlimGenerationSnapshot<'_>),
+{
+    slim_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        record_test,
+        on_generation,
+    )
 }
 
 #[cfg(test)]
@@ -963,5 +1045,146 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slim_with_observer_matches_slim_and_parallel_bit_for_bit() {
+        let x_train = Matrix::from_rows(&[
+            vec![1.0, -2.0, 0.5],
+            vec![3.0, 0.25, -1.5],
+            vec![-0.5, 4.0, 2.0],
+            vec![2.25, -1.0, 0.75],
+            vec![-2.0, 1.5, 3.0],
+            vec![0.0, -0.5, -2.5],
+        ])
+        .unwrap();
+        let y_train = [1.5, -2.0, 3.25, 0.5, -1.0, 2.0];
+        let x_test = Matrix::from_rows(&[vec![1.5, -0.5, 1.0], vec![-1.0, 2.5, -0.75]]).unwrap();
+        let y_test = [0.75, -1.25];
+
+        for elitism in [true, false] {
+            let base_cfg = SlimConfig {
+                slim_version: SlimVersion::PlusSig2,
+                pop_size: 16,
+                n_iter: 8,
+                elitism,
+                init_depth: 3,
+                max_depth: Some(12),
+                p_inflate: 0.5,
+                reconstruct: true,
+                test_elite: true,
+                n_jobs: 1,
+                seed: 77,
+                verbose: false,
+                ..SlimConfig::default()
+            };
+
+            let base =
+                slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &base_cfg).unwrap();
+
+            let mut snaps_1t = Vec::new();
+            let obs_1t = slim_with_observer(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &base_cfg,
+                true,
+                |snap| {
+                    snaps_1t.push((
+                        snap.generation,
+                        snap.elite.fitness.unwrap().to_bits(),
+                        snap.elite_test_fitness.map(f64::to_bits),
+                        snap.elite.blocks.clone(),
+                    ));
+                },
+            )
+            .unwrap();
+
+            assert_eq!(snaps_1t.len(), base_cfg.n_iter + 1);
+            let gens: Vec<usize> = snaps_1t.iter().map(|s| s.0).collect();
+            assert_eq!(gens, (0..=base_cfg.n_iter).collect::<Vec<_>>());
+            assert!(snaps_1t.iter().all(|s| s.2.is_some()));
+
+            assert_eq!(
+                obs_1t.fitness.unwrap().to_bits(),
+                base.fitness.unwrap().to_bits(),
+                "elitism={elitism}: observer vs slim train fitness"
+            );
+            assert_eq!(
+                obs_1t.test_fitness.unwrap().to_bits(),
+                base.test_fitness.unwrap().to_bits(),
+                "elitism={elitism}: observer vs slim test fitness"
+            );
+            assert_eq!(obs_1t.blocks, base.blocks, "elitism={elitism}: blocks");
+            assert_eq!(obs_1t.n_features, base.n_features);
+            assert_eq!(
+                obs_1t.aggregated_test_semantics(),
+                base.aggregated_test_semantics()
+            );
+
+            let last = snaps_1t.last().unwrap();
+            assert_eq!(last.1, base.fitness.unwrap().to_bits());
+            assert_eq!(last.2, Some(base.test_fitness.unwrap().to_bits()));
+            assert_eq!(last.3, base.blocks);
+
+            let mut par_cfg = base_cfg.clone();
+            par_cfg.n_jobs = 4;
+            let mut snaps_4t = Vec::new();
+            let obs_4t = slim_with_observer(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &par_cfg,
+                true,
+                |snap| {
+                    snaps_4t.push((
+                        snap.generation,
+                        snap.elite.fitness.unwrap().to_bits(),
+                        snap.elite_test_fitness.map(f64::to_bits),
+                        snap.elite.blocks.clone(),
+                    ));
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                obs_4t.fitness.unwrap().to_bits(),
+                base.fitness.unwrap().to_bits(),
+                "elitism={elitism}: 4t train fitness"
+            );
+            assert_eq!(
+                obs_4t.test_fitness.unwrap().to_bits(),
+                base.test_fitness.unwrap().to_bits(),
+                "elitism={elitism}: 4t test fitness"
+            );
+            assert_eq!(obs_4t.blocks, base.blocks);
+            assert_eq!(
+                snaps_1t, snaps_4t,
+                "elitism={elitism}: 1t vs 4t snapshots"
+            );
+
+            // When record_test is false (and verbose/logging off), per-gen test fitness is skipped.
+            let mut no_test_snaps = Vec::new();
+            let obs_no_test = slim_with_observer(
+                &x_train,
+                &y_train,
+                Some(&x_test),
+                Some(&y_test),
+                &base_cfg,
+                false,
+                |snap| {
+                    no_test_snaps.push((snap.generation, snap.elite_test_fitness));
+                },
+            )
+            .unwrap();
+            assert_eq!(no_test_snaps.len(), base_cfg.n_iter + 1);
+            assert!(no_test_snaps.iter().all(|(_, tf)| tf.is_none()));
+            assert_eq!(
+                obs_no_test.test_fitness.unwrap().to_bits(),
+                base.test_fitness.unwrap().to_bits()
+            );
+        }
     }
 }

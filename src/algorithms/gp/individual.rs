@@ -1,8 +1,8 @@
 use crate::fitness::PreparedMetric;
 use crate::fs_io::{load_json, save_json_atomic};
 use crate::tree::{EvalScratch, ExprNode};
-use crate::types::{FitnessMetric, Matrix, Result, SlimError};
-use crate::utils::check_matching_samples;
+use crate::types::{FitnessMetric, Matrix, Result};
+use crate::utils::{check_matching_samples, check_n_features};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -75,19 +75,6 @@ impl GpIndividual {
         }
     }
 
-    pub(super) fn from_expr_with_depth(expr: ExprNode, depth: usize) -> Self {
-        let (computed_depth, node_count) = expr.depth_and_node_count();
-        debug_assert_eq!(depth, computed_depth);
-        Self {
-            expr,
-            depth,
-            node_count,
-            fitness: None,
-            test_fitness: None,
-            n_features: None,
-        }
-    }
-
     /// Records the expected input feature count to validate on [`Self::predict`].
     #[must_use]
     pub fn with_n_features(mut self, n_features: usize) -> Self {
@@ -96,23 +83,17 @@ impl GpIndividual {
     }
 
     pub(super) fn check_n_features(&self, x: &Matrix) -> Result<()> {
-        if let Some(expected) = self.n_features {
-            if x.n_cols() != expected {
-                return Err(SlimError::ShapeMismatch {
-                    expected: format!("{expected} features"),
-                    actual: format!("{} features", x.n_cols()),
-                });
-            }
-        }
-        Ok(())
+        check_n_features(self.n_features, x)
     }
 
     /// Evaluates the individual's expression tree over feature matrix `x`.
     ///
     /// # Errors
     ///
-    /// Returns [`SlimError::ShapeMismatch`] if [`Self::n_features`] is set and does not match
-    /// `x.n_cols()`, or [`SlimError::InvalidInput`] if a tree terminal index exceeds `x.n_cols()`.
+    /// Returns [`SlimError::ShapeMismatch`](crate::types::SlimError::ShapeMismatch) if
+    /// [`Self::n_features`] is set and does not match `x.n_cols()`, or
+    /// [`SlimError::InvalidInput`](crate::types::SlimError::InvalidInput) if a tree terminal index
+    /// exceeds `x.n_cols()`.
     pub fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
         self.check_n_features(x)?;
         self.expr.eval(x)
@@ -123,9 +104,10 @@ impl GpIndividual {
     ///
     /// # Errors
     ///
-    /// Returns [`SlimError::ShapeMismatch`] if `x.n_rows() != y.len()` or [`Self::n_features`]
-    /// mismatches `x.n_cols()`, or [`SlimError::InvalidInput`] if a tree terminal index is out
-    /// of bounds.
+    /// Returns [`SlimError::ShapeMismatch`](crate::types::SlimError::ShapeMismatch) if
+    /// `x.n_rows() != y.len()` or [`Self::n_features`] mismatches `x.n_cols()`, or
+    /// [`SlimError::InvalidInput`](crate::types::SlimError::InvalidInput) if a tree terminal index
+    /// is out of bounds.
     pub fn evaluate(
         &mut self,
         metric: &FitnessMetric,
@@ -178,8 +160,8 @@ impl GpIndividual {
     ///
     /// # Errors
     ///
-    /// Returns [`SlimError::Serialization`] if JSON encoding fails or [`SlimError::Io`] on
-    /// filesystem errors.
+    /// Returns [`SlimError::Serialization`](crate::types::SlimError::Serialization) if JSON
+    /// encoding fails or [`SlimError::Io`](crate::types::SlimError::Io) on filesystem errors.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         save_json_atomic(path, self)
     }
@@ -188,8 +170,10 @@ impl GpIndividual {
     ///
     /// # Errors
     ///
-    /// Returns [`SlimError::Io`] if reading fails, [`SlimError::InvalidInput`] if the file
-    /// exceeds the maximum permitted JSON size, or [`SlimError::Serialization`] on invalid JSON.
+    /// Returns [`SlimError::Io`](crate::types::SlimError::Io) if reading fails,
+    /// [`SlimError::InvalidInput`](crate::types::SlimError::InvalidInput) if the file exceeds the
+    /// maximum permitted JSON size, or
+    /// [`SlimError::Serialization`](crate::types::SlimError::Serialization) on invalid JSON.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         load_json(path)
     }
@@ -198,7 +182,7 @@ impl GpIndividual {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FitnessKind, FunctionOp};
+    use crate::types::{FitnessKind, FunctionOp, SlimError};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

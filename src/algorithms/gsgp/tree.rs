@@ -9,6 +9,7 @@ use crate::fitness::evaluate_fitness;
 use crate::fs_io::{load_json, opt_f64_serde, save_json_atomic};
 use crate::tree::{EvalScratch, ExprNode};
 use crate::types::{FitnessMetric, Matrix, Result, SlimError};
+use crate::utils::check_n_features;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -300,14 +301,7 @@ impl GsgpTree {
                 "reconstruct was set to false; predict() is unavailable",
             ));
         };
-        if let Some(expected) = self.n_features {
-            if x.n_cols() != expected {
-                return Err(SlimError::ShapeMismatch {
-                    expected: format!("{expected} features"),
-                    actual: format!("{} features", x.n_cols()),
-                });
-            }
-        }
+        check_n_features(self.n_features, x)?;
         predict_dag_with_stats(root, x, scratch).map(|(values, _)| values)
     }
 

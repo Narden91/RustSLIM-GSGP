@@ -156,16 +156,6 @@ impl SlimConfig {
         Ok(())
     }
 
-    pub(super) fn validate_inputs(
-        &self,
-        x_train: &Matrix,
-        y_train: &[f64],
-        x_test: Option<&Matrix>,
-        y_test: Option<&[f64]>,
-    ) -> Result<()> {
-        self.validate(x_train, y_train, x_test, y_test)
-    }
-
     pub(super) fn settings_snapshot(
         &self,
         test_elite: bool,

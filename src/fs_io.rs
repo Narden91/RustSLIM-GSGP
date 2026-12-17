@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum JSON/log file size (256 MiB) permitted when loading files into memory.
-pub(crate) const MAX_JSON_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_JSON_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -73,13 +73,14 @@ pub(crate) fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(
     write_atomic(path, &bytes)
 }
 
-/// Reads and deserializes a JSON document from `path`, enforcing [`MAX_JSON_FILE_BYTES`].
-pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+/// Reads up to [`MAX_JSON_FILE_BYTES`] bytes from `path`, returning [`SlimError::InvalidInput`]
+/// with `label` in the error message if the file exceeds the limit.
+pub(crate) fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_JSON_FILE_BYTES {
         return Err(SlimError::InvalidInput(format!(
-            "JSON file '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes ({len} bytes)",
+            "{label} '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes ({len} bytes)",
             path.display()
         )));
     }
@@ -87,10 +88,16 @@ pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     file.take(MAX_JSON_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_JSON_FILE_BYTES {
         return Err(SlimError::InvalidInput(format!(
-            "JSON file '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes",
+            "{label} '{}' exceeds maximum allowed size of {MAX_JSON_FILE_BYTES} bytes",
             path.display()
         )));
     }
+    Ok(bytes)
+}
+
+/// Reads and deserializes a JSON document from `path`, enforcing [`MAX_JSON_FILE_BYTES`].
+pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = read_bounded(path, "JSON file")?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

@@ -69,6 +69,19 @@ pub fn check_matching_samples(x: &Matrix, y: &[f64]) -> Result<()> {
     Ok(())
 }
 
+/// Checks that feature matrix `x` has `expected` columns when a feature count is recorded.
+pub(crate) fn check_n_features(expected: Option<usize>, x: &Matrix) -> Result<()> {
+    if let Some(expected) = expected {
+        if x.n_cols() != expected {
+            return Err(SlimError::ShapeMismatch {
+                expected: format!("{expected} features"),
+                actual: format!("{} features", x.n_cols()),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Splits feature matrix `x` and targets `y` into `(x_train, x_test, y_train, y_test)`.
 pub fn train_test_split(
     x: &Matrix,

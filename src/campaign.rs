@@ -1,24 +1,16 @@
-//! Multiprocessing and threaded campaign execution engine, resumable run ledger,
-//! and single-run pipeline for continuous regression and binary classification.
+//! Multiprocessing and threaded batch runner, resumable attempt ledger, and single-run executor
+//! for continuous regression and binary classification.
 //!
-//! Orchestrates reproducible evolutionary experiments across SLIM-GSGP, Standard GSGP,
-//! and Standard GP with:
-//! - Deterministic CSV header auto-detection and raw [`Dataset`] caching in [`DatasetCache`]
-//!   reused across runs inside persistent workers.
-//! - Shared atomic train/test split preparation ([`SplitStrategy::Stratified`] or
-//!   [`SplitStrategy::Random`]) pre-generated sequentially before parallel dispatch.
-//! - Strictly zero-leakage preprocessing (optional training-only
-//!   [`StandardScaler`], optional binary minority-as-`1`
-//!   encoding, and optional training-only
-//!   [`fit_resample_smote`]).
-//! - Configurable output verbosity via [`OutputProfile`](crate::run_config::OutputProfile)
-//!   (`minimal`, `standard`, `full`) with dataset-sharded run folders, compact JSON artifacts,
-//!   strided significant-digit `per_gen.csv`, lightweight `predictions.csv`, model reload-parity
-//!   verification, and a flat campaign-root `results.csv` summary table.
-//! - Persistent OS child-process worker pools (`ExecutionMode::Multiprocess`) with recursion
-//!   protection, bounded `stderr` draining, hard per-run timeouts, crash/OOM classification,
-//!   automatic worker respawn, configurable retries, throttled manifest checkpoints, and
-//!   bit-exact [`ExecutionMode::Threads`] execution.
+//! Loads CSV or comma-delimited text datasets with automatic header detection, caches raw
+//! [`Dataset`] tables inside persistent workers, and creates shared verified train/test splits
+//! ([`SplitStrategy::Stratified`] or [`SplitStrategy::Random`]) before parallel dispatch.
+//! Optional preprocessing ([`StandardScaler`], minority-as-`1` label encoding, and
+//! [`fit_resample_smote`]) fits only on training data. Output verbosity is governed by
+//! [`OutputProfile`](crate::run_config::OutputProfile) (`minimal`, `standard`, `full`), writing
+//! a flat campaign-root `results.csv` summary table alongside optional sharded per-run artifacts.
+//! [`ExecutionMode::Multiprocess`] runs persistent single-threaded child workers with bounded
+//! `stderr` capture, timeouts, crash classification, and automatic respawn;
+//! [`ExecutionMode::Threads`] runs the same jobs in a Rayon pool with bit-exact results.
 
 use crate::algorithms::gp::{gp_with_observer, GpIndividual};
 use crate::algorithms::gsgp::{gsgp_with_observer, GsgpTree};

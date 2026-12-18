@@ -1,16 +1,12 @@
-//! Declarative JSON configuration for single evolutionary runs and multi-experiment campaigns.
+//! Validated JSON configuration schemas for single runs and multi-experiment campaigns.
 //!
-//! Provides strictly validated (`#[serde(deny_unknown_fields)]`) schemas for both continuous
-//! regression and binary classification across SLIM-GSGP, Standard GSGP, and Standard GP:
-//! - [`RunKey`]: canonical 12-field run identifier with deterministic 31-bit `model_seed`
-//!   derivation, SHA-256 `config_hash`, and Windows-safe `run_id`.
-//! - [`SingleRunConfig`]: ergonomic self-contained JSON config for one SLIM-GSGP, GSGP, or GP run,
-//!   with tagged [`AlgorithmConfig`], [`PreprocessingConfig`], [`OutputConfig`], and validated
-//!   converters into [`SlimConfig`], [`GsgpConfig`], and [`GpConfig`].
-//! - [`CampaignConfig`]: multi-experiment campaign grid specification with cross-experiment
-//!   deduplication (`expand_runs`) and conflict detection via [`SingleRunConfig::execution_params_hash`].
-//! - [`ConfigDocument`]: unified loader that detects and strictly parses either a single-run or
-//!   campaign JSON document.
+//! All config structs use `#[serde(deny_unknown_fields)]` and support both continuous regression
+//! and binary classification across SLIM-GSGP, Standard GSGP, and Standard GP. [`RunKey`] defines
+//! the canonical 12-field identifier and derives a deterministic 31-bit `model_seed` via SHA-256.
+//! [`SingleRunConfig`] holds one self-contained job with tagged [`AlgorithmConfig`],
+//! [`PreprocessingConfig`], and [`OutputConfig`]; [`CampaignConfig`] expands parameter grids with
+//! cross-experiment deduplication; [`ConfigDocument`] loads either document type from a file or
+//! JSON string.
 
 use crate::algorithms::gp::GpConfig;
 use crate::algorithms::gsgp::{GsgpConfig, GsgpMutator};

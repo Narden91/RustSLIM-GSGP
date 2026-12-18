@@ -1,5 +1,6 @@
-//! **RustSlimGSGP** (`slim_gsgp`) — Rust implementation of Standard GP, Standard GSGP,
-//! and SLIM-GSGP (Semantic Learning algorithm based on Inflate and deflate Mutation).
+//! **RustSlimGSGP** (`slim_gsgp`): pure-Rust Standard GP, Standard GSGP, and SLIM-GSGP
+//! (Semantic Learning algorithm based on Inflate and deflate Mutation) for regression and
+//! binary classification.
 //!
 //! # Quick Start
 //!
@@ -62,6 +63,21 @@
 //! # Ok::<(), slim_gsgp::SlimError>(())
 //! ```
 //!
+//! # Config-Driven Runs
+//!
+//! Load and execute a single-run or multi-experiment JSON config file (see `configs/` and
+//! `docs/configuration.md`):
+//!
+//! ```rust,no_run
+//! use slim_gsgp::{run_from_config_file, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let output = run_from_config_file("configs/regression_slim.json")?;
+//!     println!("{output:?}");
+//!     Ok(())
+//! }
+//! ```
+//!
 //! # Features
 //!
 //! - `datasets` (enabled by default): bundles 16 regression and binary classification benchmarks
@@ -70,9 +86,9 @@
 /// Evolutionary algorithms: Standard GP, Standard GSGP, and SLIM-GSGP.
 pub mod algorithms;
 pub mod campaign;
-/// Regression and binary classification metrics, zero-leakage preprocessing, SHA-256 hashing, and run validation.
+/// Splits, preprocessing, binary and regression metrics, SHA-256 hashing, and run checks.
 pub mod classification;
-/// Delimited numeric dataset parsing and bundled regression benchmarks.
+/// Delimited numeric dataset parsing and bundled regression and classification benchmarks.
 pub mod datasets;
 /// Population structural and semantic diversity metrics.
 pub mod diversity;
@@ -80,7 +96,7 @@ pub mod diversity;
 pub mod experiment;
 /// Human-readable formulas, hierarchical trees, and per-block ablation for SLIM and GP.
 pub mod explain;
-/// Scalar regression fitness metrics and residual helpers.
+/// Regression and binary classification fitness metrics and residual helpers.
 pub mod fitness;
 pub(crate) mod fs_io;
 /// Protected arithmetic operators, clamping, and logistic activation.

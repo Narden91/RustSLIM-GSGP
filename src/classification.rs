@@ -1,5 +1,5 @@
-//! Binary classification metrics, zero-leakage preprocessing, SHA-256 hashing,
-//! Section 9 run validity checks, and fast raw feature occurrence counters.
+//! Binary classification and regression metrics, train-only preprocessing, deterministic
+//! splits, SHA-256 hashing, run validity checks, and raw feature occurrence counters.
 
 use crate::algorithms::gp::GpIndividual;
 use crate::algorithms::slim::{SlimBlock, SlimIndividual};

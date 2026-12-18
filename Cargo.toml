@@ -11,7 +11,7 @@ categories = ["algorithms", "science", "mathematics"]
 exclude = [
     ".agents/",
     ".claude/",
-    "docs/",
+    "docs/report/",
     "figures/",
     "graft/",
     "log/",

@@ -1,11 +1,8 @@
 # RustSlimGSGP
 
-`RustSlimGSGP` (crate `slim_gsgp`) is a pure-Rust implementation of Standard Genetic Programming (GP), Standard Geometric Semantic Genetic Programming (GSGP), and all six variants of SLIM-GSGP (`SLIM+SIG2`, `SLIM*SIG2`, `SLIM+SIG1`, `SLIM*SIG1`, `SLIM+ABS`, `SLIM*ABS`), modeled on DALabNOVA's [`slim_gsgp`](https://github.com/DALabNOVA/slim).
+`RustSlimGSGP` (crate `slim_gsgp`) implements Standard Genetic Programming (GP), Standard Geometric Semantic Genetic Programming (GSGP), and all six variants of SLIM-GSGP (`SLIM+SIG2`, `SLIM*SIG2`, `SLIM+SIG1`, `SLIM*SIG1`, `SLIM+ABS`, `SLIM*ABS`) in pure Rust. The core algorithms follow DALabNOVA's [`slim_gsgp`](https://github.com/DALabNOVA/slim) and target Rust `1.80+` (edition 2021) with five dependencies (`rand`, `rand_chacha`, `rayon`, `serde`, `serde_json`).
 
-- **Fast and compact**: 17.6x to 327.5x faster than Python `slim_gsgp` (`0.1.10`) on 1 thread and up to 1,048x faster on 4 threads, with 35x to 92x lower single-process peak RAM (`6.7`–`19.6 MB` vs `617`–`680 MB`).
-- **Deterministic and exact**: `f64` evaluation agrees with Python `float64` within `8.9e-16` (11 of 14 checks bit-exact); multi-threaded runs match single-threaded runs bit-for-bit.
-- **Interpretable and reproducible**: built-in SLIM/GP expression simplification, hierarchical tree views, exact leave-one-block-out (LOO) ablation, Genotype and Phenotype Search Trajectory Networks (STNs), and structured experiment bundles (`ExperimentDir`).
-- **Minimal dependencies**: targets Rust `1.80+` (edition 2021) with five crates (`rand`, `rand_chacha`, `rayon`, `serde`, `serde_json`).
+On 1 thread, `slim_gsgp` runs 17.6x to 327.5x faster than Python `slim_gsgp 0.1.10` and up to 1,048x faster on 4 threads, using 6.7 to 19.6 MB of peak RAM instead of 617 to 680 MB. Fixed-tree `f64` evaluations match Python `float64` within `8.9e-16` (11 of 14 checks bit-exact), and multi-threaded runs match single-threaded runs bit-for-bit. Beyond regression, the crate supports binary classification (`SigmoidRmse`, `BalancedSigmoidRmse`, stratified splits, train-only scaling and SMOTE, ROC AUC, average precision, balanced accuracy, MCC), JSON config files, OS multiprocessing campaigns, model simplification with exact leave-one-block-out ablation, and Search Trajectory Networks (STNs).
 
 ## Quick start
 
@@ -13,21 +10,38 @@ Add `slim_gsgp` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-slim_gsgp = { path = "path/to/slimGSGP" }
+slim_gsgp = { path = "path/to/RustSLIM-GSGP" }
 
 # Omit the 16 bundled benchmark datasets (3.39 MB):
-# slim_gsgp = { path = "path/to/slimGSGP", default-features = false }
+# slim_gsgp = { path = "path/to/RustSLIM-GSGP", default-features = false }
 ```
 
-### Evolve, explain, and save an experiment bundle
+### Option 1: run from a JSON config file
+
+Starter configs sit in `configs/` and run directly against the bundled files in `data/`:
+
+```rust
+use slim_gsgp::{run_from_config_file, Result};
+
+fn main() -> Result<()> {
+    let output = run_from_config_file("configs/regression_slim.json")?;
+    println!("{output:?}");
+    Ok(())
+}
+```
+
+Or run the same file from the `slim_campaign` binary:
+
+```sh
+cargo run --release --bin slim_campaign -- run --config configs/regression_slim.json
+cargo run --release --bin slim_campaign -- run --config configs/classification_sweep.json
+```
+
+### Option 2: call an algorithm directly in Rust
 
 ```rust
 use slim_gsgp::datasets::load_concrete_strength;
-use slim_gsgp::{
-    explain_slim_on_data, format_slim_tree, slim_with_trajectory, train_test_split, ExperimentDir,
-    ExperimentManifest, FitnessKind, FitnessMetric, FormatOptions, LocationMode, MetricsSummary,
-    Result, SlimConfig, StnBuilder,
-};
+use slim_gsgp::{format_slim_tree, rmse, slim, train_test_split, FormatOptions, Result, SlimConfig};
 
 fn main() -> Result<()> {
     let data = load_concrete_strength()?;
@@ -43,56 +57,44 @@ fn main() -> Result<()> {
         ..SlimConfig::default()
     };
 
-    let (elite, traj) = slim_with_trajectory(
-        &x_tr, &y_tr, Some(&x_te), Some(&y_te), &cfg, "SLIM+SIG2", "seed74",
-    )?;
-    let names = ["Cement", "Slag", "FlyAsh", "Water", "Superplast", "CoarseAgg", "FineAgg", "Age"];
-    let opts = FormatOptions { feature_names: Some(&names), ..FormatOptions::default() };
-    println!("{}", format_slim_tree(&elite, &opts)?);
-
-    let metric = FitnessMetric::Builtin(FitnessKind::Rmse);
-    let train_exp = explain_slim_on_data(&elite, &x_tr, &y_tr, &metric, true, &opts)?;
-    let test_exp = explain_slim_on_data(&elite, &x_te, &y_te, &metric, true, &opts)?;
-
-    let mut stn_builder = StnBuilder::new(LocationMode::Genotype);
-    stn_builder.add_trajectory(&traj)?;
-    let stn = stn_builder.build()?;
-
-    let exp = ExperimentDir::create("results/concrete_run")?;
-    let mut manifest = ExperimentManifest::new("concrete_run", "Concrete strength, seed 74");
-    let model = exp.save_slim_model("concrete_slim", &elite, Some(&train_exp), Some(&test_exp), &opts)?;
-    exp.register_model(&mut manifest.artifacts, &model);
-    let graph = exp.save_stn("concrete_genotype_stn", &stn)?;
-    exp.register_stn(&mut manifest.artifacts, &graph);
-    let runs = [traj];
-    let summary = MetricsSummary::from_trajectories(&runs, "rmse", None, None)?;
-    let curve = exp.save_trajectories_csv("concrete", &runs)?;
-    let (json, csv) = exp.save_metrics_summary("concrete", &summary)?;
-    for path in [curve, json, csv] {
-        manifest.artifacts.metrics.push(exp.relative_path(&path));
-    }
-    exp.save_manifest(&manifest)?;
+    let elite = slim(&x_tr, &y_tr, Some(&x_te), Some(&y_te), &cfg)?;
+    let preds = elite.predict(&x_te)?;
+    println!("Test RMSE: {:.4}", rmse(&y_te, &preds));
+    println!("{}", format_slim_tree(&elite, &FormatOptions::default())?);
     Ok(())
 }
 ```
 
-Standard GP (`gp`, `GpConfig`), Standard GSGP (`gsgp`, `GsgpConfig`), custom fitness metrics (`FitnessMetric::custom` for binary classification), portable JSON model save/load (`save_to_file` / `load_from_file`), and external CSV loading (`datasets::load_csv_file`) follow the same API. See `examples/` for runnable demos.
+Standard GP (`gp`, `GpConfig`), Standard GSGP (`gsgp`, `GsgpConfig`), per-generation observers (`slim_with_observer`, `gp_with_observer`, `gsgp_with_observer`), binary classification objectives (`FitnessMetric::balanced_sigmoid_rmse`, `FitnessMetric::sigmoid_rmse`), portable JSON model save/load, and CSV parsing (`datasets::load_csv_file`) follow the same pattern. See `examples/` for runnable Rust demos.
 
-## Experiment bundles and manuscript figures
+## Config files and multiprocessing
 
-`ExperimentDir` saves every run artifact into one consistent directory layout:
+`slim_campaign` runs single jobs and multi-experiment parameter grids in parallel across persistent single-threaded OS worker processes (with a bit-exact Rayon thread fallback). It pre-builds shared train/test splits, deduplicates identical runs across experiments, logs every attempt in `attempts.jsonl`, writes a flat `results.csv` summary table, and resumes interrupted campaigns safely.
+
+Output volume is controlled by three presets in `"output"`:
+
+| Profile | Written files | Notes |
+| --- | --- | --- |
+| `minimal` | `results.csv`, `manifest.json`, `attempts.jsonl`, `splits/` | No `runs/` folder; lightest footprint |
+| `standard` | Root files + `runs/<dataset>/<run_id>/{result.json, predictions.csv}` | Default for general use |
+| `full` | Standard + `per_gen.csv`, compact `model.json`, reload check | Full provenance and convergence curves |
+
+See [docs/configuration.md](docs/configuration.md) for the full JSON schema, preprocessing options, output toggles, and CLI flags.
+
+## Experiment bundles and figures
+
+For explainability studies and Search Trajectory Networks, `ExperimentDir` writes one directory per study:
 
 ```text
 results/<experiment_name>/
-├── manifest.json                 # Experiment metadata, dataset baselines, and artifact paths
-├── metrics/                      # Headered summary CSV/JSON, per-run STN CSV, and convergence CSV
-├── models/                       # Portable model JSON, readable tree report, DOT, and ablation JSON
-├── stn/                          # Genotype/Phenotype STN JSON and Graphviz DOT
-└── plots/                        # Publication PDF/PNG figures and draft captions.md
+├── manifest.json   # Study metadata, dataset baselines, and artifact paths
+├── metrics/        # Summary CSV/JSON, per-run STN CSV, and convergence CSV
+├── models/         # Model JSON, readable tree report, DOT, and ablation JSON
+├── stn/            # Genotype/Phenotype STN JSON and Graphviz DOT
+└── plots/          # PDF/PNG figures and captions.md
 ```
 
-Choose a separate output directory for each study. A repeat run replaces files with the same names.
-Run the study, inspect its scores, then generate figures with `matplotlib`, `numpy`, and `scipy`.
+Run the bundled study example and plot its outputs with `matplotlib`, `numpy`, and `scipy`:
 
 ```sh
 cargo run --release --example experiment -- --out results/slim_study
@@ -100,31 +102,7 @@ cargo run --release --example experiment -- --summary --out results/slim_study
 python scripts/plot_experiment.py results/slim_study --palette A --venue a4
 ```
 
-`--summary` reads only the manifest and listed summary files. A dash means the run has no test score.
-Use `metrics/*_summary.csv` for one row per run and `metrics/*_convergence.csv` for one row per generation.
-The exporter streams convergence rows to a temporary file and replaces the previous CSV after a successful write.
-
-Read the same results from Rust with `ExperimentDir::open`.
-
-```rust
-use slim_gsgp::{ExperimentDir, Result};
-
-fn main() -> Result<()> {
-    let (dir, manifest) = ExperimentDir::open("results/slim_study")?;
-    for name in manifest.summary_names() {
-        let summary = dir.load_metrics_summary(name)?;
-        println!("{name} | {} | {} runs", summary.metric_name, summary.runs.len());
-    }
-    Ok(())
-}
-```
-
-The plot script reads only files listed in `manifest.json`. Without a manifest, each plot input must have a unique match.
-Use the dataset key as a filename prefix, such as `heating_convergence.csv` for `heating`.
-Each group must identify runs by unique seed. Convergence plots require test scores on every row or none.
-The paired network figure requires two groups, shared seeds and test scores. The script skips it for single-group studies.
-
-`scripts/plot_experiment.py` supports four colorblind-tested palettes (`--palette A|B|C|D`), standard venue column widths (`--venue a4|nature|cell|elsevier|ieee|plos|springer`), Type 42 vector PDF and 600 dpi PNG output, and writes `plots/captions.md` alongside the figures.
+`scripts/plot_experiment.py` supports four colorblind-tested palettes (`--palette A|B|C|D`), standard journal column widths (`--venue a4|nature|cell|elsevier|ieee|plos|springer`), Type 42 vector PDF and 600 dpi PNG output, and writes `plots/captions.md`. Use `ExperimentDir::open` to read saved summaries back in Rust.
 
 ![Decomposed SLIM+SIG2 block structure, cumulative RMSE vs mean baseline, and exact leave-one-block-out test ablation on ConcreteStrength](figures/fig4_slim_explainability.png)
 
@@ -166,46 +144,54 @@ The paired network figure requires two groups, shared seeds and test scores. The
 
 ## Implementation notes
 
-- **Modular, non-cyclic architecture**: core types, math kernels, fitness, diversity, selection, expression trees, algorithms (`gp`, `gsgp`, `slim`), explainability (`explain`), trajectory networks (`stn`), and experiment bundles (`experiment`) form a strictly lower-triangular dependency graph.
-- **Stack-safe and SIMD-accelerated**: iterative RPN tiled tree evaluation (`TILE = 256`), runtime AVX2+FMA `sigmoid` and SSE4.1 `mae_int` on `x86_64`, `Arc`-shared SLIM blocks and GSGP DAGs, iterative `Drop`/serialization, and atomic JSON/CSV persistence with a 256 MiB read limit.
-- **Upstream fixes over Python `slim_gsgp 0.1.10`**: symmetric `[-1e12, 1e12]` clamping, exact `pop_size` in `InitializerKind::Full`, raw evaluation in 1-tree GSGP `predict`, closed top bin in `niche_entropy`, bounded GP depth-retry cap, constant-target `r2_score = 1.0`, exact GSGP mutation node/depth counts, and side-effect-free immutable config structs.
+Trees evaluate iteratively in reverse Polish notation over 256-element tiles so deep models never blow the call stack. On `x86_64`, runtime CPU detection enables AVX2+FMA kernels for `sigmoid`, `SigmoidRmse`, and `BalancedSigmoidRmse`, plus SSE4.1 for `mae_int`. SLIM additive deflate updates semantics in `O(N)` time with periodic exact refolds and magnitude guards, while `Weak`-keyed per-block and per-DAG caches keep per-generation elite test evaluation fast on deep SLIM and GSGP models. All file writes go through atomic temp-file renames, and `serde_json`'s `float_roundtrip` feature keeps serialized `f64` weights bit-exact across reloads.
 
-## Library layout
+Compared to Python `slim_gsgp 0.1.10`, this crate also fixes symmetric `[-1e12, 1e12]` clamping, exact `pop_size` in `InitializerKind::Full`, raw evaluation in 1-tree GSGP `predict`, closed top bins in `niche_entropy`, a bounded GP depth-retry cap, constant-target `r2_score = 1.0`, exact GSGP mutation node/depth counts, and immutable config structs.
+
+## Repository layout
 
 ```text
+configs/                # Self-contained JSON configs for regression, classification, and sweeps
+docs/
+└── configuration.md    # JSON schema, output profiles, and slim_campaign CLI guide
 src/
-├── lib.rs              # Crate exports and module layout
+├── lib.rs              # Crate root exports
 ├── types.rs            # Matrix, Dataset, SlimError, enums, clamp constants
-├── functions.rs        # Protected division, clamping, scalar and AVX2+FMA sigmoid
-├── fitness.rs          # RMSE, MSE, MAE, MAE-int, R2, and custom metric dispatch
+├── functions.rs        # Protected arithmetic, clamping, scalar and AVX2+FMA sigmoid
+├── fitness.rs          # RMSE, MSE, MAE, MAE-int, R2, SigmoidRmse, BalancedSigmoidRmse
+├── classification.rs   # Splits, StandardScaler, SMOTE, binary/regression metrics, SHA-256
+├── run_config.rs       # Validated JSON single-run and campaign config schemas
+├── campaign.rs         # Multiprocessing and threaded batch runner, manifest, results.csv
+├── bin/slim_campaign.rs # Command-line runner for JSON configs
 ├── diversity.rs        # Rosca niche entropy and K-tiled SIMD semantic diversity
 ├── selection.rs        # Tournament, distinct-parent, and NaN-safe elite selection
 ├── utils.rs            # Train/test split, input validation, cached Rayon pools
-├── fs_io.rs            # Atomic file writes and bounded JSON/file readers
+├── fs_io.rs            # Atomic file writes and bounded BOM-safe JSON readers
 ├── logger.rs           # Buffered CSV generation logs and verbose reporting
 ├── tree/               # Iterative RPN ExprNode, initializers, operators, serde
 ├── datasets/           # Delimited numeric parser and 16 bundled benchmarks
 ├── algorithms/         # Shared cache/scratch pool plus GP, GSGP, and SLIM engines
 ├── explain/            # Simplifier, infix/LaTeX/tree/DOT formatters, LOO ablation
 ├── stn/                # Trajectory capture, Genotype/Phenotype STN graph, JSON/DOT
-└── experiment.rs       # Structured ExperimentDir bundles (manifest, CSV/JSON, models)
+└── experiment.rs       # ExperimentDir bundles (manifest, CSV/JSON, models, STNs)
 scripts/
-└── plot_experiment.py  # Self-contained manuscript-style figure generator
+└── plot_experiment.py  # Manuscript-style figure generator
 ```
 
 ## Tests and examples
 
 ```sh
-# Unit, integration, parity, and doc tests (233 with datasets; 227 without)
+# Full test suite (296 tests with datasets; 290 without)
 cargo test --all-features
 cargo test --no-default-features
 
-# Examples and benchmarks
+# Examples, benchmarks, and config CLI
 cargo run --release --example slim
 cargo run --release --example gp
 cargo run --release --example gsgp
 cargo run --release --example experiment -- --out results/slim_study
 cargo run --release --example benchmark
+cargo run --release --bin slim_campaign -- inspect-config --config configs/regression_sweep.json
 ```
 
 ## License and citations

@@ -1,0 +1,49 @@
+{
+  "campaign_name": "classification_sweep",
+  "description": "Light binary classification sweep writing results.csv, manifest.json, and attempts.jsonl",
+  "task": "binary_classification",
+  "data_dir": "./data",
+  "output_dir": "./results/classification_sweep",
+  "preprocessing": {
+    "scale_features": true,
+    "encode_minority_as_one": true
+  },
+  "execution": {
+    "mode": "multiprocess",
+    "workers": 4,
+    "resume": true
+  },
+  "defaults": {
+    "pop_size": 100,
+    "n_iter": 300,
+    "tournament_size": 4,
+    "default_p_inflate": 0.7,
+    "default_slim_max_depth": 10,
+    "allow_shallow_max_depth": true
+  },
+  "output": {
+    "profile": "minimal",
+    "write_summary_csv": true
+  },
+  "experiments": [
+    {
+      "id": "slim_balanced",
+      "description": "SLIM+SIG2 and SLIM*SIG2 with balanced sigmoid RMSE",
+      "datasets": ["breast_cancer"],
+      "method": "slim",
+      "slim_variants": ["SLIM+SIG2", "SLIM*SIG2"],
+      "objectives": ["balanced_sigmoid_rmse"],
+      "sigmas": [1.0],
+      "split_seeds": [42, 43, 44]
+    },
+    {
+      "id": "gsgp_balanced",
+      "description": "Standard GSGP with balanced sigmoid RMSE",
+      "datasets": ["breast_cancer"],
+      "method": "gsgp",
+      "objectives": ["balanced_sigmoid_rmse"],
+      "sigmas": [1.0],
+      "split_seeds": [42, 43, 44]
+    }
+  ]
+}

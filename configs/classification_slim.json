@@ -1,0 +1,25 @@
+{
+  "task": "binary_classification",
+  "dataset": "breast_cancer",
+  "data_dir": "./data",
+  "output_dir": "./results/classification_slim",
+  "objective": "balanced_sigmoid_rmse",
+  "sigma": 1.0,
+  "pop_size": 100,
+  "n_iter": 300,
+  "tournament_size": 4,
+  "algorithm": {
+    "type": "slim",
+    "version": "SLIM+SIG2",
+    "max_depth": 10,
+    "allow_shallow_max_depth": true,
+    "p_inflate": 0.7
+  },
+  "preprocessing": {
+    "scale_features": true,
+    "encode_minority_as_one": true
+  },
+  "output": {
+    "profile": "standard"
+  }
+}

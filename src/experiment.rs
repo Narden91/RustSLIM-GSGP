@@ -10,13 +10,16 @@
 
 use crate::algorithms::slim::SlimIndividual;
 use crate::explain::{format_slim_tree, to_slim_dot, FormatOptions, SlimExplanation};
-use crate::fs_io::{push_csv_escaped, save_json_atomic, write_atomic};
+use crate::fs_io::{
+    load_json, push_csv_escaped, save_json_atomic, write_atomic, write_atomic_with,
+};
 use crate::stn::{classify_transition, RunTrajectory, StnGraph, TransitionKind};
 use crate::types::{Result, SlimError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Schema version recorded in [`ExperimentManifest::schema_version`].
@@ -76,6 +79,14 @@ pub struct ExperimentManifest {
 }
 
 impl ExperimentManifest {
+    /// Lists summary names in manifest order for use with ExperimentDir::load_metrics_summary.
+    pub fn summary_names(&self) -> impl Iterator<Item = &str> {
+        self.artifacts
+            .metrics
+            .iter()
+            .filter_map(|path| path.strip_prefix("metrics/")?.strip_suffix("_summary.json"))
+    }
+
     /// Creates an empty [`ExperimentManifest`] stamped with [`EXPERIMENT_SCHEMA_VERSION`].
     #[must_use]
     pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
@@ -273,6 +284,53 @@ impl ExperimentDir {
         fs::create_dir_all(dir.stn_dir())?;
         fs::create_dir_all(dir.plots_dir())?;
         Ok(dir)
+    }
+
+    /// Reads an existing bundle without creating any directories.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable manifest or unsupported schema.
+    pub fn open(root: impl AsRef<Path>) -> Result<(Self, ExperimentManifest)> {
+        let dir = Self {
+            root: root.as_ref().to_owned(),
+        };
+        let manifest: ExperimentManifest = load_json(&dir.root.join("manifest.json"))?;
+        if manifest.schema_version != EXPERIMENT_SCHEMA_VERSION {
+            return Err(SlimError::InvalidInput(format!(
+                "unsupported experiment schema {}",
+                manifest.schema_version
+            )));
+        }
+        Ok((dir, manifest))
+    }
+
+    /// Reads one summary by its artifact name.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid name or unreadable summary.
+    pub fn load_metrics_summary(&self, name: &str) -> Result<MetricsSummary> {
+        validate_artifact_name(name)?;
+        load_json(&self.metrics_dir().join(format!("{name}_summary.json")))
+    }
+
+    /// Records the files returned by save_slim_model.
+    pub fn register_model(&self, index: &mut ArtifactIndex, model: &SavedModelPaths) {
+        let paths = [&model.model_json, &model.tree_txt, &model.tree_dot]
+            .into_iter()
+            .chain(&model.explain_train_json)
+            .chain(&model.explain_test_json);
+        index
+            .models
+            .extend(paths.map(|path| self.relative_path(path)));
+    }
+
+    /// Records the graph and per-run table returned by save_stn.
+    pub fn register_stn(&self, index: &mut ArtifactIndex, stn: &SavedStnPaths) {
+        index.stn.extend([
+            self.relative_path(&stn.graph_json),
+            self.relative_path(&stn.graph_dot),
+        ]);
+        index.metrics.push(self.relative_path(&stn.runs_csv));
     }
 
     /// Returns the root path of this experiment directory.
@@ -517,63 +575,80 @@ impl ExperimentDir {
     ) -> Result<PathBuf> {
         validate_artifact_name(name)?;
 
-        let total_rows: usize = trajectories
-            .iter()
-            .fold(0usize, |acc, t| acc.saturating_add(t.total_generations));
-        let mut csv = String::with_capacity(96 + total_rows.saturating_mul(80));
-        csv.push_str(
-            "group,run_label,seed,generation,train_fitness,test_fitness,size,nodes_count,depth\n",
-        );
-
-        for traj in trajectories {
-            if traj.events.is_empty() {
-                return Err(SlimError::InvalidInput(format!(
-                    "trajectory '{}' must contain at least one event",
-                    traj.run_label
-                )));
-            }
-            if traj.total_generations == 0 {
-                return Err(SlimError::InvalidInput(format!(
-                    "trajectory '{}' must have total_generations >= 1",
-                    traj.run_label
-                )));
-            }
-            for (idx, ev) in traj.events.iter().enumerate() {
-                if ev.hold_len == 0 {
-                    return Err(SlimError::InvalidInput(format!(
-                        "trajectory '{}' event {idx} has hold_len = 0; expected >= 1",
-                        traj.run_label
-                    )));
-                }
-                if idx > 0 && ev.first_gen < traj.events[idx - 1].first_gen {
-                    return Err(SlimError::InvalidInput(format!(
-                        "trajectory '{}' events must have non-decreasing first_gen",
-                        traj.run_label
-                    )));
-                }
-            }
-
-            let mut ev_idx = 0usize;
-            for gen in 0..traj.total_generations {
-                while ev_idx + 1 < traj.events.len() && traj.events[ev_idx + 1].first_gen <= gen {
-                    ev_idx += 1;
-                }
-                let ev = &traj.events[ev_idx];
-                push_csv_escaped(&mut csv, &traj.group);
-                csv.push(',');
-                push_csv_escaped(&mut csv, &traj.run_label);
-                let _ = write!(csv, ",{},{},", traj.seed, gen);
-                write_csv_f64(&mut csv, ev.train_fitness);
-                csv.push(',');
-                write_csv_opt_f64(&mut csv, ev.test_fitness);
-                let _ = writeln!(csv, ",{},{},{}", ev.size, ev.nodes_count, ev.depth);
-            }
-        }
-
         let path = self.metrics_dir().join(format!("{name}_convergence.csv"));
-        write_atomic(&path, csv.as_bytes())?;
+        write_atomic_with(&path, |file| {
+            let mut out = BufWriter::new(file);
+            writeln!(
+                out,
+                "group,run_label,seed,generation,train_fitness,test_fitness,size,nodes_count,depth"
+            )?;
+            for traj in trajectories {
+                validate_trajectory(traj)?;
+                write_trajectory(&mut out, traj)?;
+            }
+            out.flush()?;
+            Ok(())
+        })?;
         Ok(path)
     }
+}
+
+fn validate_trajectory(traj: &RunTrajectory) -> Result<()> {
+    if traj.events.is_empty() {
+        return Err(SlimError::InvalidInput(format!(
+            "trajectory '{}' must contain at least one event",
+            traj.run_label
+        )));
+    }
+    if traj.total_generations == 0 {
+        return Err(SlimError::InvalidInput(format!(
+            "trajectory '{}' must have total_generations >= 1",
+            traj.run_label
+        )));
+    }
+    for (idx, ev) in traj.events.iter().enumerate() {
+        if ev.hold_len == 0 {
+            return Err(SlimError::InvalidInput(format!(
+                "trajectory '{}' event {idx} has hold_len = 0; expected >= 1",
+                traj.run_label
+            )));
+        }
+        if idx > 0 && ev.first_gen < traj.events[idx - 1].first_gen {
+            return Err(SlimError::InvalidInput(format!(
+                "trajectory '{}' events must have non-decreasing first_gen",
+                traj.run_label
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn write_trajectory(out: &mut impl std::io::Write, traj: &RunTrajectory) -> Result<()> {
+    let mut prefix = String::new();
+    push_csv_escaped(&mut prefix, &traj.group);
+    prefix.push(',');
+    push_csv_escaped(&mut prefix, &traj.run_label);
+    let mut suffix = String::new();
+    let mut generation = 0;
+    for (idx, ev) in traj.events.iter().enumerate() {
+        let end = traj
+            .events
+            .get(idx + 1)
+            .map_or(traj.total_generations, |next| {
+                next.first_gen.min(traj.total_generations)
+            });
+        suffix.clear();
+        write_csv_f64(&mut suffix, ev.train_fitness);
+        suffix.push(',');
+        write_csv_opt_f64(&mut suffix, ev.test_fitness);
+        let _ = writeln!(suffix, ",{},{},{}", ev.size, ev.nodes_count, ev.depth);
+        while generation < end {
+            write!(out, "{prefix},{},{generation},{suffix}", traj.seed)?;
+            generation += 1;
+        }
+    }
+    Ok(())
 }
 
 fn validate_artifact_name(name: &str) -> Result<()> {

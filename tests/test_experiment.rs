@@ -203,6 +203,10 @@ fn save_slim_model_writes_all_five_artifacts_and_roundtrips() {
     assert!(paths.model_json.is_file());
     assert!(paths.tree_txt.is_file());
     assert!(paths.tree_dot.is_file());
+    let mut index = slim_gsgp::ArtifactIndex::default();
+    exp.register_model(&mut index, &paths);
+    assert_eq!(index.models.len(), 5);
+    assert_eq!(index.models[0], exp.relative_path(&paths.model_json));
     let train_json_path = paths.explain_train_json.as_ref().unwrap();
     let test_json_path = paths.explain_test_json.as_ref().unwrap();
     assert!(train_json_path.is_file());
@@ -396,6 +400,16 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
     assert_eq!(c_run2_last[3], "3");
     assert_eq!(c_run2_last[5], "");
 
+    let mut invalid = trajectories.clone();
+    invalid[1].events[0].hold_len = 0;
+    assert!(exp.save_trajectories_csv("study", &invalid).is_err());
+    assert_eq!(fs::read_to_string(&conv_csv).unwrap(), conv_text);
+    assert!(fs::read_dir(exp.metrics_dir()).unwrap().all(|entry| !entry
+        .unwrap()
+        .path()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+
     let mut manifest = ExperimentManifest::new("unit_bundle", "Synthetic experiment bundle test");
     manifest.datasets.insert(
         "synthetic".to_string(),
@@ -412,10 +426,8 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
             config: BTreeMap::from([("n_iter".to_string(), json!(5))]),
         },
     );
-    manifest
-        .artifacts
-        .stn
-        .push(exp.relative_path(&stn_paths.graph_json));
+    exp.register_stn(&mut manifest.artifacts, &stn_paths);
+    assert_eq!(manifest.artifacts.metrics, ["metrics/study_stn_runs.csv"]);
     manifest
         .artifacts
         .metrics
@@ -425,12 +437,25 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
         .metrics
         .push(exp.relative_path(&summary_json));
 
-    let manifest_path = exp.save_manifest(&manifest).unwrap();
-    let loaded_manifest: ExperimentManifest =
-        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    exp.save_manifest(&manifest).unwrap();
+    let (reader, loaded_manifest) = ExperimentDir::open(tmp.path()).unwrap();
+    assert_eq!(
+        loaded_manifest.summary_names().collect::<Vec<_>>(),
+        ["study"]
+    );
+    assert_eq!(reader.load_metrics_summary("study").unwrap(), summary);
+    assert!(reader.load_metrics_summary("../study").is_err());
+    let mut unsupported = manifest.clone();
+    unsupported.schema_version += 1;
+    exp.save_manifest(&unsupported).unwrap();
+    assert!(ExperimentDir::open(tmp.path()).is_err());
+
     assert_eq!(loaded_manifest.schema_version, EXPERIMENT_SCHEMA_VERSION);
     assert_eq!(loaded_manifest, manifest);
-    assert_eq!(loaded_manifest.artifacts.stn, vec!["stn/study_stn.json"]);
+    assert_eq!(
+        loaded_manifest.artifacts.stn,
+        ["stn/study_stn.json", "stn/study_stn.dot"]
+    );
 }
 
 #[test]

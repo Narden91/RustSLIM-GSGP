@@ -223,38 +223,52 @@ def _nudge_positions(values: list[float], min_gap: float, lo: float, hi: float) 
     return out
 
 
-def _resolve_artifact(exp_dir: Path, rel_paths: Sequence[str], subdir: str, pattern: str) -> Path | None:
-    for rel in rel_paths:
-        p = exp_dir / rel.replace("\\", "/")
-        if p.is_file() and p.match(pattern):
-            return p
-    sub = exp_dir / subdir
-    matches = sorted(sub.glob(pattern)) if sub.is_dir() else []
-    return matches[0] if matches else None
+def _resolve_artifact(
+    root: Path, artifacts: dict[str, list[str]] | None, subdir: str, suffix: str,
+) -> Path | None:
+    if artifacts is None:
+        matches = [p for p in (root / subdir).glob(f"*{suffix}") if p.is_file()]
+    else:
+        matches = [root / rel.replace("\\", "/") for rel in artifacts.get(subdir, []) if rel.endswith(suffix)]
+    if len(matches) > 1:
+        raise ValueError(f"Multiple {subdir} files match *{suffix}. List one per plot in manifest.json.")
+    if not matches:
+        return None
+    path = matches[0]
+    if not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
+        raise ValueError(f"Missing file or path outside experiment directory: {path}")
+    return path
 
 
-def _match_dataset_meta(datasets: dict[str, Any], stem: str, preferred: str) -> dict[str, Any]:
-    low = stem.lower()
-    for key, val in datasets.items():
-        if low.startswith(key.lower()) or key.lower() in low:
-            return val
-    return datasets.get(preferred, next(iter(datasets.values()), {}))
+def _match_dataset_meta(datasets: dict[str, Any], path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+    stem = path.stem.lower()
+    keys = [key for key in datasets if stem == key.lower() or stem.startswith(key.lower() + "_")]
+    if keys:
+        return datasets[max(keys, key=len)]
+    return {}
 
 
 def load_experiment_bundle(exp_dir: Path) -> dict[str, Any]:
-    """Auto-detect manifest, explanation JSONs, STN JSON, and convergence CSV."""
+    """Use only listed files when a manifest exists. Older folders require unique matches."""
     mpath = exp_dir / "manifest.json"
     manifest: dict[str, Any] = json.loads(mpath.read_text(encoding="utf-8")) if mpath.is_file() else {}
-    ds, art = manifest.get("datasets", {}), manifest.get("artifacts", {})
-    exp_test = _resolve_artifact(exp_dir, art.get("models", []), "models", "*_explain_test.json")
-    exp_train = _resolve_artifact(exp_dir, art.get("models", []), "models", "*_explain_train.json")
-    stn_path = _resolve_artifact(exp_dir, art.get("stn", []), "stn", "*_stn.json") or _resolve_artifact(exp_dir, art.get("stn", []), "stn", "*.json")
-    conv_path = _resolve_artifact(exp_dir, art.get("metrics", []), "metrics", "*_convergence.csv")
+    if manifest.get("schema_version", 1) != 1:
+        raise ValueError("Unsupported experiment schema version")
+    ds = manifest.get("datasets", {})
+    art = manifest.get("artifacts", {}) if mpath.is_file() else None
+    exp_test = _resolve_artifact(exp_dir, art, "models", "_explain_test.json")
+    exp_train = _resolve_artifact(exp_dir, art, "models", "_explain_train.json") if exp_test else None
+    if exp_train and exp_test and exp_train.name.removesuffix("_explain_train.json") != exp_test.name.removesuffix("_explain_test.json"):
+        raise ValueError("Training and test explanations refer to different models")
+    stn_path = _resolve_artifact(exp_dir, art, "stn", ".json")
+    conv_path = _resolve_artifact(exp_dir, art, "metrics", "_convergence.csv")
     return {
         "manifest": manifest, "explain_test_path": exp_test, "explain_train_path": exp_train,
-        "explain_meta": _match_dataset_meta(ds, exp_test.stem, "concrete") if exp_test else {},
-        "stn_path": stn_path, "stn_meta": _match_dataset_meta(ds, stn_path.stem, "heating") if stn_path else {},
-        "conv_path": conv_path, "conv_meta": _match_dataset_meta(ds, conv_path.stem, "heating") if conv_path else {},
+        "explain_meta": _match_dataset_meta(ds, exp_test),
+        "stn_path": stn_path, "stn_meta": _match_dataset_meta(ds, stn_path),
+        "conv_path": conv_path, "conv_meta": _match_dataset_meta(ds, conv_path),
     }
 
 
@@ -338,7 +352,7 @@ def plot_explainability(
                             ("max_depth", f"max_depth = {cfg.get('max_depth')}")] if k in cfg]
     final_s = f"Final {final_test:.2f} vs {mean_test:.2f}{usfx} mean baseline" if mean_test is not None else f"Final {final_test:.2f}{usfx}"
     subtitle = (
-        f"{display_ds} ({meta.get('split', '70/30')}, n_train = {n_train}, n_test = {n_test}) · {', '.join(cfg_bits)}\n"
+        f"{display_ds} ({meta.get('split', 'unknown')}, n_train = {n_train}, n_test = {n_test}) · {', '.join(cfg_bits)}\n"
         f"{final_s}"
     )
 
@@ -449,7 +463,7 @@ def plot_explainability(
         handles.append(Patch(facecolor=colors[3], edgecolor="#222222", lw=0.55, hatch="///", label=f"Δ{mlbl} ≤ 0: removal lowers/keeps test {mlbl}"))
     ax_b2.legend(handles=handles, loc="upper right", frameon=True, facecolor="white", edgecolor=RULE, framealpha=0.95)
 
-    return fig, {"title": title, "dataset": display_ds, "unit": unit, "split": meta.get("split", "70/30"), "n_train": n_train, "n_test": n_test,
+    return fig, {"title": title, "dataset": display_ds, "unit": unit, "split": meta.get("split", "unknown"), "n_train": n_train, "n_test": n_test,
                  "version": ver_lbl, "n_blocks": comp["n_blocks"], "n_delta": n_delta, "total_nodes": comp["total_nodes"], "depth": comp["depth"],
                  "final_test": final_test, "final_train": final_train, "mean_test": mean_test, "loo_min": lo_loo, "loo_max": hi_loo, "n_pos": n_pos}
 
@@ -465,19 +479,27 @@ def plot_genotype_stn(
     """Render 2-panel Genotype STN and 3 paired per-seed comparison subplots."""
     colors, metrics = palette(palette_key), graph["metrics"]
     per_run = metrics["per_run"]
-    groups = list(dict.fromkeys(r["group"] for r in per_run))
-    g0, g1 = groups[0], groups[1] if len(groups) > 1 else groups[0]
+    by_grp: dict[str, dict[int, dict[str, Any]]] = {}
+    for run in per_run:
+        group, seed = run["group"], int(run["seed"])
+        runs = by_grp.setdefault(group, {})
+        if seed in runs:
+            raise ValueError(f"Duplicate STN run for group {group!r}, seed {seed}")
+        if run.get("final_test_fitness") is None:
+            raise ValueError(f"Missing STN test fitness for group {group!r}, seed {seed}")
+        runs[seed] = run
+    if len(by_grp) != 2:
+        raise ValueError("The paired STN figure requires exactly two groups")
+    g0, g1 = by_grp
     short0, short1 = short_group_label(g0), short_group_label(g1)
-
-    by_grp: dict[str, dict[int, dict[str, Any]]] = {g: {} for g in groups}
-    for r in per_run:
-        by_grp[r["group"]][int(r["seed"])] = r
-    seeds = sorted(set(by_grp[g0]).intersection(by_grp[g1])) if len(groups) > 1 else sorted(by_grp[g0])
+    seeds = sorted(set(by_grp[g0]).intersection(by_grp[g1]))
+    if not seeds:
+        raise ValueError("The STN groups have no shared seeds")
 
     def _arrs(grp: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         runs = [by_grp[grp][s] for s in seeds]
         defl = [100.0 * r["transitions"]["deflate"] / max(sum(r["transitions"].values()), 1) for r in runs]
-        tst = [r["final_test_fitness"] if r.get("final_test_fitness") is not None else r["final_train_fitness"] for r in runs]
+        tst = [r["final_test_fitness"] for r in runs]
         return np.array(defl, float), np.array([r["final_size"] for r in runs], float), np.array(tst, float)
 
     defl0, sz0, tst0 = _arrs(g0)
@@ -491,20 +513,18 @@ def plot_genotype_stn(
     cfg = meta.get("config", {})
     max_depth = cfg.get("max_depth", None)
     n_sh_post_start = sum(1 for n in graph["nodes"] if n["is_shared"] and not n["is_start"])
-    if len(groups) > 1 and med_d0 > 0 and med_d1 < med_d0 * 0.7:
+    if med_d0 > 0 and med_d1 < med_d0 * 0.7:
         subj = short1
         merge_clause = "trajectories never merge after gen 0" if n_sh_post_start == 0 else f"{n_sh_post_start} shared post-start nodes"
         title = f"{subj} cuts elite deflations ({med_d1:.1f}% vs {med_d0:.1f}%); {merge_clause}"
-    elif len(groups) > 1:
-        title = f"With max_depth = {max_depth}, {short1} vs {short0}: median size {med_s1:.0f} vs {med_s0:.0f} blocks, test RMSE {med_t1:.2f} vs {med_t0:.2f}"
     else:
-        title = f"With max_depth = {max_depth}, {short0}: median size {med_s0:.0f} blocks and test RMSE {med_t0:.2f}"
+        title = f"With max_depth = {max_depth}, {short1} vs {short0}: median size {med_s1:.0f} vs {med_s0:.0f} blocks, test RMSE {med_t1:.2f} vs {med_t0:.2f}"
 
     display_ds, unit = str(meta.get("display_name") or meta.get("dataset") or "Dataset"), str(meta.get("unit", ""))
     train_base, test_base = meta.get("train_mean_train_rmse"), meta.get("train_mean_test_rmse")
     run_bits = [lbl for k, lbl in [("pop_size", f"pop = {cfg.get('pop_size')}"), ("n_iter", f"n_iter = {cfg.get('n_iter')}"),
                                    ("ms_upper", f"ms ∈ [0, {cfg.get('ms_upper', 0):g}]")] if k in cfg] + [f"max_depth = {max_depth}"]
-    subtitle = f"{display_ds} ({meta.get('split', '70/30')}, n_train = {meta.get('n_train', '?')}, n_test = {meta.get('n_test', '?')}) · n = {len(seeds)} paired seeds · {', '.join(run_bits)}"
+    subtitle = f"{display_ds} ({meta.get('split', 'unknown')}, n_train = {meta.get('n_train', '?')}, n_test = {meta.get('n_test', '?')}) · n = {len(seeds)} paired seeds · {', '.join(run_bits)}"
 
     fig = plt.figure(figsize=figsize(venue, column, aspect=0.81), constrained_layout=False)
     _fig_header(fig, title, subtitle)
@@ -571,7 +591,7 @@ def plot_genotype_stn(
     for grp, slbl, arr, col, q_pick, tx, ty in [
         (g0, short0, sz0, colors[0], 0.50, max(18.0, min(x_max * 0.39, med_s0 + x_max * 0.22)), b_y - (y_max - y_min) * 0.14),
         (g1, short1, sz1, colors[3], 0.72, min(x_max * 0.80, max(x_max * 0.60, med_s1 + x_max * 0.11)), b_y - (y_max - y_min) * 0.20),
-    ][:len(groups)]:
+    ]:
         pts = [coords[n["id"]] for n in nodes if n["is_end"] and grp in n.get("groups", [])]
         if pts:
             target = min(pts, key=lambda pt: abs(pt[0] - float(np.quantile(arr, q_pick))))
@@ -617,7 +637,7 @@ def plot_genotype_stn(
         ax.set_xticks([0, 1])
         ax.set_xticklabels([] if idx < 2 else [f"{short0}\n(n = {len(v0)})", f"{short1}\n(n = {len(v1)})"], fontsize=6.1)
 
-    return fig, {"title": title, "dataset": display_ds, "unit": unit, "split": meta.get("split", "70/30"), "n_train": meta.get("n_train"), "n_test": meta.get("n_test"),
+    return fig, {"title": title, "dataset": display_ds, "unit": unit, "split": meta.get("split", "unknown"), "n_train": meta.get("n_train"), "n_test": meta.get("n_test"),
                  "n_paired": len(seeds), "groups": [short0, short1], "n_nodes": metrics["n_nodes"], "n_edges": metrics["n_edges"], "n_shared": metrics["n_shared"],
                  "n_shared_starts": n_sh_start, "train_base": train_base, "test_base": test_base,
                  "deflate": (med_d0, med_d1, stat_d, p_d, len(np.unique(np.abs(defl1 - defl0))) < len(defl0)),
@@ -632,15 +652,24 @@ def plot_genotype_stn(
 
 def load_convergence_csv(path: Path) -> dict[str, dict[int, list[tuple[int, float, float | None, float]]]]:
     data: dict[str, dict[int, list[tuple[int, float, float | None, float]]]] = {}
+    labels: dict[tuple[str, int], str] = {}
     with path.open("r", encoding="utf-8", newline="") as fh:
         for row in csv.DictReader(fh):
+            key = row["group"], int(row["seed"])
+            label = row.get("run_label", "")
+            if labels.setdefault(key, label) != label:
+                raise ValueError(f"Multiple run labels for group and seed {key}")
             raw_ts = row.get("test_fitness", "").strip()
-            data.setdefault(row["group"], {}).setdefault(int(row["seed"]), []).append(
+            data.setdefault(key[0], {}).setdefault(key[1], []).append(
                 (int(row["generation"]), float(row["train_fitness"]), float(raw_ts) if raw_ts else None, float(row["size"]))
             )
-    for smap in data.values():
-        for rows in smap.values():
+    if not data:
+        raise ValueError(f"No convergence rows in {path}")
+    for group, smap in data.items():
+        for seed, rows in smap.items():
             rows.sort(key=lambda t: t[0])
+            if any(a[0] == b[0] for a, b in zip(rows, rows[1:])):
+                raise ValueError(f"Duplicate generation for group {group!r}, seed {seed}")
     return data
 
 
@@ -650,7 +679,10 @@ def plot_convergence(
     """Render 2-panel convergence figure (Held-out Test RMSE and Model Size vs generation)."""
     colors, strokes = palette(palette_key), line_colors(palette_key)
     data = load_convergence_csv(conv_path)
-    has_test = any(t[2] is not None for grp in data.values() for rows in grp.values() for t in rows)
+    coverage = {t[2] is not None for grp in data.values() for rows in grp.values() for t in rows}
+    if len(coverage) > 1:
+        raise ValueError("Incomplete test fitness. Supply test scores for every row or plot training scores only.")
+    has_test = True in coverage
     fit_label, fit_short = ("Held-out Test RMSE", "test RMSE") if has_test else ("Train RMSE", "train RMSE")
 
     series, max_gen = [], 0
@@ -661,7 +693,7 @@ def plot_convergence(
         fit_mat, sz_mat = np.full((len(smap), len(gens)), np.nan), np.full((len(smap), len(gens)), np.nan)
         for si, (_, rows) in enumerate(sorted(smap.items())):
             for g, tr, ts, sz in rows:
-                fit_mat[si, g_idx[g]], sz_mat[si, g_idx[g]] = (ts if (has_test and ts is not None) else tr), sz
+                fit_mat[si, g_idx[g]], sz_mat[si, g_idx[g]] = (ts if has_test else tr), sz
         ci = [0, 3, 4, 1][gi % 4]
         series.append({"group": grp, "short": short_group_label(grp), "n_seeds": len(smap), "gens": np.asarray(gens, float),
                        "fit": fit_mat, "size": sz_mat, "fill": colors[ci], "stroke": darken(colors[ci], 0.82) if ci == 3 else strokes[ci], "ls": ["-", "--", "-.", ":"][gi % 4]})
@@ -680,7 +712,7 @@ def plot_convergence(
         title = f"{series[0]['short']} reduces {fit_short} from {np.nanmedian(series[0]['fit'][:, 0]):.2f} to {np.nanmedian(series[0]['fit'][:, -1]):.2f} over {max_gen} generations ({np.nanmedian(series[0]['size'][:, -1]):.0f} blocks)"
 
     n_str = str(series[0]["n_seeds"]) if len({s["n_seeds"] for s in series}) == 1 else "/".join(str(s["n_seeds"]) for s in series)
-    subtitle = f"{display_ds} ({meta.get('split', '70/30')}, n = {n_str} seeds per group, 0–{max_gen} generations) · Bold = median (solid vs dashed), band = IQR (25th–75th), faint = individual seeds"
+    subtitle = f"{display_ds} ({meta.get('split', 'unknown')}, n = {n_str} seeds per group, 0–{max_gen} generations) · Bold = median (solid vs dashed), band = IQR (25th–75th), faint = individual seeds"
 
     fig = plt.figure(figsize=figsize(venue, column, aspect=0.45), constrained_layout=False)
     _fig_header(fig, title, subtitle, y_title=0.975, y_sub=0.905, fs_t=8.4, fs_s=6.0)
@@ -836,12 +868,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if bundle["stn_path"] is not None:
         graph = json.loads(bundle["stn_path"].read_text(encoding="utf-8"))
-        fig, info = plot_genotype_stn(graph, bundle["stn_meta"], args.palette, args.venue, args.column)
-        files = save_figure(fig, plots_dir / "genotype_stn", args.formats, args.dpi)
-        if args.manuscript_dir is not None:
-            files.extend(save_figure(fig, args.manuscript_dir / "fig5_genotype_stn", args.formats, args.dpi))
-        plt.close(fig)
-        records.append({"kind": "genotype_stn", "heading": "Genotype STN (`genotype_stn`)", "info": info, "files": files})
+        runs = graph["metrics"]["per_run"]
+        if len({run["group"] for run in runs}) != 2:
+            print("Skipped paired STN figure. It requires exactly two groups.")
+        else:
+            fig, info = plot_genotype_stn(graph, bundle["stn_meta"], args.palette, args.venue, args.column)
+            files = save_figure(fig, plots_dir / "genotype_stn", args.formats, args.dpi)
+            if args.manuscript_dir is not None:
+                files.extend(save_figure(fig, args.manuscript_dir / "fig5_genotype_stn", args.formats, args.dpi))
+            plt.close(fig)
+            records.append({"kind": "genotype_stn", "heading": "Genotype STN (`genotype_stn`)", "info": info, "files": files})
 
     if bundle["conv_path"] is not None:
         fig, info = plot_convergence(bundle["conv_path"], bundle["conv_meta"], args.palette, args.venue, args.column)
@@ -884,4 +920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc

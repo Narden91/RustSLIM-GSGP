@@ -25,7 +25,8 @@ slim_gsgp = { path = "path/to/slimGSGP" }
 use slim_gsgp::datasets::load_concrete_strength;
 use slim_gsgp::{
     explain_slim_on_data, format_slim_tree, slim_with_trajectory, train_test_split, ExperimentDir,
-    FitnessKind, FitnessMetric, FormatOptions, LocationMode, Result, SlimConfig, StnBuilder,
+    ExperimentManifest, FitnessKind, FitnessMetric, FormatOptions, LocationMode, MetricsSummary,
+    Result, SlimConfig, StnBuilder,
 };
 
 fn main() -> Result<()> {
@@ -58,9 +59,19 @@ fn main() -> Result<()> {
     let stn = stn_builder.build()?;
 
     let exp = ExperimentDir::create("results/concrete_run")?;
-    exp.save_slim_model("concrete_slim", &elite, Some(&train_exp), Some(&test_exp), &opts)?;
-    exp.save_stn("concrete_genotype_stn", &stn)?;
-    exp.save_trajectories_csv("concrete", &[traj])?;
+    let mut manifest = ExperimentManifest::new("concrete_run", "Concrete strength, seed 74");
+    let model = exp.save_slim_model("concrete_slim", &elite, Some(&train_exp), Some(&test_exp), &opts)?;
+    exp.register_model(&mut manifest.artifacts, &model);
+    let graph = exp.save_stn("concrete_genotype_stn", &stn)?;
+    exp.register_stn(&mut manifest.artifacts, &graph);
+    let runs = [traj];
+    let summary = MetricsSummary::from_trajectories(&runs, "rmse", None, None)?;
+    let curve = exp.save_trajectories_csv("concrete", &runs)?;
+    let (json, csv) = exp.save_metrics_summary("concrete", &summary)?;
+    for path in [curve, json, csv] {
+        manifest.artifacts.metrics.push(exp.relative_path(&path));
+    }
+    exp.save_manifest(&manifest)?;
     Ok(())
 }
 ```
@@ -80,12 +91,38 @@ results/<experiment_name>/
 └── plots/                        # Publication PDF/PNG figures and draft captions.md
 ```
 
-Run the bundled study and generate figures (`matplotlib`, `numpy`, `scipy`) in two commands:
+Choose a separate output directory for each study. A repeat run replaces files with the same names.
+Run the study, inspect its scores, then generate figures with `matplotlib`, `numpy`, and `scipy`.
 
 ```sh
 cargo run --release --example experiment -- --out results/slim_study
+cargo run --release --example experiment -- --summary --out results/slim_study
 python scripts/plot_experiment.py results/slim_study --palette A --venue a4
 ```
+
+`--summary` reads only the manifest and listed summary files. A dash means the run has no test score.
+Use `metrics/*_summary.csv` for one row per run and `metrics/*_convergence.csv` for one row per generation.
+The exporter streams convergence rows to a temporary file and replaces the previous CSV after a successful write.
+
+Read the same results from Rust with `ExperimentDir::open`.
+
+```rust
+use slim_gsgp::{ExperimentDir, Result};
+
+fn main() -> Result<()> {
+    let (dir, manifest) = ExperimentDir::open("results/slim_study")?;
+    for name in manifest.summary_names() {
+        let summary = dir.load_metrics_summary(name)?;
+        println!("{name} | {} | {} runs", summary.metric_name, summary.runs.len());
+    }
+    Ok(())
+}
+```
+
+The plot script reads only files listed in `manifest.json`. Without a manifest, each plot input must have a unique match.
+Use the dataset key as a filename prefix, such as `heating_convergence.csv` for `heating`.
+Each group must identify runs by unique seed. Convergence plots require test scores on every row or none.
+The paired network figure requires two groups, shared seeds and test scores. The script skips it for single-group studies.
 
 `scripts/plot_experiment.py` supports four colorblind-tested palettes (`--palette A|B|C|D`), standard venue column widths (`--venue a4|nature|cell|elsevier|ieee|plos|springer`), Type 42 vector PDF and 600 dpi PNG output, and writes `plots/captions.md` alongside the figures.
 

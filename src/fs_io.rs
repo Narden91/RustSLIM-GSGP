@@ -28,6 +28,13 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<()> {
 /// If writing, syncing, or renaming fails, the temporary file is removed before
 /// returning the error so no partial target or stale `.tmp` file is left behind.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    write_atomic_with(path, |file| Ok(file.write_all(contents)?))
+}
+
+pub(crate) fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     ensure_parent_dir(path)?;
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -48,12 +55,12 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&tmp_path)?;
 
-    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+    let write_result = write(&mut file).and_then(|()| Ok(file.sync_all()?));
     // Close handle before rename/remove so Windows does not reject open-file renames.
     drop(file);
     if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+        return Err(err);
     }
 
     if let Err(err) = fs::rename(&tmp_path, path) {

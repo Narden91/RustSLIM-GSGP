@@ -36,6 +36,7 @@ mod app {
         out_dir: PathBuf,
         seed: u64,
         show_help: bool,
+        summary: bool,
     }
 
     fn parse_args() -> Result<CliArgs> {
@@ -43,6 +44,7 @@ mod app {
             out_dir: PathBuf::from("results/slim_study"),
             seed: SlimConfig::default().seed,
             show_help: false,
+            summary: false,
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -61,6 +63,7 @@ mod app {
                         SlimError::InvalidConfig(format!("invalid --seed value: '{val}'"))
                     })?;
                 }
+                "--summary" => args.summary = true,
                 "-h" | "--help" => args.show_help = true,
                 other => {
                     return Err(SlimError::InvalidConfig(format!(
@@ -124,16 +127,60 @@ mod app {
         Ok(trajs)
     }
 
+    fn print_summary(root: &std::path::Path) -> Result<()> {
+        let (dir, manifest) = ExperimentDir::open(root)?;
+        println!("{} - {}", manifest.name, manifest.description);
+        for dataset in manifest.datasets.values() {
+            println!(
+                "{} ({} train, {} test)",
+                dataset.display_name, dataset.n_train, dataset.n_test
+            );
+        }
+        let mut names = manifest.summary_names().peekable();
+        if names.peek().is_none() {
+            println!("No run summaries listed in manifest.json");
+        }
+        for name in names {
+            let summary = dir.load_metrics_summary(name)?;
+            println!(
+                "\n{name} | {} | {} runs",
+                summary.metric_name,
+                summary.runs.len()
+            );
+            println!("group\trun\tseed\ttrain\ttest\tblocks\tnodes\tdepth");
+            for row in summary.runs {
+                let test = row
+                    .test_fitness
+                    .map_or_else(|| "-".into(), |score| score.to_string());
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    row.group,
+                    row.run_label,
+                    row.seed,
+                    row.train_fitness,
+                    test,
+                    row.final_size,
+                    row.final_nodes,
+                    row.final_depth
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
         let args = parse_args()?;
         if args.show_help {
             println!(
-                "Usage: cargo run --release --example experiment -- [--out <DIR>] [--seed <U64>]\n\
+                "Usage: cargo run --release --example experiment -- [--out <DIR>] [--seed <U64>] [--summary]\n\
                  Defaults: --out results/slim_study --seed 74"
             );
             return Ok(());
         }
 
+        if args.summary {
+            return print_summary(&args.out_dir);
+        }
         let exp = ExperimentDir::create(&args.out_dir)?;
         let mut manifest = ExperimentManifest::new(
             "slim_study",
@@ -184,18 +231,7 @@ mod app {
             Some(&test_exp),
             &opts,
         )?;
-        for path in [
-            Some(&mp.model_json),
-            Some(&mp.tree_txt),
-            Some(&mp.tree_dot),
-            mp.explain_train_json.as_ref(),
-            mp.explain_test_json.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            manifest.artifacts.models.push(exp.relative_path(path));
-        }
+        exp.register_model(&mut manifest.artifacts, &mp);
         manifest.datasets.insert(
             "concrete".to_string(),
             DatasetSummary {
@@ -254,15 +290,8 @@ mod app {
         let conv_csv = exp.save_trajectories_csv("heating", &all_trajs)?;
         let (sum_json, sum_csv) = exp.save_metrics_summary("heating", &summary)?;
 
-        manifest
-            .artifacts
-            .stn
-            .push(exp.relative_path(&sp.graph_json));
-        manifest
-            .artifacts
-            .stn
-            .push(exp.relative_path(&sp.graph_dot));
-        for path in [&sp.runs_csv, &conv_csv, &sum_json, &sum_csv] {
+        exp.register_stn(&mut manifest.artifacts, &sp);
+        for path in [&conv_csv, &sum_json, &sum_csv] {
             manifest.artifacts.metrics.push(exp.relative_path(path));
         }
         manifest.datasets.insert(

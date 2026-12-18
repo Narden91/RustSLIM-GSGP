@@ -118,8 +118,8 @@ pub mod utils;
 pub use algorithms::{gp, gsgp, slim};
 
 pub use campaign::{
-    execute_single_run, run_campaign, run_from_config_file, run_from_config_str, CampaignReport,
-    ConfigRunOutput, RunResult,
+    execute_single_run, run_campaign, run_campaign_filtered, run_from_config_file,
+    run_from_config_str, CampaignReport, ConfigRunOutput, RunResult,
 };
 pub use experiment::{
     ArtifactIndex, DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary, RunMetricRow,
@@ -141,7 +141,7 @@ pub use gsgp::{
 pub use run_config::{
     AlgorithmConfig, CampaignConfig, ConfigDocument, ExecutionConfig, ExecutionMode,
     ImbalanceTreatment, MethodKind, ObjectiveKind, OutputConfig, OutputProfile,
-    PreprocessingConfig, SingleRunConfig, SplitStrategy, TaskKind,
+    PreprocessingConfig, RunFilter, SingleRunConfig, SplitStrategy, TaskKind,
 };
 pub use slim::{
     slim, slim_with_observer, SlimBlock, SlimConfig, SlimGenerationSnapshot, SlimIndividual,

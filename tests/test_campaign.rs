@@ -1488,3 +1488,139 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
     let bad_cmd = Command::new(&bin).arg("nonexistent").output().expect("bad cmd");
     assert!(!bad_cmd.status.success());
 }
+
+#[test]
+fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
+    let tmp = TempDir::new("slice_filter");
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+
+    let shared_splits = tmp.path().join("shared_splits");
+    let cfg_path = tmp.path().join("overlap_campaign.json");
+    let cfg = CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "overlap_slice".into(),
+        description: "Verify --experiment, --dataset, --primary-experiment-only, --splits-dir".into(),
+        task: TaskKind::Regression,
+        data_dir: data_dir.clone(),
+        output_dir: tmp.path().join("default_out"),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::default(),
+        execution: ExecutionConfig {
+            mode: ExecutionMode::Multiprocess,
+            workers: 2,
+            worker_timeout_secs: Some(60),
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults: EvolutionaryDefaults {
+            pop_size: 8,
+            n_iter: 2,
+            tournament_size: 3,
+            ..EvolutionaryDefaults::default()
+        },
+        output: OutputConfig::with_profile(OutputProfile::Minimal),
+        experiments: vec![
+            ExperimentGridSpec {
+                datasets: vec!["reg_header".into(), "reg_no_header".into()],
+                slim_variants: vec![SlimVersion::PlusSig2],
+                objectives: vec![ObjectiveKind::Rmse],
+                split_seeds: vec![42],
+                ..empty_grid("E1", MethodKind::Slim)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["reg_header".into(), "reg_no_header".into()],
+                slim_variants: vec![SlimVersion::PlusSig2, SlimVersion::MulSig2],
+                objectives: vec![ObjectiveKind::Rmse],
+                split_seeds: vec![42],
+                ..empty_grid("E2", MethodKind::Slim)
+            },
+        ],
+    };
+    cfg.save_to_file(&cfg_path).unwrap();
+
+    // Full campaign has 4 unique runs: E1 owns 2 (PlusSig2 x 2 ds), E2 owns 2 new (MulSig2 x 2 ds).
+    let (full_specs, full_summary) = cfg.expand_runs().unwrap();
+    assert_eq!(full_specs.len(), 4);
+    assert_eq!(full_summary.unique_runs, 4);
+
+    // Filter E2 on reg_header WITHOUT primary_experiment_only => 2 runs (shared PlusSig2 + MulSig2).
+    let f_all = slim_gsgp::RunFilter {
+        experiments: vec!["E2".into()],
+        datasets: vec!["reg_header".into()],
+        primary_experiment_only: false,
+    };
+    let (e2_all, _) = cfg.expand_runs_filtered(&f_all).unwrap();
+    assert_eq!(e2_all.len(), 2);
+
+    // Filter E2 on reg_header WITH primary_experiment_only => 1 run (only MulSig2, zero overlap with E1).
+    let f_primary = slim_gsgp::RunFilter {
+        experiments: vec!["E2".into()],
+        datasets: vec!["reg_header".into()],
+        primary_experiment_only: true,
+    };
+    let (e2_primary, _) = cfg.expand_runs_filtered(&f_primary).unwrap();
+    assert_eq!(e2_primary.len(), 1);
+    assert_eq!(e2_primary[0].key.variant, Some(SlimVersion::MulSig2));
+
+    // Unknown experiment or dataset fails loudly.
+    assert!(cfg
+        .expand_runs_filtered(&slim_gsgp::RunFilter {
+            experiments: vec!["NOPE".into()],
+            ..Default::default()
+        })
+        .is_err());
+    assert!(cfg
+        .expand_runs_filtered(&slim_gsgp::RunFilter {
+            datasets: vec!["missing_ds".into()],
+            ..Default::default()
+        })
+        .is_err());
+
+    // Execute via CLI using --experiment, --dataset, --primary-experiment-only, --splits-dir.
+    let bin = worker_bin();
+    let out_e1 = tmp.path().join("out_E1_reg_header");
+    let out_e2 = tmp.path().join("out_E2_reg_header");
+
+    for (exp, out_dir, expected_runs) in [("E1", &out_e1, 1usize), ("E2", &out_e2, 1usize)] {
+        let out = Command::new(&bin)
+            .args([
+                "run",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--experiment",
+                exp,
+                "--dataset",
+                "reg_header",
+                "--primary-experiment-only",
+                "--splits-dir",
+                shared_splits.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--workers",
+                "1",
+            ])
+            .output()
+            .expect("cli filtered run");
+        assert!(
+            out.status.success(),
+            "filtered run {exp} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let manifest: CampaignManifest =
+            serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.rows.len(), expected_runs);
+        assert_eq!(manifest.rows[0].status, AttemptStatus::Completed);
+    }
+
+    // Both slices shared the exact same split file in shared_splits.
+    assert!(shared_splits.join("reg_header_random_seed42.json").is_file());
+    let m1: CampaignManifest =
+        serde_json::from_slice(&fs::read(out_e1.join("manifest.json")).unwrap()).unwrap();
+    let m2: CampaignManifest =
+        serde_json::from_slice(&fs::read(out_e2.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(m1.rows[0].split_hash, m2.rows[0].split_hash);
+    assert_ne!(m1.rows[0].run_id, m2.rows[0].run_id);
+}

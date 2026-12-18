@@ -30,7 +30,8 @@ use crate::fs_io::{
 };
 use crate::run_config::{
     CampaignConfig, CampaignExpansionSummary, ConfigDocument, ExecutionMode, ImbalanceTreatment,
-    MethodKind, ResolvedOutputConfig, RunKey, RunSpec, SingleRunConfig, SplitStrategy, TaskKind,
+    MethodKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy,
+    TaskKind,
 };
 use crate::types::{Dataset, Matrix, Result, SlimError, SlimVersion};
 use serde::{Deserialize, Serialize};
@@ -3272,10 +3273,28 @@ pub fn run_campaign_with_options(
     config: &CampaignConfig,
     options: &CampaignRunnerOptions,
 ) -> Result<CampaignReport> {
+    run_campaign_filtered(config, &RunFilter::default(), options)
+}
+
+/// Executes a filtered slice of a validated [`CampaignConfig`] with explicit [`CampaignRunnerOptions`].
+///
+/// Expands the full campaign first so run IDs, model seeds, and experiment memberships remain
+/// identical to an unfiltered run, then executes only runs matching `filter`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidConfig`], [`SlimError::InvalidInput`], [`SlimError::Parse`],
+/// [`SlimError::Io`], or [`SlimError::Serialization`] if campaign setup, filtering, dataset/split
+/// preparation, worker pool initialization, or atomic manifest/ledger persistence fails.
+pub fn run_campaign_filtered(
+    config: &CampaignConfig,
+    filter: &RunFilter,
+    options: &CampaignRunnerOptions,
+) -> Result<CampaignReport> {
     let campaign_start = Instant::now();
     config.validate()?;
     let resolved_output = config.output.resolved()?;
-    let (specs, summary) = config.expand_runs()?;
+    let (specs, summary) = config.expand_runs_filtered(filter)?;
 
     fs::create_dir_all(&config.output_dir)?;
     let splits_dir = config

@@ -181,7 +181,7 @@ scripts/
 ## Tests and examples
 
 ```sh
-# Full test suite (296 tests with datasets; 290 without)
+# Full test suite (297 tests with datasets; 291 without)
 cargo test --all-features
 cargo test --no-default-features
 

@@ -10,11 +10,12 @@
 //! - `worker`: internal persistent JSON-line worker loop used in multiprocess mode.
 
 use slim_gsgp::campaign::{
-    load_campaign_status, run_worker_stdio, AttemptStatus, SingleRunExecutionOptions, TaskMetrics,
+    load_campaign_status, run_worker_stdio, AttemptStatus, CampaignRunnerOptions,
+    SingleRunExecutionOptions, TaskMetrics,
 };
 use slim_gsgp::{
-    execute_single_run, run_campaign, AlgorithmConfig, CampaignConfig, ConfigDocument,
-    ExecutionMode, OutputConfig, OutputProfile, RunResult, SingleRunConfig,
+    execute_single_run, run_campaign_filtered, AlgorithmConfig, CampaignConfig, ConfigDocument,
+    ExecutionMode, OutputConfig, OutputProfile, RunFilter, RunResult, SingleRunConfig,
 };
 use std::collections::HashSet;
 use std::env;
@@ -294,16 +295,38 @@ USAGE:
 
 fn cmd_inspect_config(args: &[String]) -> Result<ExitCode, String> {
     let mut config_path: Option<PathBuf> = None;
+    let mut filter = RunFilter::default();
     let mut iter = args.iter();
     while let Some(raw_arg) = iter.next() {
         let (flag, inline) = split_flag(raw_arg);
         match flag {
             "-h" | "--help" => {
-                println!("USAGE:\n    slim_campaign inspect-config --config <path>");
+                println!(
+                    "\
+USAGE:
+    slim_campaign inspect-config --config <path> [--experiment <id>]... \\
+        [--dataset <name>]... [--primary-experiment-only]"
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             "--config" => {
                 config_path = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            "--experiment" => {
+                filter
+                    .experiments
+                    .push(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--dataset" => {
+                filter
+                    .datasets
+                    .push(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--primary-experiment-only" => {
+                if inline.is_some() {
+                    return Err("flag '--primary-experiment-only' does not take a value".to_string());
+                }
+                filter.primary_experiment_only = true;
             }
             other => return Err(format!("unknown option '{other}' for inspect-config")),
         }
@@ -312,7 +335,9 @@ fn cmd_inspect_config(args: &[String]) -> Result<ExitCode, String> {
 
     match ConfigDocument::from_file(&config_path).map_err(|e| e.to_string())? {
         ConfigDocument::Campaign(cfg) => {
-            let (specs, summary) = cfg.expand_runs().map_err(|e| e.to_string())?;
+            let (specs, summary) = cfg
+                .expand_runs_filtered(&filter)
+                .map_err(|e| e.to_string())?;
             let unique_splits: HashSet<(&str, u64)> = specs
                 .iter()
                 .map(|s| (s.key.dataset.as_str(), s.key.split_seed))
@@ -348,6 +373,12 @@ fn cmd_inspect_config(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ConfigDocument::Single(cfg) => {
+            if !filter.is_empty() || filter.primary_experiment_only {
+                return Err(
+                    "--experiment, --dataset, and --primary-experiment-only apply only to campaign configs"
+                        .to_string(),
+                );
+            }
             let dataset_path = cfg.resolve_dataset_path(None).map_err(|e| e.to_string())?;
             let key = cfg.to_run_key().map_err(|e| e.to_string())?;
             let run_id = key.run_id().map_err(|e| e.to_string())?;
@@ -394,9 +425,11 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut workers: Option<usize> = None;
     let mut mode: Option<ExecutionMode> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut splits_dir: Option<PathBuf> = None;
     let mut output_profile: Option<OutputProfile> = None;
     let mut no_resume = false;
     let mut timeout_secs: Option<u64> = None;
+    let mut filter = RunFilter::default();
 
     let mut iter = args.iter();
     while let Some(raw_arg) = iter.next() {
@@ -407,8 +440,9 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                     "\
 USAGE:
     slim_campaign run --config <path> [--workers <n>] [--mode <multiprocess|threads>] \\
-        [--out-dir <dir>] [--output-profile <minimal|standard|full>] [--no-resume] \\
-        [--timeout-secs <n>]"
+        [--out-dir <dir>] [--splits-dir <dir>] [--output-profile <minimal|standard|full>] \\
+        [--experiment <id>]... [--dataset <name>]... [--primary-experiment-only] \\
+        [--no-resume] [--timeout-secs <n>]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -426,9 +460,28 @@ USAGE:
             "--out-dir" => {
                 out_dir = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
             }
+            "--splits-dir" => {
+                splits_dir = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
             "--output-profile" => {
                 let raw = next_flag_value(flag, inline, &mut iter)?;
                 output_profile = Some(OutputProfile::from_str(raw).map_err(|e| e.to_string())?);
+            }
+            "--experiment" => {
+                filter
+                    .experiments
+                    .push(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--dataset" => {
+                filter
+                    .datasets
+                    .push(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--primary-experiment-only" => {
+                if inline.is_some() {
+                    return Err("flag '--primary-experiment-only' does not take a value".to_string());
+                }
+                filter.primary_experiment_only = true;
             }
             "--no-resume" => {
                 if inline.is_some() {
@@ -456,6 +509,9 @@ USAGE:
             if let Some(dir) = out_dir {
                 cfg.output_dir = dir;
             }
+            if let Some(dir) = splits_dir {
+                cfg.splits_dir = Some(dir);
+            }
             if let Some(profile) = output_profile {
                 cfg.output.profile = profile;
             }
@@ -467,7 +523,9 @@ USAGE:
             }
             cfg.validate().map_err(|e| e.to_string())?;
 
-            let report = run_campaign(&cfg).map_err(|e| e.to_string())?;
+            let report =
+                run_campaign_filtered(&cfg, &filter, &CampaignRunnerOptions::default())
+                    .map_err(|e| e.to_string())?;
             println!(
                 "campaign '{}' ({}) finished in {:.3}s: total={}, completed={} (skipped_existing={}), failed={}, invalid_metrics={}, config_mismatch={}, timed_out={}",
                 cfg.campaign_name,
@@ -497,14 +555,23 @@ USAGE:
             })
         }
         ConfigDocument::Single(mut cfg) => {
-            if workers.is_some() || mode.is_some() || no_resume || timeout_secs.is_some() {
+            if workers.is_some()
+                || mode.is_some()
+                || no_resume
+                || timeout_secs.is_some()
+                || !filter.is_empty()
+                || filter.primary_experiment_only
+            {
                 return Err(
-                    "--workers, --mode, --no-resume, and --timeout-secs apply only to campaign configs, not single-run configs"
+                    "--workers, --mode, --no-resume, --timeout-secs, --experiment, --dataset, and --primary-experiment-only apply only to campaign configs, not single-run configs"
                         .to_string(),
                 );
             }
             if let Some(dir) = out_dir {
                 cfg.output_dir = dir;
+            }
+            if let Some(dir) = splits_dir {
+                cfg.splits_dir = Some(dir);
             }
             if let Some(profile) = output_profile {
                 cfg.output.profile = profile;

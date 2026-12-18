@@ -3501,6 +3501,120 @@ impl CampaignConfig {
         Ok((state.runs, summary))
     }
 
+    /// Expands all experiment grids, then selects only runs matching `filter`.
+    ///
+    /// Deduplication runs across the full campaign first so canonical run IDs, model seeds,
+    /// and experiment memberships match the full campaign. When
+    /// [`RunFilter::primary_experiment_only`] is `true`, a run matches an experiment filter
+    /// only if its earliest-defined owning experiment in [`Self::experiments`] is selected,
+    /// guaranteeing zero duplicate execution across per-experiment slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidConfig`] if campaign validation fails or if `filter` names
+    /// an experiment ID or dataset absent from this campaign.
+    pub fn expand_runs_filtered(
+        &self,
+        filter: &RunFilter,
+    ) -> Result<(Vec<RunSpec>, CampaignExpansionSummary)> {
+        let (specs, full_summary) = self.expand_runs()?;
+        if filter.is_empty() {
+            return Ok((specs, full_summary));
+        }
+
+        let exp_order: HashMap<&str, usize> = self
+            .experiments
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.as_str(), i))
+            .collect();
+        for exp_id in &filter.experiments {
+            if !exp_order.contains_key(exp_id.as_str()) {
+                return Err(SlimError::InvalidConfig(format!(
+                    "unknown experiment filter '{exp_id}' for campaign '{}'",
+                    self.campaign_name
+                )));
+            }
+        }
+
+        let known_datasets: HashSet<&str> = self
+            .experiments
+            .iter()
+            .flat_map(|e| e.datasets.iter().map(String::as_str))
+            .collect();
+        for ds in &filter.datasets {
+            if !known_datasets.contains(ds.as_str()) {
+                return Err(SlimError::InvalidConfig(format!(
+                    "unknown dataset filter '{ds}' for campaign '{}'",
+                    self.campaign_name
+                )));
+            }
+        }
+
+        let exp_filter: HashSet<&str> = filter.experiments.iter().map(String::as_str).collect();
+        let ds_filter: HashSet<&str> = filter.datasets.iter().map(String::as_str).collect();
+
+        let filtered: Vec<RunSpec> = specs
+            .into_iter()
+            .filter(|spec| {
+                if !ds_filter.is_empty() && !ds_filter.contains(spec.key.dataset.as_str()) {
+                    return false;
+                }
+                if exp_filter.is_empty() {
+                    return true;
+                }
+                if filter.primary_experiment_only {
+                    spec.experiments
+                        .iter()
+                        .min_by_key(|id| exp_order.get(id.as_str()).copied().unwrap_or(usize::MAX))
+                        .is_some_and(|primary| exp_filter.contains(primary.as_str()))
+                } else {
+                    spec.experiments
+                        .iter()
+                        .any(|id| exp_filter.contains(id.as_str()))
+                }
+            })
+            .collect();
+
+        let mut rows = Vec::new();
+        let mut seen_run_ids: HashSet<&str> = HashSet::with_capacity(filtered.len());
+        let mut total_grid_runs = 0usize;
+        for exp in &self.experiments {
+            if !exp_filter.is_empty() && !exp_filter.contains(exp.id.as_str()) {
+                continue;
+            }
+            let mut grid_runs = 0usize;
+            let mut new_unique_runs = 0usize;
+            let mut shared_runs = 0usize;
+            for spec in &filtered {
+                if spec.experiments.iter().any(|id| id == &exp.id) {
+                    grid_runs += 1;
+                    if seen_run_ids.insert(spec.run_id.as_str()) {
+                        new_unique_runs += 1;
+                    } else {
+                        shared_runs += 1;
+                    }
+                }
+            }
+            if grid_runs > 0 || exp_filter.contains(exp.id.as_str()) {
+                total_grid_runs += grid_runs;
+                rows.push(ExperimentCountRow {
+                    id: exp.id.clone(),
+                    grid_runs,
+                    new_unique_runs,
+                    shared_runs,
+                });
+            }
+        }
+
+        let summary = CampaignExpansionSummary {
+            experiments: rows,
+            grid_runs: total_grid_runs,
+            unique_runs: filtered.len(),
+        };
+        Ok((filtered, summary))
+    }
+
     /// Parses and validates a [`CampaignConfig`] from a JSON string, stripping an optional UTF-8 BOM.
     ///
     /// # Errors
@@ -3550,6 +3664,26 @@ impl CampaignConfig {
 // ---------------------------------------------------------------------------
 // 6. Unified ConfigDocument Loader
 // ---------------------------------------------------------------------------
+
+/// Optional slice filter selecting a subset of experiments or datasets from a [`CampaignConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunFilter {
+    /// Experiment IDs to include (empty selects all experiments).
+    pub experiments: Vec<String>,
+    /// Dataset names to include (empty selects all datasets).
+    pub datasets: Vec<String>,
+    /// When `true` and [`Self::experiments`] is non-empty, keep only runs whose earliest-defined
+    /// owning experiment in the campaign is listed in [`Self::experiments`].
+    pub primary_experiment_only: bool,
+}
+
+impl RunFilter {
+    /// Returns `true` when no experiment or dataset filters are active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.experiments.is_empty() && self.datasets.is_empty()
+    }
+}
 
 /// A validated declarative configuration document: either a single run or a multi-experiment campaign.
 #[derive(Debug, Clone, PartialEq)]

@@ -6,8 +6,8 @@ use crate::types::{
     Result, SlimError, SlimVersion,
 };
 use crate::utils::{
-    validate_common_inputs, validate_fitness_direction, validate_ms_bounds, validate_probability,
-    CommonValidation,
+    validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
+    validate_ms_bounds, validate_probability, CommonValidation,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -60,8 +60,16 @@ pub struct SlimConfig {
     pub tree_constants: Vec<f64>,
     /// Whether to copy the parent unchanged when deflate hits size `1` or inflate exceeds `max_depth`.
     pub copy_parent: bool,
-    /// Optional maximum individual depth (`Some(d)` must satisfy `d >= init_depth + 6`).
+    /// Optional maximum individual depth (`Some(d)` requires `d >= init_depth + 6` by default,
+    /// or `d >= init_depth` when [`Self::allow_shallow_max_depth`] is `true`).
     pub max_depth: Option<usize>,
+    /// Allows `max_depth` as low as `init_depth` instead of requiring `init_depth + 6`.
+    ///
+    /// When `false` (default), `max_depth` must satisfy `max_depth >= init_depth + 6` so even
+    /// the deepest delta block fits on top of an `init_depth` base tree. When `true`,
+    /// `max_depth >= init_depth` is accepted and inflations that would exceed `max_depth` safely
+    /// fall back to copying or deflating the parent.
+    pub allow_shallow_max_depth: bool,
     /// Number of worker threads used for parallel evaluation (`1` runs sequentially).
     pub n_jobs: usize,
     /// Number of candidates drawn per tournament selection (`2..=100_000`).
@@ -96,6 +104,7 @@ impl Default for SlimConfig {
             tree_constants: default_constants(),
             copy_parent: true,
             max_depth: Some(15),
+            allow_shallow_max_depth: false,
             n_jobs: 1,
             tournament_size: 2,
             test_elite: true,
@@ -107,6 +116,7 @@ impl Default for SlimConfig {
 pub(super) struct SlimSettingsExtra {
     pub(super) slim_version: &'static str,
     pub(super) max_depth: Option<usize>,
+    pub(super) allow_shallow_max_depth: bool,
     pub(super) p_inflate: f64,
     pub(super) p_deflate: f64,
     pub(super) ms_lower: f64,
@@ -114,6 +124,7 @@ pub(super) struct SlimSettingsExtra {
     pub(super) copy_parent: bool,
     pub(super) reconstruct: bool,
     pub(super) test_elite: bool,
+    pub(super) fitness_sigma: Option<f64>,
 }
 
 impl SlimConfig {
@@ -144,13 +155,23 @@ impl SlimConfig {
         validate_probability("p_inflate", self.p_inflate)?;
         validate_ms_bounds(self.ms_lower, self.ms_upper)?;
         validate_fitness_direction(&self.fitness_function, self.minimization)?;
+        validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
         if let Some(max_depth) = self.max_depth {
-            let min_offset = MAX_DELTA_DEPTH_OVERHEAD + 1;
-            let min_allowed = self.init_depth.saturating_add(min_offset);
-            if max_depth < min_allowed {
-                return Err(SlimError::InvalidConfig(format!(
-                    "max_depth ({max_depth}) must be at least init_depth + {min_offset} ({min_allowed})"
-                )));
+            if self.allow_shallow_max_depth {
+                if max_depth < self.init_depth {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "max_depth ({max_depth}) must be at least init_depth ({})",
+                        self.init_depth
+                    )));
+                }
+            } else {
+                let min_offset = MAX_DELTA_DEPTH_OVERHEAD + 1;
+                let min_allowed = self.init_depth.saturating_add(min_offset);
+                if max_depth < min_allowed {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "max_depth ({max_depth}) must be at least init_depth + {min_offset} ({min_allowed})"
+                    )));
+                }
             }
         }
         Ok(())
@@ -182,6 +203,7 @@ impl SlimConfig {
             extra: SlimSettingsExtra {
                 slim_version: self.slim_version.as_str(),
                 max_depth: self.max_depth,
+                allow_shallow_max_depth: self.allow_shallow_max_depth,
                 p_inflate: self.p_inflate,
                 p_deflate: 1.0 - self.p_inflate,
                 ms_lower: self.ms_lower,
@@ -189,6 +211,7 @@ impl SlimConfig {
                 copy_parent: self.copy_parent,
                 reconstruct: self.reconstruct,
                 test_elite,
+                fitness_sigma: self.fitness_function.sigma(),
             },
         }
     }
@@ -224,6 +247,7 @@ mod tests {
         assert_eq!(cfg.tree_constants, default_constants());
         assert!(cfg.copy_parent);
         assert_eq!(cfg.max_depth, Some(15));
+        assert!(!cfg.allow_shallow_max_depth);
         assert_eq!(cfg.n_jobs, 1);
         assert_eq!(cfg.tournament_size, 2);
         assert!(cfg.test_elite);
@@ -254,6 +278,17 @@ mod tests {
         assert_eq!(value["log_level"], 1);
         assert_eq!(value["initializer"], "rhh");
         assert_eq!(value["test_elite"], true);
+        assert_eq!(value["allow_shallow_max_depth"], false);
+        assert!(value["fitness_sigma"].is_null());
+
+        let sig_cfg = SlimConfig {
+            fitness_function: FitnessMetric::SigmoidRmse { sigma: 0.25 },
+            allow_shallow_max_depth: true,
+            ..cfg
+        };
+        let sig_val = serde_json::to_value(sig_cfg.settings_snapshot(true)).unwrap();
+        assert_eq!(sig_val["fitness_sigma"], 0.25);
+        assert_eq!(sig_val["allow_shallow_max_depth"], true);
     }
 
     #[test]

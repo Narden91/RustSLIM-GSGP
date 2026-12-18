@@ -69,6 +69,9 @@
 
 /// Evolutionary algorithms: Standard GP, Standard GSGP, and SLIM-GSGP.
 pub mod algorithms;
+pub mod campaign;
+/// Regression and binary classification metrics, zero-leakage preprocessing, SHA-256 hashing, and run validation.
+pub mod classification;
 /// Delimited numeric dataset parsing and bundled regression benchmarks.
 pub mod datasets;
 /// Population structural and semantic diversity metrics.
@@ -84,6 +87,7 @@ pub(crate) mod fs_io;
 pub mod functions;
 /// CSV experiment logging, settings records, and verbose progress reporting.
 pub mod logger;
+pub mod run_config;
 /// Tournament selection and `NaN`-safe elitist ranking.
 pub mod selection;
 /// Genotype and Phenotype Search Trajectory Networks (STN) for SLIM-GSGP.
@@ -97,6 +101,10 @@ pub mod utils;
 
 pub use algorithms::{gp, gsgp, slim};
 
+pub use campaign::{
+    execute_single_run, run_campaign, run_from_config_file, run_from_config_str, CampaignReport,
+    ConfigRunOutput, RunResult,
+};
 pub use experiment::{
     ArtifactIndex, DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary, RunMetricRow,
     SavedModelPaths, SavedStnPaths, EXPERIMENT_SCHEMA_VERSION,
@@ -105,9 +113,20 @@ pub use explain::{
     explain_slim, explain_slim_on_data, format_slim_formula, format_slim_latex, format_slim_tree,
     to_slim_dot, FormatOptions, SimplifyMode, SlimExplanation,
 };
-pub use fitness::{evaluate_fitness, mae, mae_int, mse, r2_score, rmse, signed_errors};
-pub use gp::{gp, GpConfig, GpIndividual, GpPopulation};
-pub use gsgp::{gsgp, GsgpConfig, GsgpMutator, GsgpNode, GsgpStructure, GsgpTree};
+pub use fitness::{
+    balanced_sigmoid_rmse, evaluate_fitness, mae, mae_int, mse, r2_score, rmse, sigmoid_rmse,
+    signed_errors,
+};
+pub use gp::{gp, gp_with_observer, GpConfig, GpGenerationSnapshot, GpIndividual, GpPopulation};
+pub use gsgp::{
+    gsgp, gsgp_with_observer, GsgpConfig, GsgpGenerationSnapshot, GsgpMutator, GsgpNode,
+    GsgpStructure, GsgpTree,
+};
+pub use run_config::{
+    AlgorithmConfig, CampaignConfig, ConfigDocument, ExecutionConfig, ExecutionMode,
+    ImbalanceTreatment, MethodKind, ObjectiveKind, OutputConfig, OutputProfile,
+    PreprocessingConfig, SingleRunConfig, SplitStrategy, TaskKind,
+};
 pub use slim::{
     slim, slim_with_observer, SlimBlock, SlimConfig, SlimGenerationSnapshot, SlimIndividual,
     SlimPopulation,
@@ -122,4 +141,4 @@ pub use types::{
     InitializerKind, LogLevel, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX,
     CLAMP_MIN,
 };
-pub use utils::train_test_split;
+pub use utils::{train_test_split, validate_binary_labels, validate_fitness_targets};

@@ -95,7 +95,7 @@ pub fn sigmoid(x: f64) -> f64 {
 /// at runtime (max absolute error `<= 2e-15`, deterministic across thread counts), falling
 /// back per lane to exact scalar [`sigmoid`] for extremes, subnormals, infinities, and `NaN`.
 #[inline]
-pub(crate) fn sigmoid_slice_in_place(vals: &mut [f64]) {
+pub fn sigmoid_slice_in_place(vals: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
@@ -110,6 +110,48 @@ pub(crate) fn sigmoid_slice_in_place(vals: &mut [f64]) {
     for v in vals {
         *v = sigmoid(*v);
     }
+}
+
+/// Computes `sigmoid(maybe_clamp(src[i]) * sigma)` into `dst` using the vectorized sigmoid kernel.
+///
+/// When `CLAMP` is `true`, each element of `src` is clamped to `[CLAMP_MIN, CLAMP_MAX]` before
+/// scaling by `sigma`, matching register-clamped tiled fitness evaluation.
+///
+/// # Panics
+///
+/// Panics if `src.len() != dst.len()`.
+#[inline]
+pub(crate) fn scaled_sigmoid_clamped_into<const CLAMP: bool>(
+    src: &[f64],
+    sigma: f64,
+    dst: &mut [f64],
+) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "scaled_sigmoid_clamped_into requires equal slice lengths ({} != {})",
+        src.len(),
+        dst.len()
+    );
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let v = if CLAMP {
+            s.clamp(CLAMP_MIN, CLAMP_MAX)
+        } else {
+            s
+        };
+        *d = v * sigma;
+    }
+    sigmoid_slice_in_place(dst);
+}
+
+/// Computes `sigmoid(src[i] * sigma)` into `dst` using the vectorized sigmoid kernel.
+///
+/// # Panics
+///
+/// Panics if `src.len() != dst.len()`.
+#[inline]
+pub(crate) fn scaled_sigmoid_slice_into(src: &[f64], sigma: f64, dst: &mut [f64]) {
+    scaled_sigmoid_clamped_into::<false>(src, sigma, dst);
 }
 
 /// AVX2+FMA 4-wide logistic sigmoid kernel over `vals`.
@@ -416,5 +458,69 @@ mod tests {
             mean_slice(&[1e308, -1e308], &[1e308, -1e308]),
             vec![1e308, -1e308]
         );
+    }
+
+    #[test]
+    fn scaled_sigmoid_into_matches_scalar_and_clamping() {
+        let inputs = [
+            f64::NEG_INFINITY,
+            -5e14,
+            -1e12,
+            -50.0,
+            -1.25,
+            0.0,
+            0.75,
+            12.0,
+            1e12,
+            5e14,
+            f64::INFINITY,
+            f64::NAN,
+            3.5,
+        ];
+
+        for sigma in [1e-13, 0.001, 1.0, 4.0] {
+            let mut out = vec![0.0; inputs.len()];
+            scaled_sigmoid_slice_into(&inputs, sigma, &mut out);
+            for (&x, &actual) in inputs.iter().zip(out.iter()) {
+                let expected = sigmoid(x * sigma);
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "expected NaN for x={x}, sigma={sigma}");
+                } else {
+                    assert!(
+                        (actual - expected).abs() <= 2e-15,
+                        "mismatch at x={x}, sigma={sigma}: actual={actual}, expected={expected}"
+                    );
+                }
+            }
+
+            let mut clamped_out = vec![0.0; inputs.len()];
+            scaled_sigmoid_clamped_into::<true>(&inputs, sigma, &mut clamped_out);
+            for (&x, &actual) in inputs.iter().zip(clamped_out.iter()) {
+                let expected = sigmoid(x.clamp(CLAMP_MIN, CLAMP_MAX) * sigma);
+                if expected.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert!(
+                        (actual - expected).abs() <= 2e-15,
+                        "clamped mismatch at x={x}, sigma={sigma}: actual={actual}, expected={expected}"
+                    );
+                }
+            }
+        }
+
+        // Clamping before scaling visibly changes huge inputs when sigma is tiny.
+        let mut unclamped = [0.0; 2];
+        let mut clamped = [0.0; 2];
+        scaled_sigmoid_clamped_into::<false>(&[5e14, -5e14], 1e-13, &mut unclamped);
+        scaled_sigmoid_clamped_into::<true>(&[5e14, -5e14], 1e-13, &mut clamped);
+        assert_eq!(unclamped[0], 1.0);
+        assert!((unclamped[1] - sigmoid(-50.0)).abs() <= 2e-15);
+        assert!((clamped[0] - sigmoid(0.1)).abs() <= 2e-15);
+        assert!((clamped[1] - sigmoid(-0.1)).abs() <= 2e-15);
+        assert!((unclamped[0] - clamped[0]).abs() > 0.4);
+        assert!((clamped[1] - unclamped[1]).abs() > 0.4);
+
+        let mut empty = [];
+        scaled_sigmoid_slice_into(&[], 1.0, &mut empty);
     }
 }

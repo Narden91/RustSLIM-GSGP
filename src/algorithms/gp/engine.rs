@@ -11,7 +11,7 @@ use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
 use crate::tree::{
     crossover_trees, crossover_trees_bounded, initialize_trees, mutate_tree_subtree,
-    mutate_tree_subtree_bounded, EvalScratch, TreeSpec,
+    mutate_tree_subtree_bounded, EvalScratch, ExprKey, TreeSpec,
 };
 use crate::types::{Matrix, Result};
 use crate::utils::{cached_thread_pool, new_run_id};
@@ -27,6 +27,25 @@ const FIT_CACHE_MAX_ENTRIES: usize = 8_192;
 /// Below this row count, direct evaluation is cheaper than cloning AST keys into the fitness cache.
 const FIT_CACHE_MIN_ROWS: usize = 128;
 
+/// Read-only per-generation best-individual snapshot passed to [`gp_with_observer`].
+#[derive(Debug, Clone, Copy)]
+pub struct GpGenerationSnapshot<'a> {
+    /// Generation index (`0` for initialization, `1..=n_iter` for evolution).
+    pub generation: usize,
+    /// Best individual in this generation.
+    pub elite: &'a GpIndividual,
+    /// Test fitness evaluated for `elite` on this generation, if test evaluation is active.
+    pub elite_test_fitness: Option<f64>,
+    /// Clamped test predictions `P(x_test)` for `elite`, populated whenever test evaluation is active.
+    pub elite_test_predictions: Option<&'a [f64]>,
+    /// Total node count summed across all individuals in this generation's population.
+    pub pop_nodes: usize,
+    /// Number of individuals in this generation's population.
+    pub pop_size: usize,
+    /// Elapsed wall-clock time in seconds for this generation.
+    pub elapsed_secs: f64,
+}
+
 struct RunContext<'a> {
     x_train: &'a Matrix,
     y_train: &'a [f64],
@@ -39,6 +58,7 @@ struct RunContext<'a> {
     run_info: RunInfo,
     log_path: Option<&'a Path>,
     needs_per_gen_test: bool,
+    collect_test_preds: bool,
     pool: Option<Arc<rayon::ThreadPool>>,
 }
 
@@ -49,6 +69,7 @@ impl<'a> RunContext<'a> {
         x_test: Option<&'a Matrix>,
         y_test: Option<&'a [f64]>,
         config: &'a GpConfig,
+        record_test: bool,
     ) -> Result<Self> {
         let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
         let train_metric = PreparedMetric::prepare(&config.fitness_function, y_train);
@@ -67,7 +88,9 @@ impl<'a> RunContext<'a> {
             dataset_name: config.dataset_name.clone(),
         };
         let log_path = active_log_path(config.log_path.as_deref(), config.log_level);
-        let needs_per_gen_test = test_pair.is_some() && (config.verbose || log_path.is_some());
+        let needs_per_gen_test =
+            test_pair.is_some() && (config.verbose || log_path.is_some() || record_test);
+        let collect_test_preds = test_pair.is_some() && record_test;
         let pool = cached_thread_pool(config.n_jobs)?;
 
         Ok(Self {
@@ -82,6 +105,7 @@ impl<'a> RunContext<'a> {
             run_info,
             log_path,
             needs_per_gen_test,
+            collect_test_preds,
             pool,
         })
     }
@@ -97,27 +121,21 @@ impl<'a> RunContext<'a> {
     }
 }
 
-/// Runs Standard Genetic Programming and returns the best individual from the final generation.
-///
-/// The returned elite has [`GpIndividual::n_features`] populated from `x_train.n_cols()` so
-/// subsequent calls to [`GpIndividual::predict`] validate feature dimensionality.
-///
-/// # Errors
-///
-/// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] if dataset
-/// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
-/// [`GpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
-/// logging fails.
-pub fn gp(
+fn gp_inner<F>(
     x_train: &Matrix,
     y_train: &[f64],
     x_test: Option<&Matrix>,
     y_test: Option<&[f64]>,
     config: &GpConfig,
-) -> Result<GpIndividual> {
+    record_test: bool,
+    mut observer: F,
+) -> Result<GpIndividual>
+where
+    F: FnMut(GpGenerationSnapshot<'_>),
+{
     config.validate(x_train, y_train, x_test, y_test)?;
 
-    let ctx = RunContext::new(x_train, y_train, x_test, y_test, config)?;
+    let ctx = RunContext::new(x_train, y_train, x_test, y_test, config, record_test)?;
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let mut fit_cache = if x_train.n_rows() >= FIT_CACHE_MIN_ROWS {
         BoundedExprCache::<f64>::new(
@@ -130,6 +148,7 @@ pub fn gp(
     let mut eval_scratch = ScratchPool::<GpEvalScratch>::new();
     let mut test_scratch = EvalScratch::new();
     let mut test_pred_buf = Vec::new();
+    let mut last_test_expr: Option<ExprKey> = None;
     let mut log_writer = match ctx.log_path {
         Some(path) => GenerationLogWriter::open(path, config.log_level)?,
         None => None,
@@ -137,8 +156,13 @@ pub fn gp(
 
     let (mut population, init_elapsed) =
         initialize_population(&ctx, &mut fit_cache, &mut eval_scratch, &mut rng)?;
-    let (mut elite_indices, mut best_idx) =
-        select_elites(&mut population, &ctx, &mut test_scratch, &mut test_pred_buf)?;
+    let (mut elite_indices, mut best_idx, has_test_preds) = select_elites(
+        &mut population,
+        &ctx,
+        &mut test_scratch,
+        &mut test_pred_buf,
+        &mut last_test_expr,
+    )?;
     emit_generation_report(
         0,
         &population.individuals[best_idx],
@@ -147,6 +171,15 @@ pub fn gp(
         &ctx,
         log_writer.as_mut(),
     )?;
+    observer(GpGenerationSnapshot {
+        generation: 0,
+        elite: &population.individuals[best_idx],
+        elite_test_fitness: population.individuals[best_idx].test_fitness,
+        elite_test_predictions: has_test_preds.then_some(test_pred_buf.as_slice()),
+        pop_nodes: population.nodes_count,
+        pop_size: population.individuals.len(),
+        elapsed_secs: init_elapsed,
+    });
 
     for generation in 1..=config.n_iter {
         let elites = if config.elitism {
@@ -166,8 +199,13 @@ pub fn gp(
             &mut rng,
         )?;
         population = next_pop;
-        let (next_elites, next_best) =
-            select_elites(&mut population, &ctx, &mut test_scratch, &mut test_pred_buf)?;
+        let (next_elites, next_best, gen_has_test_preds) = select_elites(
+            &mut population,
+            &ctx,
+            &mut test_scratch,
+            &mut test_pred_buf,
+            &mut last_test_expr,
+        )?;
         elite_indices = next_elites;
         best_idx = next_best;
         emit_generation_report(
@@ -178,6 +216,15 @@ pub fn gp(
             &ctx,
             log_writer.as_mut(),
         )?;
+        observer(GpGenerationSnapshot {
+            generation,
+            elite: &population.individuals[best_idx],
+            elite_test_fitness: population.individuals[best_idx].test_fitness,
+            elite_test_predictions: gen_has_test_preds.then_some(test_pred_buf.as_slice()),
+            pop_nodes: population.nodes_count,
+            pop_size: population.individuals.len(),
+            elapsed_secs: gen_elapsed,
+        });
     }
 
     let mut elite = population.individuals.swap_remove(best_idx);
@@ -208,6 +255,54 @@ pub fn gp(
     )?;
 
     Ok(elite)
+}
+
+/// Runs Standard Genetic Programming and returns the best individual from the final generation.
+///
+/// The returned elite has [`GpIndividual::n_features`] populated from `x_train.n_cols()` so
+/// subsequent calls to [`GpIndividual::predict`] validate feature dimensionality.
+///
+/// # Errors
+///
+/// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] if dataset
+/// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
+/// [`GpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
+/// logging fails.
+pub fn gp(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GpConfig,
+) -> Result<GpIndividual> {
+    gp_inner(x_train, y_train, x_test, y_test, config, false, |_| {})
+}
+
+/// Runs Standard Genetic Programming and invokes `observer` sequentially after each generation `0..=n_iter`.
+///
+/// Produces bit-identical evolution and final elite to [`gp`], including across `n_jobs = 1`
+/// and `n_jobs > 1`. When test evaluation is active (`config.test_elite && x_test.is_some() &&
+/// y_test.is_some()`), populates both [`GpGenerationSnapshot::elite_test_fitness`] and
+/// [`GpGenerationSnapshot::elite_test_predictions`] (bit-identical to `elite.predict(x_test)`).
+///
+/// # Errors
+///
+/// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] if dataset
+/// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
+/// [`GpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
+/// logging fails.
+pub fn gp_with_observer<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GpConfig,
+    observer: F,
+) -> Result<GpIndividual>
+where
+    F: FnMut(GpGenerationSnapshot<'_>),
+{
+    gp_inner(x_train, y_train, x_test, y_test, config, true, observer)
 }
 
 fn initialize_population<R: Rng>(
@@ -247,11 +342,31 @@ fn select_elites(
     ctx: &RunContext<'_>,
     test_scratch: &mut EvalScratch,
     test_pred_buf: &mut Vec<f64>,
-) -> Result<(Vec<usize>, usize)> {
+    last_test_expr: &mut Option<ExprKey>,
+) -> Result<(Vec<usize>, usize, bool)> {
     let (elite_indices, best_idx) =
         get_best_indices(&population.fit, ctx.n_elites, ctx.config.minimization);
 
-    if ctx.needs_per_gen_test && population.individuals[best_idx].test_fitness.is_none() {
+    let mut has_test_preds = false;
+    if ctx.collect_test_preds {
+        if let (Some((x_test, y_test)), Some(test_metric)) =
+            (ctx.test_pair, ctx.test_metric.as_ref())
+        {
+            let best = &mut population.individuals[best_idx];
+            best.check_n_features(x_test)?;
+            let same_as_cached = last_test_expr
+                .as_ref()
+                .is_some_and(|prev| prev == ExprKey::from_ref(&best.expr));
+            if !same_as_cached {
+                best.expr.eval_into(x_test, test_scratch, test_pred_buf)?;
+                *last_test_expr = Some(ExprKey(best.expr.clone()));
+            }
+            if best.test_fitness.is_none() {
+                best.test_fitness = Some(test_metric.evaluate(y_test, test_pred_buf));
+            }
+            has_test_preds = true;
+        }
+    } else if ctx.needs_per_gen_test && population.individuals[best_idx].test_fitness.is_none() {
         if let (Some((x_test, y_test)), Some(test_metric)) =
             (ctx.test_pair, ctx.test_metric.as_ref())
         {
@@ -266,7 +381,7 @@ fn select_elites(
         }
     }
 
-    Ok((elite_indices, best_idx))
+    Ok((elite_indices, best_idx, has_test_preds))
 }
 
 fn evolve_generation<R: Rng>(

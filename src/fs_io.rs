@@ -102,10 +102,12 @@ pub(crate) fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Reads and deserializes a JSON document from `path`, enforcing [`MAX_JSON_FILE_BYTES`].
+/// Reads and deserializes a JSON document from `path`, enforcing [`MAX_JSON_FILE_BYTES`]
+/// and stripping an optional leading UTF-8 BOM (`0xEF 0xBB 0xBF`).
 pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = read_bounded(path, "JSON file")?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    Ok(serde_json::from_slice(payload)?)
 }
 
 /// Appends `field` to `buf`, quoting it per RFC 4180 when it holds a comma, quote or line break.

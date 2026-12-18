@@ -1,6 +1,9 @@
 //! Built-in scalar fitness metrics, precomputed metric evaluators, and tiled accumulators.
 
+use crate::functions::{scaled_sigmoid_clamped_into, scaled_sigmoid_slice_into};
 use crate::types::{CustomFitnessFn, FitnessKind, FitnessMetric, CLAMP_MAX, CLAMP_MIN};
+
+const SIGMOID_TILE: usize = 256;
 
 #[inline(always)]
 fn maybe_clamp<const CLAMP: bool>(v: f64) -> f64 {
@@ -60,6 +63,130 @@ fn sum_sq_diff(y_true: &[f64], y_pred: &[f64]) -> f64 {
     let mut tail = 0.0_f64;
     acc_sq_diff::<false>(&mut acc, &mut tail, y_true, y_pred);
     reduce4(acc, tail)
+}
+
+#[inline]
+fn fill_scaled_sigmoid<const CLAMP: bool>(src: &[f64], sigma: f64, dst: &mut [f64]) {
+    if CLAMP {
+        scaled_sigmoid_clamped_into::<true>(src, sigma, dst);
+    } else {
+        scaled_sigmoid_slice_into(src, sigma, dst);
+    }
+}
+
+#[inline]
+fn acc_sigmoid_sq_diff<const CLAMP: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    let mut buf = [0.0_f64; SIGMOID_TILE];
+    for (tc, pc) in y_true.chunks(SIGMOID_TILE).zip(y_pred.chunks(SIGMOID_TILE)) {
+        let dst = &mut buf[..tc.len()];
+        fill_scaled_sigmoid::<CLAMP>(pc, sigma, dst);
+        acc_sq_diff::<false>(acc, tail, tc, dst);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BalancedAcc {
+    acc0: [f64; 4],
+    tail0: f64,
+    acc1: [f64; 4],
+    tail1: f64,
+}
+
+impl BalancedAcc {
+    #[inline]
+    fn finalize(self, n0: usize, n1: usize) -> f64 {
+        let mse0 = reduce4(self.acc0, self.tail0) / (n0 as f64);
+        let mse1 = reduce4(self.acc1, self.tail1) / (n1 as f64);
+        (0.5 * (mse1 + mse0)).sqrt()
+    }
+}
+
+#[inline]
+fn count_binary_classes(y_true: &[f64]) -> (usize, usize, bool) {
+    let mut n0 = 0usize;
+    let mut n1 = 0usize;
+    for &y in y_true {
+        if y == 0.0 {
+            n0 += 1;
+        } else if y == 1.0 {
+            n1 += 1;
+        } else {
+            return (n0, n1, false);
+        }
+    }
+    (n0, n1, true)
+}
+
+#[inline]
+fn acc_balanced_sq_diff(acc: &mut BalancedAcc, y_true: &[f64], probs: &[f64]) {
+    // Targets are pre-validated to exact 0.0 or 1.0, and sigmoid outputs are either NaN
+    // or finite in [0.0, 1.0], so branchless masking preserves exact zero terms and NaN propagation.
+    let t_chunks = y_true.chunks_exact(4);
+    let p_chunks = probs.chunks_exact(4);
+    let t_rem = t_chunks.remainder();
+    let p_rem = p_chunks.remainder();
+    for (tc, pc) in t_chunks.zip(p_chunks) {
+        let y0 = tc[0];
+        let y1 = tc[1];
+        let y2 = tc[2];
+        let y3 = tc[3];
+        let d0 = pc[0] - y0;
+        let d1 = pc[1] - y1;
+        let d2 = pc[2] - y2;
+        let d3 = pc[3] - y3;
+        let s0 = d0 * d0;
+        let s1 = d1 * d1;
+        let s2 = d2 * d2;
+        let s3 = d3 * d3;
+        acc.acc1[0] += y0 * s0;
+        acc.acc1[1] += y1 * s1;
+        acc.acc1[2] += y2 * s2;
+        acc.acc1[3] += y3 * s3;
+        acc.acc0[0] += (1.0 - y0) * s0;
+        acc.acc0[1] += (1.0 - y1) * s1;
+        acc.acc0[2] += (1.0 - y2) * s2;
+        acc.acc0[3] += (1.0 - y3) * s3;
+    }
+    for (&yt, &p) in t_rem.iter().zip(p_rem.iter()) {
+        let d = p - yt;
+        let s = d * d;
+        acc.tail1 += yt * s;
+        acc.tail0 += (1.0 - yt) * s;
+    }
+}
+
+#[inline]
+fn acc_balanced_sigmoid_sq_diff<const CLAMP: bool>(
+    acc: &mut BalancedAcc,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    let mut buf = [0.0_f64; SIGMOID_TILE];
+    for (tc, pc) in y_true.chunks(SIGMOID_TILE).zip(y_pred.chunks(SIGMOID_TILE)) {
+        let dst = &mut buf[..tc.len()];
+        fill_scaled_sigmoid::<CLAMP>(pc, sigma, dst);
+        acc_balanced_sq_diff(acc, tc, dst);
+    }
+}
+
+#[inline]
+fn balanced_sigmoid_rmse_with_counts(
+    y_true: &[f64],
+    y_pred: &[f64],
+    sigma: f64,
+    n0: usize,
+    n1: usize,
+) -> f64 {
+    let mut acc = BalancedAcc::default();
+    acc_balanced_sigmoid_sq_diff::<false>(&mut acc, sigma, y_true, y_pred);
+    acc.finalize(n0, n1)
 }
 
 #[inline]
@@ -487,6 +614,48 @@ pub fn r2_score(y_true: &[f64], y_pred: &[f64]) -> f64 {
     }
 }
 
+/// Ordinary sigmoid RMSE: `sqrt(mean((S_sigma(y_pred) - y_true)^2))`
+/// where `S_sigma(z) = 1 / (1 + exp(-sigma * z))`.
+///
+/// Returns `NaN` when slices are empty or `sigma` is non-finite or `<= 0.0`.
+///
+/// # Panics
+///
+/// Panics if `y_true.len() != y_pred.len()`.
+#[must_use]
+pub fn sigmoid_rmse(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+    assert_matching_len("sigmoid_rmse", y_true, y_pred);
+    if y_true.is_empty() || !sigma.is_finite() || sigma <= 0.0 {
+        return f64::NAN;
+    }
+    let mut acc = [0.0_f64; 4];
+    let mut tail = 0.0_f64;
+    acc_sigmoid_sq_diff::<false>(&mut acc, &mut tail, sigma, y_true, y_pred);
+    (reduce4(acc, tail) / (y_true.len() as f64)).sqrt()
+}
+
+/// Class-balanced sigmoid RMSE: `sqrt(0.5 * (MSE_1 + MSE_0))` where `MSE_c` is mean
+/// `(S_sigma(y_pred) - y_true)^2` over instances of binary class `c in {0, 1}`.
+///
+/// Returns `NaN` when slices are empty, `sigma` is non-finite or `<= 0.0`, either class
+/// has count `0`, or any label in `y_true` is not `0.0` or `1.0`.
+///
+/// # Panics
+///
+/// Panics if `y_true.len() != y_pred.len()`.
+#[must_use]
+pub fn balanced_sigmoid_rmse(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+    assert_matching_len("balanced_sigmoid_rmse", y_true, y_pred);
+    if y_true.is_empty() || !sigma.is_finite() || sigma <= 0.0 {
+        return f64::NAN;
+    }
+    let (n0, n1, valid_binary) = count_binary_classes(y_true);
+    if !valid_binary || n0 == 0 || n1 == 0 {
+        return f64::NAN;
+    }
+    balanced_sigmoid_rmse_with_counts(y_true, y_pred, sigma, n0, n1)
+}
+
 /// Dispatches evaluation to a built-in metric or user-provided custom callback.
 ///
 /// # Panics
@@ -500,12 +669,17 @@ pub fn evaluate_fitness(metric: &FitnessMetric, y_true: &[f64], y_pred: &[f64]) 
         FitnessMetric::Builtin(FitnessKind::Mae) => mae(y_true, y_pred),
         FitnessMetric::Builtin(FitnessKind::MaeInt) => mae_int(y_true, y_pred),
         FitnessMetric::Builtin(FitnessKind::R2) => r2_score(y_true, y_pred),
+        FitnessMetric::SigmoidRmse { sigma } => sigmoid_rmse(y_true, y_pred, *sigma),
+        FitnessMetric::BalancedSigmoidRmse { sigma } => {
+            balanced_sigmoid_rmse(y_true, y_pred, *sigma)
+        }
         FitnessMetric::Custom { func, .. } => func(y_true, y_pred),
     }
 }
 
-/// Fitness metric with target-side invariants (e.g. `R2` `mean` and `ss_tot`) precomputed once
-/// per target vector so repeated population evaluations avoid redundant scans of `y_true`.
+/// Fitness metric with target-side invariants (e.g. `R2` `mean` and `ss_tot`, or
+/// `BalancedSigmoidRmse` class counts) precomputed once per target vector so repeated
+/// population evaluations avoid redundant scans of `y_true`.
 #[derive(Clone, Copy)]
 pub(crate) enum PreparedMetric<'a> {
     Rmse,
@@ -516,6 +690,15 @@ pub(crate) enum PreparedMetric<'a> {
         mean: f64,
         ss_tot: f64,
         is_constant: bool,
+    },
+    SigmoidRmse {
+        sigma: f64,
+    },
+    BalancedSigmoidRmse {
+        sigma: f64,
+        n0: usize,
+        n1: usize,
+        valid_binary: bool,
     },
     Custom(&'a CustomFitnessFn),
 }
@@ -561,6 +744,16 @@ impl<'a> PreparedMetric<'a> {
                     is_constant: false,
                 }
             }
+            FitnessMetric::SigmoidRmse { sigma } => Self::SigmoidRmse { sigma: *sigma },
+            FitnessMetric::BalancedSigmoidRmse { sigma } => {
+                let (n0, n1, valid_binary) = count_binary_classes(y_true);
+                Self::BalancedSigmoidRmse {
+                    sigma: *sigma,
+                    n0,
+                    n1,
+                    valid_binary,
+                }
+            }
             FitnessMetric::Custom { func, .. } => Self::Custom(func),
         }
     }
@@ -592,6 +785,25 @@ impl<'a> PreparedMetric<'a> {
                     }
                 }
                 r2_scaled_fallback(y_true, y_pred, mean)
+            }
+            Self::SigmoidRmse { sigma } => sigmoid_rmse(y_true, y_pred, sigma),
+            Self::BalancedSigmoidRmse {
+                sigma,
+                n0,
+                n1,
+                valid_binary,
+            } => {
+                assert_matching_len("balanced_sigmoid_rmse", y_true, y_pred);
+                if y_true.is_empty()
+                    || !sigma.is_finite()
+                    || sigma <= 0.0
+                    || !valid_binary
+                    || n0 == 0
+                    || n1 == 0
+                {
+                    return f64::NAN;
+                }
+                balanced_sigmoid_rmse_with_counts(y_true, y_pred, sigma, n0, n1)
             }
             Self::Custom(func) => func(y_true, y_pred),
         }
@@ -631,6 +843,18 @@ enum TiledAccState {
         ss_tot: f64,
         acc: [f64; 4],
         tail: f64,
+    },
+    SigmoidRmse {
+        sigma: f64,
+        acc: [f64; 4],
+        tail: f64,
+    },
+    BalancedSigmoidRmse {
+        sigma: f64,
+        n0: usize,
+        n1: usize,
+        valid: bool,
+        acc: BalancedAcc,
     },
     Unsupported,
 }
@@ -684,6 +908,23 @@ impl TiledFitnessAcc {
                     }
                 }
             }
+            PreparedMetric::SigmoidRmse { sigma } => TiledAccState::SigmoidRmse {
+                sigma,
+                acc: [0.0; 4],
+                tail: 0.0,
+            },
+            PreparedMetric::BalancedSigmoidRmse {
+                sigma,
+                n0,
+                n1,
+                valid_binary,
+            } => TiledAccState::BalancedSigmoidRmse {
+                sigma,
+                n0,
+                n1,
+                valid: valid_binary && n0 > 0 && n1 > 0 && sigma.is_finite() && sigma > 0.0,
+                acc: BalancedAcc::default(),
+            },
             PreparedMetric::Custom(_) => TiledAccState::Unsupported,
         };
         Self { state }
@@ -716,6 +957,18 @@ impl TiledFitnessAcc {
                     } else if v != *target {
                         *all_exact = false;
                     }
+                }
+            }
+            TiledAccState::SigmoidRmse { sigma, acc, tail } => {
+                if sigma.is_finite() && *sigma > 0.0 {
+                    acc_sigmoid_sq_diff::<CLAMP>(acc, tail, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::BalancedSigmoidRmse {
+                sigma, valid, acc, ..
+            } => {
+                if *valid {
+                    acc_balanced_sigmoid_sq_diff::<CLAMP>(acc, *sigma, y_true, y_pred);
                 }
             }
             TiledAccState::Unsupported => {}
@@ -781,6 +1034,20 @@ impl TiledFitnessAcc {
                 } else {
                     None
                 }
+            }
+            TiledAccState::SigmoidRmse { sigma, acc, tail } => {
+                if !sigma.is_finite() || sigma <= 0.0 {
+                    return Some(f64::NAN);
+                }
+                Some((reduce4(acc, tail) / (n as f64)).sqrt())
+            }
+            TiledAccState::BalancedSigmoidRmse {
+                n0, n1, valid, acc, ..
+            } => {
+                if !valid {
+                    return Some(f64::NAN);
+                }
+                Some(acc.finalize(n0, n1))
             }
             TiledAccState::Unsupported => None,
         }
@@ -1057,5 +1324,372 @@ mod tests {
         let mut acc_mi = TiledFitnessAcc::new(&mae_int_prep);
         acc_mi.push_clamped_tile(&y_true[..5], &[1.5, f64::INFINITY, f64::NAN, -2e12, 0.5]);
         assert!(acc_mi.finish(5).unwrap().is_nan());
+    }
+
+    fn scalar_ref_sigmoid_rmse(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+        let sum: f64 = y_true
+            .iter()
+            .zip(y_pred.iter())
+            .map(|(&y, &z)| {
+                let d = crate::functions::sigmoid(sigma * z) - y;
+                d * d
+            })
+            .sum();
+        (sum / (y_true.len() as f64)).sqrt()
+    }
+
+    fn scalar_ref_balanced_sigmoid_rmse(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut n0 = 0usize;
+        let mut n1 = 0usize;
+        for (&y, &z) in y_true.iter().zip(y_pred.iter()) {
+            let d = crate::functions::sigmoid(sigma * z) - y;
+            if y == 0.0 {
+                s0 += d * d;
+                n0 += 1;
+            } else {
+                s1 += d * d;
+                n1 += 1;
+            }
+        }
+        (0.5 * (s1 / (n1 as f64) + s0 / (n0 as f64))).sqrt()
+    }
+
+    #[test]
+    fn sigmoid_and_balanced_sigmoid_rmse_edge_cases_return_nan() {
+        // Empty slices
+        assert!(sigmoid_rmse(&[], &[], 1.0).is_nan());
+        assert!(balanced_sigmoid_rmse(&[], &[], 1.0).is_nan());
+
+        // Invalid sigma values
+        let y = [0.0, 1.0, 0.0, 1.0];
+        let z = [-1.0, 1.0, -0.5, 0.5];
+        for bad_sigma in [0.0, -0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(sigmoid_rmse(&y, &z, bad_sigma).is_nan());
+            assert!(balanced_sigmoid_rmse(&y, &z, bad_sigma).is_nan());
+
+            let m_ord = FitnessMetric::SigmoidRmse { sigma: bad_sigma };
+            let m_bal = FitnessMetric::BalancedSigmoidRmse { sigma: bad_sigma };
+            for metric in [&m_ord, &m_bal] {
+                let prepared = PreparedMetric::prepare(metric, &y);
+                assert!(prepared.evaluate(&y, &z).is_nan());
+                let mut acc = TiledFitnessAcc::new(&prepared);
+                acc.push_tile(&y, &z);
+                assert!(acc.finish(y.len()).unwrap().is_nan());
+            }
+        }
+
+        // Single-class targets return NaN for balanced_sigmoid_rmse (and tiled/prepared).
+        for single in [&[0.0, 0.0, 0.0, 0.0][..], &[1.0, 1.0, 1.0, 1.0][..]] {
+            assert!(balanced_sigmoid_rmse(single, &z, 1.0).is_nan());
+            let m_bal = FitnessMetric::balanced_sigmoid_rmse(1.0).unwrap();
+            let prep = PreparedMetric::prepare(&m_bal, single);
+            assert!(prep.evaluate(single, &z).is_nan());
+            let mut acc = TiledFitnessAcc::new(&prep);
+            acc.push_tile(single, &z);
+            assert!(acc.finish(single.len()).unwrap().is_nan());
+        }
+
+        // Non-binary labels return NaN for balanced_sigmoid_rmse.
+        for bad_y in [
+            [0.0, 0.5, 1.0, 0.0],
+            [0.0, -1.0, 1.0, 0.0],
+            [0.0, 2.0, 1.0, 0.0],
+            [0.0, f64::NAN, 1.0, 0.0],
+            [0.0, f64::INFINITY, 1.0, 0.0],
+        ] {
+            assert!(balanced_sigmoid_rmse(&bad_y, &z, 1.0).is_nan());
+            let m_bal = FitnessMetric::balanced_sigmoid_rmse(1.0).unwrap();
+            let prep = PreparedMetric::prepare(&m_bal, &bad_y);
+            assert!(prep.evaluate(&bad_y, &z).is_nan());
+            let mut acc = TiledFitnessAcc::new(&prep);
+            acc.push_tile(&bad_y, &z);
+            assert!(acc.finish(bad_y.len()).unwrap().is_nan());
+        }
+
+        // NaN prediction propagates cleanly through both metrics and tiled accumulators.
+        let z_nan = [-1.0, f64::NAN, 0.5, 1.0];
+        assert!(sigmoid_rmse(&y, &z_nan, 1.0).is_nan());
+        assert!(balanced_sigmoid_rmse(&y, &z_nan, 1.0).is_nan());
+        for metric in [
+            FitnessMetric::sigmoid_rmse(1.0).unwrap(),
+            FitnessMetric::balanced_sigmoid_rmse(1.0).unwrap(),
+        ] {
+            let prep = PreparedMetric::prepare(&metric, &y);
+            let mut acc = TiledFitnessAcc::new(&prep);
+            acc.push_tile(&y, &z_nan);
+            assert!(acc.finish(y.len()).unwrap().is_nan());
+        }
+
+        // Exact extremes: sigmoid(+inf) = 1.0, sigmoid(-inf) = 0.0 -> zero error.
+        let z_inf = [
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ];
+        assert_eq!(sigmoid_rmse(&y, &z_inf, 1.0), 0.0);
+        assert_eq!(balanced_sigmoid_rmse(&y, &z_inf, 1.0), 0.0);
+    }
+
+    #[test]
+    fn balanced_equals_ordinary_when_class_counts_are_equal() {
+        for n_per_class in [3usize, 128, 260] {
+            let n = 2 * n_per_class;
+            let y: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 }).collect();
+            let z: Vec<f64> = (0..n)
+                .map(|i| ((i as f64) * 0.137).sin() * 4.5 - 0.3)
+                .collect();
+
+            for sigma in [0.001, 0.1, 1.0, 5.0] {
+                let ord = sigmoid_rmse(&y, &z, sigma);
+                let bal = balanced_sigmoid_rmse(&y, &z, sigma);
+                assert!(
+                    (bal - ord).abs() <= 1e-15,
+                    "equal-class mismatch for n={n}, sigma={sigma}: bal={bal}, ord={ord}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn balanced_sigmoid_rmse_is_invariant_under_class_replication() {
+        let base_n = 60usize;
+        let base_y: Vec<f64> = (0..base_n)
+            .map(|i| if i < 17 { 1.0 } else { 0.0 })
+            .collect();
+        let base_z: Vec<f64> = (0..base_n)
+            .map(|i| ((i as f64) * 0.29 - 4.0) * 0.7)
+            .collect();
+
+        for sigma in [0.01, 1.0, 3.0] {
+            let base_bal = balanced_sigmoid_rmse(&base_y, &base_z, sigma);
+            let base_ord = sigmoid_rmse(&base_y, &base_z, sigma);
+
+            for k in [2usize, 5, 10] {
+                for replicated_class in [0.0_f64, 1.0_f64] {
+                    let mut rep_y = Vec::new();
+                    let mut rep_z = Vec::new();
+                    for (&y, &z) in base_y.iter().zip(base_z.iter()) {
+                        let copies = if y == replicated_class { k } else { 1 };
+                        for _ in 0..copies {
+                            rep_y.push(y);
+                            rep_z.push(z);
+                        }
+                    }
+
+                    let rep_bal = balanced_sigmoid_rmse(&rep_y, &rep_z, sigma);
+                    assert!(
+                        (rep_bal - base_bal).abs() <= 1e-14,
+                        "replication invariance failed (sigma={sigma}, k={k}, class={replicated_class}): base={base_bal}, rep={rep_bal}"
+                    );
+
+                    // Also verify via TiledFitnessAcc over multiple tiles.
+                    let metric = FitnessMetric::balanced_sigmoid_rmse(sigma).unwrap();
+                    let prep = PreparedMetric::prepare(&metric, &rep_y);
+                    let mut acc = TiledFitnessAcc::new(&prep);
+                    for (tc, pc) in rep_y.chunks(256).zip(rep_z.chunks(256)) {
+                        acc.push_tile(tc, pc);
+                    }
+                    let tiled_bal = acc.finish(rep_y.len()).unwrap();
+                    assert!(
+                        (tiled_bal - base_bal).abs() <= 1e-14,
+                        "tiled replication invariance failed (sigma={sigma}, k={k}, class={replicated_class})"
+                    );
+
+                    // Ordinary sigmoid RMSE must shift when one class is replicated.
+                    let rep_ord = sigmoid_rmse(&rep_y, &rep_z, sigma);
+                    assert!(
+                        (rep_ord - base_ord).abs() > 1e-4,
+                        "expected ordinary sigmoid RMSE to change under class replication"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sigmoid_objectives_depend_substantially_on_sigma() {
+        let y = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let z = [-3.0, -2.5, -4.0, 3.0, 2.5, -1.5, 4.0, -2.0, 3.5, -3.5];
+
+        let ord_small = sigmoid_rmse(&y, &z, 0.001);
+        let ord_unit = sigmoid_rmse(&y, &z, 1.0);
+        assert!(
+            (ord_small - ord_unit).abs() > 0.3,
+            "expected substantial sigma sensitivity in sigmoid_rmse: small={ord_small}, unit={ord_unit}"
+        );
+
+        let bal_small = balanced_sigmoid_rmse(&y, &z, 0.001);
+        let bal_unit = balanced_sigmoid_rmse(&y, &z, 1.0);
+        assert!(
+            (bal_small - bal_unit).abs() > 0.3,
+            "expected substantial sigma sensitivity in balanced_sigmoid_rmse: small={bal_small}, unit={bal_unit}"
+        );
+
+        // Verify dispatch through evaluate_fitness and TiledFitnessAcc respects sigma too.
+        let m_small = FitnessMetric::balanced_sigmoid_rmse(0.001).unwrap();
+        let m_unit = FitnessMetric::balanced_sigmoid_rmse(1.0).unwrap();
+        assert_eq!(
+            evaluate_fitness(&m_small, &y, &z).to_bits(),
+            bal_small.to_bits()
+        );
+        assert_eq!(
+            evaluate_fitness(&m_unit, &y, &z).to_bits(),
+            bal_unit.to_bits()
+        );
+    }
+
+    #[test]
+    fn sigmoid_population_batched_tiled_and_multithreaded_parity() {
+        use rayon::prelude::*;
+
+        let n = 519usize;
+        let y_true: Vec<f64> = (0..n).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
+        let pop: Vec<Vec<f64>> = (0..16usize)
+            .map(|ind| {
+                (0..n)
+                    .map(|i| {
+                        let base = (((i * 7 + ind * 13) as f64) * 0.071).cos() * 6.0;
+                        if i % 37 == ind % 37 {
+                            base * 1e13
+                        } else {
+                            base
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        for metric in [
+            FitnessMetric::sigmoid_rmse(0.001).unwrap(),
+            FitnessMetric::sigmoid_rmse(1.0).unwrap(),
+            FitnessMetric::balanced_sigmoid_rmse(0.001).unwrap(),
+            FitnessMetric::balanced_sigmoid_rmse(1.0).unwrap(),
+        ] {
+            let sigma = metric.sigma().unwrap();
+            let prepared = PreparedMetric::prepare(&metric, &y_true);
+            assert!(prepared.supports_tiled_eval());
+
+            // Sequential per-individual evaluation + parity against scalar reference & multiple tile shapes.
+            let seq_scores: Vec<f64> = pop
+                .iter()
+                .map(|preds| {
+                    let full = evaluate_fitness(&metric, &y_true, preds);
+                    let prep = prepared.evaluate(&y_true, preds);
+                    assert_eq!(full.to_bits(), prep.to_bits());
+
+                    let scalar_ref = match metric {
+                        FitnessMetric::SigmoidRmse { .. } => {
+                            scalar_ref_sigmoid_rmse(&y_true, preds, sigma)
+                        }
+                        FitnessMetric::BalancedSigmoidRmse { .. } => {
+                            scalar_ref_balanced_sigmoid_rmse(&y_true, preds, sigma)
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        (full - scalar_ref).abs() <= 2e-15,
+                        "SIMD vs scalar diff {:e} > 2e-15 for {metric:?}",
+                        (full - scalar_ref).abs()
+                    );
+
+                    // 256-tile chunks: bit-exact parity with full-slice.
+                    let mut acc256 = TiledFitnessAcc::new(&prepared);
+                    for (tc, pc) in y_true.chunks(256).zip(preds.chunks(256)) {
+                        acc256.push_tile(tc, pc);
+                    }
+                    let tiled256 = acc256.finish(n).unwrap();
+                    assert_eq!(full.to_bits(), tiled256.to_bits());
+
+                    // Oversized single tile (> 256) and non-multiple-of-4 tiles (137): <= 2e-15.
+                    let mut acc_big = TiledFitnessAcc::new(&prepared);
+                    acc_big.push_tile(&y_true, preds);
+                    let tiled_big = acc_big.finish(n).unwrap();
+                    assert_eq!(full.to_bits(), tiled_big.to_bits());
+
+                    let mut acc137 = TiledFitnessAcc::new(&prepared);
+                    for (tc, pc) in y_true.chunks(137).zip(preds.chunks(137)) {
+                        acc137.push_tile(tc, pc);
+                    }
+                    let tiled137 = acc137.finish(n).unwrap();
+                    assert!(
+                        (full - tiled137).abs() <= 2e-15,
+                        "137-tile mismatch {:e} > 2e-15 for {metric:?}",
+                        (full - tiled137).abs()
+                    );
+
+                    // Clamped tile matches pre-clamped push_tile bit-for-bit.
+                    let clamped: Vec<f64> = preds
+                        .iter()
+                        .map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX))
+                        .collect();
+                    let mut acc_pre = TiledFitnessAcc::new(&prepared);
+                    let mut acc_fused = TiledFitnessAcc::new(&prepared);
+                    for ((tc, cc), uc) in y_true
+                        .chunks(256)
+                        .zip(clamped.chunks(256))
+                        .zip(preds.chunks(256))
+                    {
+                        acc_pre.push_tile(tc, cc);
+                        acc_fused.push_clamped_tile(tc, uc);
+                    }
+                    assert_eq!(
+                        acc_fused.finish(n).unwrap().to_bits(),
+                        acc_pre.finish(n).unwrap().to_bits()
+                    );
+
+                    tiled256
+                })
+                .collect();
+
+            // Multi-threaded 4-thread population evaluation must be bit-exact with 1-thread.
+            let pool4 = crate::utils::cached_thread_pool(4)
+                .unwrap()
+                .expect("expected 4-thread pool");
+            let par_scores: Vec<f64> = pool4.install(|| {
+                pop.par_iter()
+                    .map(|preds| {
+                        let mut acc = TiledFitnessAcc::new(&prepared);
+                        for (tc, pc) in y_true.chunks(256).zip(preds.chunks(256)) {
+                            acc.push_tile(tc, pc);
+                        }
+                        acc.finish(n).unwrap()
+                    })
+                    .collect()
+            });
+
+            assert_eq!(seq_scores.len(), par_scores.len());
+            for (idx, (&s1, &s4)) in seq_scores.iter().zip(par_scores.iter()).enumerate() {
+                assert_eq!(
+                    s1.to_bits(),
+                    s4.to_bits(),
+                    "1t vs 4t bit mismatch for individual {idx} on {metric:?}"
+                );
+            }
+        }
+
+        // Tiny sigma (1e-13) where pre-clamping 5e14 -> 1e12 materially changes the sigmoid output.
+        let y_small = [0.0, 1.0, 0.0, 1.0, 1.0];
+        let unclamped = [5e14, -5e14, f64::INFINITY, f64::NEG_INFINITY, 0.0];
+        let clamped: Vec<f64> = unclamped
+            .iter()
+            .map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX))
+            .collect();
+        for metric in [
+            FitnessMetric::sigmoid_rmse(1e-13).unwrap(),
+            FitnessMetric::balanced_sigmoid_rmse(1e-13).unwrap(),
+        ] {
+            let prep = PreparedMetric::prepare(&metric, &y_small);
+            let mut acc_pre = TiledFitnessAcc::new(&prep);
+            acc_pre.push_tile(&y_small, &clamped);
+            let mut acc_fused = TiledFitnessAcc::new(&prep);
+            acc_fused.push_clamped_tile(&y_small, &unclamped);
+            assert_eq!(
+                acc_fused.finish(y_small.len()).unwrap().to_bits(),
+                acc_pre.finish(y_small.len()).unwrap().to_bits()
+            );
+        }
     }
 }

@@ -1,29 +1,38 @@
 use super::block::{
-    combine_two_sigs_lhs_mut, combine_two_sigs_rhs_mut, eval_clamped_slice, one_tree_delta,
-    one_tree_delta_from_sigmoid, two_trees_delta_from_sigmoid, SlimBlock,
+    accumulate_slice_in_place, combine_two_sigs_lhs_mut, combine_two_sigs_rhs_mut,
+    eval_clamped_slice, one_tree_delta, one_tree_delta_from_sigmoid, two_trees_delta_from_sigmoid,
+    SlimBlock,
 };
 use super::config::SlimConfig;
 use super::individual::{InflatedBlock, SlimIndividual};
 use super::population::{SlimPopulation, SlimWorkerScratch};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig, ScratchPool,
+    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, ReportConfig,
+    ScratchPool,
 };
 use crate::fitness::PreparedMetric;
+use crate::functions::clamp_slice_in_place;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, tournament_select_index};
 use crate::tree::{
     create_grow_random_tree, initialize_trees, EvalScratch, ExprKey, ExprNode, TreeSpec,
 };
-use crate::types::{Matrix, Result, SlimVersion};
+use crate::types::{Matrix, Result, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 const EXPR_CACHE_MAX_ENTRIES: usize = 4_096;
+const BLOCK_TEST_CACHE_PRUNE_THRESHOLD: usize = 4_096;
+const BLOCK_TEST_CACHE_MAX_ENTRIES: usize = 8_192;
 
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type BlockTestCache = HashMap<usize, (Weak<SlimBlock>, Vec<f64>), FxBuildHasher>;
 type SlimExprCache = BoundedExprCache<Arc<Vec<f64>>>;
 
 #[inline]
@@ -42,6 +51,14 @@ pub struct SlimGenerationSnapshot<'a> {
     pub elite: &'a SlimIndividual,
     /// Test fitness evaluated for `elite` on this generation, if enabled and available.
     pub elite_test_fitness: Option<f64>,
+    /// Clamped test predictions `P(x_test)` for `elite`, populated whenever per-generation test evaluation is active.
+    pub elite_test_predictions: Option<&'a [f64]>,
+    /// Total node count summed across all individuals in this generation's population.
+    pub pop_nodes: usize,
+    /// Number of individuals in this generation's population.
+    pub pop_size: usize,
+    /// Elapsed wall-clock time in seconds for this generation.
+    pub elapsed_secs: f64,
 }
 
 /// Immutable per-run context shared across SLIM initialization, evolution, and reporting.
@@ -82,10 +99,19 @@ impl TestEvalScratch {
     }
 }
 
-/// Mutable per-run output state (buffered CSV writer and elite test evaluation buffers).
+enum LastEliteTestIdentity {
+    None,
+    Blocks(Vec<Weak<SlimBlock>>),
+    TestSems(Vec<Weak<Vec<f64>>>),
+}
+
+/// Mutable per-run output state (buffered CSV writer and elite test evaluation buffers/caches).
 struct SlimOutputState {
     log_writer: Option<GenerationLogWriter>,
     test_scratch: TestEvalScratch,
+    block_test_cache: BlockTestCache,
+    elite_test_preds: Vec<f64>,
+    last_elite: LastEliteTestIdentity,
 }
 
 enum OffspringPlan {
@@ -182,7 +208,14 @@ fn plan_deflate<R: Rng>(
         } else {
             let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
             let block = sample_delta_block(parent.version, ms, cfg.init_depth, &ctx.spec, rng);
-            plan_inflate_block(p_idx, block, cache)
+            if cfg
+                .max_depth
+                .is_some_and(|max_d| parent.predicted_depth_with(&block) > max_d)
+            {
+                OffspringPlan::Copy(p_idx)
+            } else {
+                plan_inflate_block(p_idx, block, cache)
+            }
         }
     } else {
         let remove_idx = rng.gen_range(1..parent.size);
@@ -332,27 +365,153 @@ fn eval_train_delta_block(
     }
 }
 
-fn eval_elite_test_fitness(
-    ctx: &SlimRunContext<'_>,
-    ind: &SlimIndividual,
-    test_scratch: &mut TestEvalScratch,
-) -> Result<Option<f64>> {
-    if !ctx.needs_per_gen_test || ind.test_fitness.is_some() {
-        return Ok(ind.test_fitness);
+fn blocks_match_last(last: &LastEliteTestIdentity, blocks: &[Arc<SlimBlock>]) -> bool {
+    match last {
+        LastEliteTestIdentity::Blocks(prev) => {
+            prev.len() == blocks.len()
+                && prev
+                    .iter()
+                    .zip(blocks.iter())
+                    .all(|(w, b)| w.upgrade().is_some_and(|u| Arc::ptr_eq(&u, b)))
+        }
+        LastEliteTestIdentity::None | LastEliteTestIdentity::TestSems(_) => false,
     }
-    let (Some((x_test, y_test)), Some(metric)) = (ctx.test_pair, ctx.test_metric.as_ref()) else {
-        return Ok(None);
-    };
-    if ctx.config.reconstruct {
-        let preds = ind.predict_with_scratch(
+}
+
+fn sems_match_last(last: &LastEliteTestIdentity, sems: &[Arc<Vec<f64>>]) -> bool {
+    match last {
+        LastEliteTestIdentity::TestSems(prev) => {
+            prev.len() == sems.len()
+                && prev
+                    .iter()
+                    .zip(sems.iter())
+                    .all(|(w, s)| w.upgrade().is_some_and(|u| Arc::ptr_eq(&u, s)))
+        }
+        LastEliteTestIdentity::None | LastEliteTestIdentity::Blocks(_) => false,
+    }
+}
+
+fn accumulate_block_test_sem(
+    cache: &mut BlockTestCache,
+    block: &Arc<SlimBlock>,
+    x_test: &Matrix,
+    operator: SlimOperator,
+    is_first: bool,
+    preds: &mut Vec<f64>,
+    test_scratch: &mut TestEvalScratch,
+) -> Result<()> {
+    let key = Arc::as_ptr(block) as usize;
+    if let Some((weak, sem)) = cache.get(&key) {
+        if weak.upgrade().is_some_and(|b| Arc::ptr_eq(&b, block)) {
+            if is_first {
+                preds.clear();
+                preds.extend_from_slice(sem);
+            } else {
+                accumulate_slice_in_place(preds, sem, operator);
+            }
+            return Ok(());
+        }
+    }
+
+    // Remove any dead/stale ABA slot for this address and prune dead entries when large.
+    cache.remove(&key);
+    if cache.len() > BLOCK_TEST_CACHE_PRUNE_THRESHOLD {
+        cache.retain(|_, (weak, _)| weak.strong_count() > 0);
+    }
+
+    if cache.len() < BLOCK_TEST_CACHE_MAX_ENTRIES {
+        let sem = block.eval_with_scratch(
+            x_test,
+            &mut test_scratch.scratch,
+            &mut test_scratch.tmp_buf,
+        )?;
+        if is_first {
+            preds.clear();
+            preds.extend_from_slice(&sem);
+        } else {
+            accumulate_slice_in_place(preds, &sem, operator);
+        }
+        cache.insert(key, (Arc::downgrade(block), sem));
+    } else {
+        block.eval_into(
             x_test,
             &mut test_scratch.scratch,
             &mut test_scratch.block_buf,
             &mut test_scratch.tmp_buf,
         )?;
-        Ok(Some(metric.evaluate(y_test, &preds)))
+        if is_first {
+            preds.clear();
+            preds.extend_from_slice(&test_scratch.block_buf);
+        } else {
+            accumulate_slice_in_place(preds, &test_scratch.block_buf, operator);
+        }
+    }
+    Ok(())
+}
+
+fn eval_elite_test_and_preds(
+    ctx: &SlimRunContext<'_>,
+    ind: &SlimIndividual,
+    out: &mut SlimOutputState,
+) -> Result<(Option<f64>, bool)> {
+    if !ctx.needs_per_gen_test {
+        return Ok((ind.test_fitness, false));
+    }
+    let (Some((x_test, y_test)), Some(metric)) = (ctx.test_pair, ctx.test_metric.as_ref()) else {
+        return Ok((ind.test_fitness, false));
+    };
+
+    let operator = ind.version.operator();
+    if ctx.config.reconstruct {
+        let Some(blocks) = ind.blocks.as_deref() else {
+            return Ok((ind.test_fitness, false));
+        };
+        if blocks.is_empty() {
+            return Ok((ind.test_fitness, false));
+        }
+        if !blocks_match_last(&out.last_elite, blocks) {
+            for (i, block) in blocks.iter().enumerate() {
+                accumulate_block_test_sem(
+                    &mut out.block_test_cache,
+                    block,
+                    x_test,
+                    operator,
+                    i == 0,
+                    &mut out.elite_test_preds,
+                    &mut out.test_scratch,
+                )?;
+            }
+            clamp_slice_in_place(&mut out.elite_test_preds, CLAMP_MIN, CLAMP_MAX);
+            out.last_elite =
+                LastEliteTestIdentity::Blocks(blocks.iter().map(Arc::downgrade).collect());
+        }
+        let score = match ind.test_fitness {
+            Some(existing) => existing,
+            None => metric.evaluate(y_test, &out.elite_test_preds),
+        };
+        Ok((Some(score), true))
     } else {
-        Ok(ind.compute_test_fitness_from_semantics(y_test, metric))
+        let Some(sems) = ind.test_semantics() else {
+            return Ok((ind.test_fitness, false));
+        };
+        let Some((first, rest)) = sems.split_first() else {
+            return Ok((ind.test_fitness, false));
+        };
+        if !sems_match_last(&out.last_elite, sems) {
+            out.elite_test_preds.clear();
+            out.elite_test_preds.extend_from_slice(first);
+            for block_sem in rest {
+                accumulate_slice_in_place(&mut out.elite_test_preds, block_sem, operator);
+            }
+            clamp_slice_in_place(&mut out.elite_test_preds, CLAMP_MIN, CLAMP_MAX);
+            out.last_elite =
+                LastEliteTestIdentity::TestSems(sems.iter().map(Arc::downgrade).collect());
+        }
+        let score = match ind.test_fitness {
+            Some(existing) => existing,
+            None => metric.evaluate(y_test, &out.elite_test_preds),
+        };
+        Ok((Some(score), true))
     }
 }
 
@@ -376,27 +535,28 @@ where
     let (elite_indices, best_idx) =
         get_best_indices(&population.fit, n_elites, ctx.config.minimization);
 
-    let (elites, final_elite, elite_fit, elite_test_fit, elite_nodes) = if is_final {
+    let (elites, final_elite, elite_fit, elite_test_fit, has_test_preds, elite_nodes) = if is_final
+    {
         let mut best = population.individuals[best_idx].clone();
-        best.test_fitness = eval_elite_test_fitness(ctx, &best, &mut out.test_scratch)?;
+        let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, &best, out)?;
+        best.test_fitness = test_fit;
         let fit = best.fitness.unwrap_or(f64::NAN);
-        let test_fit = best.test_fitness;
         let nodes = best.nodes_count;
-        (Vec::new(), Some(best), fit, test_fit, nodes)
+        (Vec::new(), Some(best), fit, test_fit, has_preds, nodes)
     } else {
         let mut elites: Vec<SlimIndividual> = elite_indices
             .iter()
             .map(|&i| population.individuals[i].clone())
             .collect();
         let best_ref = elites.first().unwrap_or(&population.individuals[best_idx]);
-        let test_fit = eval_elite_test_fitness(ctx, best_ref, &mut out.test_scratch)?;
+        let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, best_ref, out)?;
         let fit = best_ref.fitness.unwrap_or(f64::NAN);
         let nodes = best_ref.nodes_count;
         // Propagate evaluated test_fitness to the surviving best elite to skip re-eval.
         if let Some(first_elite) = elites.first_mut() {
             first_elite.test_fitness = test_fit;
         }
-        (elites, None, fit, test_fit, nodes)
+        (elites, None, fit, test_fit, has_preds, nodes)
     };
 
     let report = GenerationReport {
@@ -430,6 +590,10 @@ where
         generation,
         elite: best_ref,
         elite_test_fitness: elite_test_fit,
+        elite_test_predictions: has_test_preds.then_some(out.elite_test_preds.as_slice()),
+        pop_nodes: population.nodes_count,
+        pop_size: population.individuals.len(),
+        elapsed_secs: timing,
     });
 
     Ok((elites, final_elite))
@@ -657,6 +821,9 @@ where
             None => None,
         },
         test_scratch: TestEvalScratch::new(),
+        block_test_cache: HashMap::with_hasher(FxBuildHasher::default()),
+        elite_test_preds: Vec::new(),
+        last_elite: LastEliteTestIdentity::None,
     };
 
     let (mut population, gen0_timing) =
@@ -1232,5 +1399,63 @@ mod tests {
                 base.test_fitness.unwrap().to_bits()
             );
         }
+    }
+
+    #[test]
+    fn block_test_cache_reuses_live_blocks_prunes_dead_and_caps_entries() {
+        let x_test = Matrix::from_rows(&[vec![1.0, 2.0], vec![-0.5, 3.0]]).unwrap();
+        let mut cache: BlockTestCache = HashMap::with_hasher(FxBuildHasher::default());
+        let mut preds = Vec::new();
+        let mut scratch = TestEvalScratch::new();
+
+        // Insert dead Weak entries above prune threshold; next miss must prune them.
+        for i in 0..=BLOCK_TEST_CACHE_PRUNE_THRESHOLD {
+            let dead = Arc::new(SlimBlock::Base(ExprNode::Constant(i as f64)));
+            accumulate_block_test_sem(
+                &mut cache,
+                &dead,
+                &x_test,
+                SlimOperator::Sum,
+                true,
+                &mut preds,
+                &mut scratch,
+            )
+            .unwrap();
+        }
+        assert_eq!(cache.len(), BLOCK_TEST_CACHE_PRUNE_THRESHOLD + 1);
+
+        let fresh = Arc::new(SlimBlock::Base(ExprNode::Constant(42.0)));
+        accumulate_block_test_sem(
+            &mut cache,
+            &fresh,
+            &x_test,
+            SlimOperator::Sum,
+            true,
+            &mut preds,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(preds, vec![42.0, 42.0]);
+        assert_eq!(cache.len(), 1);
+
+        // Live entries past BLOCK_TEST_CACHE_MAX_ENTRIES are capped without failing evaluation.
+        let mut live = Vec::with_capacity(BLOCK_TEST_CACHE_MAX_ENTRIES + 8);
+        live.push(fresh);
+        for i in 0..(BLOCK_TEST_CACHE_MAX_ENTRIES + 4) {
+            let block = Arc::new(SlimBlock::Base(ExprNode::Constant(i as f64)));
+            accumulate_block_test_sem(
+                &mut cache,
+                &block,
+                &x_test,
+                SlimOperator::Sum,
+                true,
+                &mut preds,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(preds, vec![i as f64, i as f64]);
+            live.push(block);
+        }
+        assert_eq!(cache.len(), BLOCK_TEST_CACHE_MAX_ENTRIES);
     }
 }

@@ -1,6 +1,6 @@
 use super::block::{
     accumulate_slice_in_place, aggregate_arc_semantics, aggregate_unclamped_and_eval, clamp_into,
-    combine_unclamped_and_eval, eval_clamped_slice, SlimBlock,
+    combine_unclamped_and_eval, eval_clamped_slice, subtract_unclamped_and_eval, SlimBlock,
 };
 use crate::fitness::{evaluate_fitness, PreparedMetric};
 use crate::fs_io::{load_json, save_json_atomic};
@@ -13,6 +13,9 @@ use crate::utils::{check_matching_samples, check_n_features};
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::Path;
 use std::sync::Arc;
+
+const FAST_DEFLATE_MIN_SIZE: usize = 5;
+const MAX_DEFLATES_SINCE_REFOLD: u8 = 32;
 
 fn clone_without<T: Clone>(slice: &[T], remove_idx: usize) -> Vec<T> {
     let mut out = Vec::with_capacity(slice.len() - 1);
@@ -258,6 +261,8 @@ pub struct SlimIndividual {
     train_agg: Option<Arc<Vec<f64>>>,
     #[serde(skip)]
     test_semantics: Option<Vec<Arc<Vec<f64>>>>,
+    #[serde(skip)]
+    deflates_since_refold: u8,
 }
 
 impl PartialEq for SlimIndividual {
@@ -309,6 +314,7 @@ impl SlimIndividual {
             train_semantics,
             train_agg,
             test_semantics,
+            deflates_since_refold: 0,
         }
     }
 
@@ -558,6 +564,7 @@ impl SlimIndividual {
             train_semantics: self.train_semantics.clone(),
             train_agg: self.train_agg.clone(),
             test_semantics: self.test_semantics.clone(),
+            deflates_since_refold: self.deflates_since_refold,
         }
     }
 
@@ -641,6 +648,7 @@ impl SlimIndividual {
         );
         child.n_features = self.n_features;
         child.fitness = Some(score);
+        child.deflates_since_refold = self.deflates_since_refold;
         child
     }
 
@@ -675,8 +683,12 @@ impl SlimIndividual {
         ))
     }
 
-    /// Removes delta block at `remove_idx`, recomputes the exact left-fold `train_agg` in L1
-    /// tiles, and scores training fitness in one fused pass.
+    /// Removes delta block at `remove_idx`, updates `train_agg`, and scores training fitness
+    /// in one fused L1-tiled pass.
+    ///
+    /// Uses `O(N)` additive subtraction for [`SlimOperator::Sum`] when `self.size > 4`,
+    /// `self.deflates_since_refold < 32`, and all operands pass the magnitude/finiteness guard;
+    /// otherwise performs an exact left-fold refold and resets `deflates_since_refold` to `0`.
     pub(super) fn without_block(
         &self,
         remove_idx: usize,
@@ -698,22 +710,48 @@ impl SlimIndividual {
         let nodes_collection = clone_without(&self.nodes_collection, remove_idx);
         let depth_collection = clone_without(&self.depth_collection, remove_idx);
 
-        // Recompute exact left-fold when >= 2 blocks remain so IEEE-754 bits stay identical.
-        let (train_agg, fitness) = match train_semantics.len() {
-            0 => (None, None),
+        let operator = self.version.operator();
+        let (train_agg, fitness, deflates_since_refold) = match train_semantics.len() {
+            0 => (None, None, 0u8),
             1 => {
                 let score = eval_clamped_slice(&train_semantics[0], y_train, metric, clamp_buf);
-                (Some(Arc::clone(&train_semantics[0])), Some(score))
+                (Some(Arc::clone(&train_semantics[0])), Some(score), 0u8)
             }
             _ => {
-                let (agg, score) = aggregate_unclamped_and_eval(
-                    &train_semantics,
-                    self.version.operator(),
-                    y_train,
-                    metric,
-                    clamp_buf,
-                );
-                (Some(Arc::new(agg)), Some(score))
+                let fast_result = if operator == SlimOperator::Sum
+                    && self.size >= FAST_DEFLATE_MIN_SIZE
+                    && self.deflates_since_refold < MAX_DEFLATES_SINCE_REFOLD
+                {
+                    self.train_agg.as_deref().and_then(|parent_agg| {
+                        subtract_unclamped_and_eval(
+                            parent_agg,
+                            &self.train_semantics[remove_idx],
+                            y_train,
+                            metric,
+                            clamp_buf,
+                        )
+                    })
+                } else {
+                    None
+                };
+
+                match fast_result {
+                    Some((agg, score)) => (
+                        Some(Arc::new(agg)),
+                        Some(score),
+                        self.deflates_since_refold + 1,
+                    ),
+                    None => {
+                        let (agg, score) = aggregate_unclamped_and_eval(
+                            &train_semantics,
+                            operator,
+                            y_train,
+                            metric,
+                            clamp_buf,
+                        );
+                        (Some(Arc::new(agg)), Some(score), 0u8)
+                    }
+                }
             }
         };
 
@@ -728,6 +766,7 @@ impl SlimIndividual {
         );
         child.n_features = self.n_features;
         child.fitness = fitness;
+        child.deflates_since_refold = deflates_since_refold;
         child
     }
 
@@ -1279,5 +1318,147 @@ mod tests {
             );
             assert_exact(&ind, &format!("{version} re-inflate"));
         }
+    }
+
+    #[test]
+    fn incremental_additive_deflate_counter_refold_and_preservation() {
+        let x_train = Matrix::from_rows(&[
+            vec![1.0, 2.0],
+            vec![-3.0, 0.5],
+            vec![2.5, -1.25],
+            vec![0.75, 4.0],
+        ])
+        .unwrap();
+        let y_train = [1.5, -2.0, 0.5, 3.0];
+        let metric = FitnessMetric::Builtin(FitnessKind::Rmse);
+        let prepared = PreparedMetric::prepare(&metric, &y_train);
+        let mut scratch = EvalScratch::new();
+        let mut tmp_buf = Vec::new();
+        let mut clamp_buf = Vec::new();
+
+        let make_delta = |k: usize, op: SlimOperator| SlimBlock::TwoTreeDelta {
+            tree1: bin(
+                FunctionOp::Add,
+                ExprNode::Terminal(0),
+                ExprNode::Constant((k as f64) * 0.17 - 1.0),
+            ),
+            tree2: ExprNode::Terminal(1),
+            ms: 0.35,
+            operator: op,
+        };
+
+        // Additive SLIM: build 38 blocks, deflate 33 times while size > 4.
+        let mut ind = SlimIndividual::from_base_expr(
+            SlimVersion::PlusSig2,
+            ExprNode::Terminal(0),
+            &x_train,
+            None,
+            true,
+        )
+        .unwrap();
+        for k in 0..37 {
+            let block = make_delta(k, SlimOperator::Sum);
+            let sem = block
+                .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+                .unwrap();
+            ind = ind.with_inflated_block(
+                InflatedBlock {
+                    block,
+                    train_sem: sem,
+                    test_sem: None,
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            );
+        }
+        assert_eq!(ind.size, 38);
+        assert_eq!(ind.deflates_since_refold, 0);
+
+        for step in 1..=32u8 {
+            ind = ind.without_block(1, true, &y_train, &prepared, &mut clamp_buf);
+            assert_eq!(ind.deflates_since_refold, step);
+            let pred = ind.predict(&x_train).unwrap();
+            let agg = ind.aggregated_train_semantics().unwrap();
+            for (a, b) in pred.iter().zip(agg.iter()) {
+                assert!((a - b).abs() < 1e-12);
+            }
+        }
+        assert_eq!(ind.deflates_since_refold, 32);
+
+        // Preserve counter across clone_as_offspring and with_inflated_block.
+        let cloned = ind.clone_as_offspring(true);
+        assert_eq!(cloned.deflates_since_refold, 32);
+        let mut diff_counter = cloned.clone();
+        diff_counter.deflates_since_refold = 0;
+        assert_eq!(cloned, diff_counter);
+
+        let extra_block = make_delta(99, SlimOperator::Sum);
+        let extra_sem = extra_block
+            .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+            .unwrap();
+        let inflated = ind.with_inflated_block(
+            InflatedBlock {
+                block: extra_block,
+                train_sem: extra_sem,
+                test_sem: None,
+            },
+            true,
+            &y_train,
+            &prepared,
+            &mut clamp_buf,
+        );
+        assert_eq!(inflated.deflates_since_refold, 32);
+
+        // Next deflate (deflates_since_refold == 32) must refold exactly and reset counter to 0.
+        let refolded = inflated.without_block(1, true, &y_train, &prepared, &mut clamp_buf);
+        assert_eq!(refolded.deflates_since_refold, 0);
+        let exact = aggregate_unclamped_arc(refolded.train_semantics(), SlimOperator::Sum);
+        let cached = refolded.train_agg_slice().unwrap();
+        assert_eq!(
+            cached.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            exact.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Deflate down to size == 4 resets counter to 0 on size <= 4.
+        let mut small = refolded;
+        while small.size > 4 {
+            small = small.without_block(1, true, &y_train, &prepared, &mut clamp_buf);
+        }
+        assert_eq!(small.size, 4);
+        assert!(small.deflates_since_refold > 0);
+        let after_small = small.without_block(1, true, &y_train, &prepared, &mut clamp_buf);
+        assert_eq!(after_small.size, 3);
+        assert_eq!(after_small.deflates_since_refold, 0);
+
+        // Multiplicative SLIM never uses incremental deflate (counter always stays 0).
+        let mut mul_ind = SlimIndividual::from_base_expr(
+            SlimVersion::MulSig2,
+            ExprNode::Terminal(0),
+            &x_train,
+            None,
+            true,
+        )
+        .unwrap();
+        for k in 0..6 {
+            let block = make_delta(k, SlimOperator::Mul);
+            let sem = block
+                .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+                .unwrap();
+            mul_ind = mul_ind.with_inflated_block(
+                InflatedBlock {
+                    block,
+                    train_sem: sem,
+                    test_sem: None,
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            );
+        }
+        let mul_def = mul_ind.without_block(1, true, &y_train, &prepared, &mut clamp_buf);
+        assert_eq!(mul_def.deflates_since_refold, 0);
     }
 }

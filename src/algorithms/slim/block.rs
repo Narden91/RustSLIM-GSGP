@@ -10,6 +10,10 @@ const TILE: usize = 256;
 /// Maximum depth overhead added by any SLIM delta block over its inner tree (`SLIM*ABS` adds 5).
 pub(super) const MAX_DELTA_DEPTH_OVERHEAD: usize = 5;
 
+/// Maximum absolute value permitted for incremental additive deflate (`parent_agg[i] - removed[i]`)
+/// before falling back to an exact left-fold to avoid catastrophic cancellation.
+pub(super) const FAST_DEFLATE_MAX_ABS: f64 = 1e8;
+
 mod finite_f64_serde {
     use serde::{de, ser, Deserialize, Deserializer, Serializer};
 
@@ -570,6 +574,96 @@ pub(super) fn combine_unclamped_and_eval(
     (next_agg, score)
 }
 
+/// Performs one incremental additive deflate step `parent_agg[i] - removed_sem[i]` and evaluates
+/// `metric` on the clamped predictions in L1-hot `TILE = 256` chunks.
+///
+/// Returns `None` if any element of `parent_agg` or `removed_sem` is non-finite or has
+/// `abs() > FAST_DEFLATE_MAX_ABS`, or if any difference is non-finite, signaling the caller to
+/// fall back to [`aggregate_unclamped_and_eval`].
+pub(super) fn subtract_unclamped_and_eval(
+    parent_agg: &[f64],
+    removed_sem: &[f64],
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp_buf: &mut Vec<f64>,
+) -> Option<(Vec<f64>, f64)> {
+    assert_eq!(
+        parent_agg.len(),
+        removed_sem.len(),
+        "subtract_unclamped_and_eval requires equal slice lengths ({} != {})",
+        parent_agg.len(),
+        removed_sem.len()
+    );
+    assert_eq!(
+        parent_agg.len(),
+        y_true.len(),
+        "subtract_unclamped_and_eval requires matching target length ({} != {})",
+        parent_agg.len(),
+        y_true.len()
+    );
+    let n = parent_agg.len();
+    let mut next_agg = Vec::with_capacity(n);
+
+    if metric.supports_tiled_eval() {
+        let mut acc = TiledFitnessAcc::new(metric);
+        for chunk_start in (0..n).step_by(TILE) {
+            let end = (chunk_start + TILE).min(n);
+            let p_slice = &parent_agg[chunk_start..end];
+            let r_slice = &removed_sem[chunk_start..end];
+            let mut tile_ok = true;
+            next_agg.extend(p_slice.iter().zip(r_slice.iter()).map(|(&p, &r)| {
+                let d = p - r;
+                if !(p.is_finite()
+                    && r.is_finite()
+                    && p.abs() <= FAST_DEFLATE_MAX_ABS
+                    && r.abs() <= FAST_DEFLATE_MAX_ABS
+                    && d.is_finite())
+                {
+                    tile_ok = false;
+                }
+                d
+            }));
+            if !tile_ok {
+                return None;
+            }
+            acc.push_clamped_tile(&y_true[chunk_start..end], &next_agg[chunk_start..end]);
+        }
+        let score = match acc.finish(n) {
+            Some(s) => s,
+            None => {
+                clamp_into(&next_agg, clamp_buf);
+                metric.evaluate(y_true, clamp_buf)
+            }
+        };
+        return Some((next_agg, score));
+    }
+
+    for chunk_start in (0..n).step_by(TILE) {
+        let end = (chunk_start + TILE).min(n);
+        let p_slice = &parent_agg[chunk_start..end];
+        let r_slice = &removed_sem[chunk_start..end];
+        let mut tile_ok = true;
+        next_agg.extend(p_slice.iter().zip(r_slice.iter()).map(|(&p, &r)| {
+            let d = p - r;
+            if !(p.is_finite()
+                && r.is_finite()
+                && p.abs() <= FAST_DEFLATE_MAX_ABS
+                && r.abs() <= FAST_DEFLATE_MAX_ABS
+                && d.is_finite())
+            {
+                tile_ok = false;
+            }
+            d
+        }));
+        if !tile_ok {
+            return None;
+        }
+    }
+    clamp_into(&next_agg, clamp_buf);
+    let score = metric.evaluate(y_true, clamp_buf);
+    Some((next_agg, score))
+}
+
 /// Reduces `Arc`-backed per-block semantic vectors with an exact unclamped left-fold directly
 /// into `next_agg` in L1-hot `TILE = 256` chunks while simultaneously evaluating `metric`
 /// via register-clamped [`TiledFitnessAcc::push_clamped_tile`].
@@ -956,6 +1050,87 @@ mod tests {
                     "{op:?} {metric:?} aggregate_unclamped_and_eval fitness mismatch"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn subtract_unclamped_and_eval_matches_reference_and_enforces_guard() {
+        let n = 523usize;
+        let parent: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin() * 25.0).collect();
+        let removed: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.07).cos() * 4.0).collect();
+        let y_bin: Vec<f64> = (0..n).map(|i| if i % 3 == 0 { 1.0 } else { 0.0 }).collect();
+        let expected_diff: Vec<f64> = parent
+            .iter()
+            .zip(removed.iter())
+            .map(|(&p, &r)| p - r)
+            .collect();
+
+        let metrics = [
+            FitnessMetric::Builtin(FitnessKind::Rmse),
+            FitnessMetric::Builtin(FitnessKind::Mse),
+            FitnessMetric::Builtin(FitnessKind::Mae),
+            FitnessMetric::Builtin(FitnessKind::MaeInt),
+            FitnessMetric::Builtin(FitnessKind::R2),
+            FitnessMetric::SigmoidRmse { sigma: 0.5 },
+            FitnessMetric::BalancedSigmoidRmse { sigma: 0.5 },
+            FitnessMetric::custom("custom_rmse", rmse),
+        ];
+        let mut clamp_buf = Vec::new();
+        for metric in &metrics {
+            let prep = PreparedMetric::prepare(metric, &y_bin);
+            let (diff, score) =
+                subtract_unclamped_and_eval(&parent, &removed, &y_bin, &prep, &mut clamp_buf)
+                    .expect("bounded finite inputs must pass guard");
+            assert_eq!(diff, expected_diff);
+            assert_eq!(
+                score.to_bits(),
+                evaluate_fitness(metric, &y_bin, &expected_diff).to_bits(),
+                "{metric:?} subtract_unclamped_and_eval score mismatch"
+            );
+        }
+
+        // Exact boundary 1e8 passes; exceeding 1e8 or non-finite values trip the guard.
+        let prep_rmse = PreparedMetric::prepare(&FitnessMetric::Builtin(FitnessKind::Rmse), &y_bin);
+        let mut at_bound = parent.clone();
+        at_bound[300] = FAST_DEFLATE_MAX_ABS;
+        at_bound[301] = -FAST_DEFLATE_MAX_ABS;
+        assert!(subtract_unclamped_and_eval(
+            &at_bound,
+            &removed,
+            &y_bin,
+            &prep_rmse,
+            &mut clamp_buf
+        )
+        .is_some());
+
+        for bad in [
+            FAST_DEFLATE_MAX_ABS + 1.0,
+            -(FAST_DEFLATE_MAX_ABS + 1.0),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let mut bad_parent = parent.clone();
+            bad_parent[257] = bad;
+            assert!(subtract_unclamped_and_eval(
+                &bad_parent,
+                &removed,
+                &y_bin,
+                &prep_rmse,
+                &mut clamp_buf
+            )
+            .is_none());
+
+            let mut bad_removed = removed.clone();
+            bad_removed[10] = bad;
+            assert!(subtract_unclamped_and_eval(
+                &parent,
+                &bad_removed,
+                &y_bin,
+                &prep_rmse,
+                &mut clamp_buf
+            )
+            .is_none());
         }
     }
 }

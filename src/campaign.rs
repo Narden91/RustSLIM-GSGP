@@ -1,0 +1,4160 @@
+//! Multiprocessing and threaded campaign execution engine, resumable run ledger,
+//! and single-run pipeline for continuous regression and binary classification.
+//!
+//! Orchestrates reproducible evolutionary experiments across SLIM-GSGP, Standard GSGP,
+//! and Standard GP with:
+//! - Deterministic CSV header auto-detection and raw [`Dataset`] caching in [`DatasetCache`]
+//!   reused across runs inside persistent workers.
+//! - Shared atomic train/test split preparation ([`SplitStrategy::Stratified`] or
+//!   [`SplitStrategy::Random`]) pre-generated sequentially before parallel dispatch.
+//! - Strictly zero-leakage preprocessing (optional training-only
+//!   [`StandardScaler`], optional binary minority-as-`1`
+//!   encoding, and optional training-only
+//!   [`fit_resample_smote`]).
+//! - Configurable output verbosity via [`OutputProfile`](crate::run_config::OutputProfile)
+//!   (`minimal`, `standard`, `full`) with dataset-sharded run folders, compact JSON artifacts,
+//!   strided significant-digit `per_gen.csv`, lightweight `predictions.csv`, model reload-parity
+//!   verification, and a flat campaign-root `results.csv` summary table.
+//! - Persistent OS child-process worker pools (`ExecutionMode::Multiprocess`) with recursion
+//!   protection, bounded `stderr` draining, hard per-run timeouts, crash/OOM classification,
+//!   automatic worker respawn, configurable retries, throttled manifest checkpoints, and
+//!   bit-exact [`ExecutionMode::Threads`] execution.
+
+use crate::algorithms::gp::{gp_with_observer, GpIndividual};
+use crate::algorithms::gsgp::{gsgp_with_observer, GsgpTree};
+use crate::algorithms::slim::{slim_with_observer, SlimIndividual};
+use crate::classification::{
+    count_gp_features, count_slim_features, encode_minority_as_one,
+    evaluate_binary_classification_allow_nonfinite, evaluate_regression_allow_nonfinite,
+    fit_resample_smote, predict_binary_from_scores, random_train_test_split,
+    stratified_train_test_split, validate_full_run_metrics, validate_regression_run_metrics,
+    BinaryMetrics, ClassificationDiagnostics, MinorityEncoding, RegressionMetrics,
+    RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler, StratifiedSplit,
+};
+use crate::datasets::load_csv_file;
+use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
+use crate::fs_io::{
+    ensure_parent_dir, load_json, push_csv_escaped, save_json_atomic, write_atomic,
+};
+use crate::run_config::{
+    CampaignConfig, CampaignExpansionSummary, ConfigDocument, ExecutionMode, ImbalanceTreatment,
+    MethodKind, ResolvedOutputConfig, RunKey, RunSpec, SingleRunConfig, SplitStrategy, TaskKind,
+};
+use crate::types::{Dataset, Matrix, Result, SlimError, SlimVersion};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as _};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Schema version recorded in [`RunResult::schema_version`], [`CampaignManifest::schema_version`],
+/// and [`ExperimentRunMap::schema_version`].
+pub const CAMPAIGN_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum bytes retained per run from a child worker's `stderr` stream.
+const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+
+/// Environment guard preventing recursive worker spawning outside `slim_campaign`.
+const WORKER_RECURSION_ENV: &str = "SLIM_CAMPAIGN_IN_WORKER";
+
+/// Flush an atomic `manifest.json` checkpoint at least every this many completed attempts.
+const MANIFEST_CHECKPOINT_INTERVAL_ATTEMPTS: usize = 256;
+
+/// Flush an atomic `manifest.json` checkpoint at least once every this many seconds.
+const MANIFEST_CHECKPOINT_INTERVAL_SECS: u64 = 120;
+
+/// Serialize manifests compactly above this row threshold to keep large-campaign checkpoints fast.
+const MANIFEST_COMPACT_ROW_THRESHOLD: usize = 1_000;
+
+fn save_manifest_atomic(path: &Path, manifest: &CampaignManifest) -> Result<()> {
+    let bytes = if manifest.rows.len() > MANIFEST_COMPACT_ROW_THRESHOLD {
+        serde_json::to_vec(manifest)?
+    } else {
+        serde_json::to_vec_pretty(manifest)?
+    };
+    write_atomic(path, &bytes)
+}
+
+fn save_json_with_compact<T: Serialize>(path: &Path, value: &T, compact: bool) -> Result<()> {
+    let bytes = if compact {
+        serde_json::to_vec(value)?
+    } else {
+        serde_json::to_vec_pretty(value)?
+    };
+    write_atomic(path, &bytes)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Status, Environment, Timing, Metrics, Result, Ledger & Manifest Types
+// ---------------------------------------------------------------------------
+
+/// Lifecycle and validation status for a run attempt or campaign manifest entry.
+///
+/// Serialized in `SCREAMING_SNAKE_CASE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AttemptStatus {
+    /// Run has never been scheduled or executed.
+    Missing,
+    /// Run has been queued for worker execution.
+    Submitted,
+    /// Run is currently executing on a worker.
+    Running,
+    /// Worker exceeded `execution.worker_timeout_secs` and was terminated.
+    Timeout,
+    /// Worker terminated due to memory exhaustion.
+    OutOfMemory,
+    /// Run failed due to an error, panic, or unexpected worker crash.
+    Failed,
+    /// Expected output artifacts are missing or unreadable.
+    Incomplete,
+    /// Run completed evolution but violated one or more run validation invariants.
+    InvalidMetrics,
+    /// Existing run record or `result.json` on disk disagrees with the requested hashes or is corrupt.
+    ConfigurationMismatch,
+    /// Run completed all generations and passed all run validation invariants.
+    Completed,
+}
+
+impl AttemptStatus {
+    /// Returns the canonical `SCREAMING_SNAKE_CASE` status name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "MISSING",
+            Self::Submitted => "SUBMITTED",
+            Self::Running => "RUNNING",
+            Self::Timeout => "TIMEOUT",
+            Self::OutOfMemory => "OUT_OF_MEMORY",
+            Self::Failed => "FAILED",
+            Self::Incomplete => "INCOMPLETE",
+            Self::InvalidMetrics => "INVALID_METRICS",
+            Self::ConfigurationMismatch => "CONFIGURATION_MISMATCH",
+            Self::Completed => "COMPLETED",
+        }
+    }
+}
+
+impl fmt::Display for AttemptStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Best-effort host, hardware, scheduler, and crate metadata recorded alongside runs and manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentInfo {
+    /// Hostname obtained from `COMPUTERNAME` or `HOSTNAME` (or `"unknown"`).
+    pub host: String,
+    /// CPU model identifier obtained from `PROCESSOR_IDENTIFIER` or `/proc/cpuinfo` (best-effort).
+    pub cpu_model: String,
+    /// Thread count configured for this execution context.
+    pub thread_count: usize,
+    /// Operating system process identifier.
+    pub pid: u32,
+    /// Peak resident set size in bytes, when available from the OS without external dependencies.
+    pub peak_rss_bytes: Option<u64>,
+    /// Batch scheduler job identifier (`SLURM_JOB_ID` or `PBS_JOBID`), if present.
+    pub scheduler_job_id: Option<String>,
+    /// Batch scheduler array task identifier (`SLURM_ARRAY_TASK_ID` or `PBS_ARRAYID`), if present.
+    pub scheduler_task_id: Option<String>,
+    /// Version of the `slim_gsgp` crate (`CARGO_PKG_VERSION`).
+    pub crate_version: String,
+}
+
+impl EnvironmentInfo {
+    /// Collects best-effort host, CPU, scheduler, and process metadata without failing.
+    #[must_use]
+    pub fn collect(thread_count: usize) -> Self {
+        let resolved_threads = if thread_count == 0 {
+            thread::available_parallelism().map_or(1, usize::from)
+        } else {
+            thread_count
+        };
+        Self {
+            host: detect_host(),
+            cpu_model: detect_cpu_model(),
+            thread_count: resolved_threads,
+            pid: std::process::id(),
+            peak_rss_bytes: detect_peak_rss_bytes(),
+            scheduler_job_id: non_empty_env("SLURM_JOB_ID")
+                .or_else(|| non_empty_env("PBS_JOBID")),
+            scheduler_task_id: non_empty_env("SLURM_ARRAY_TASK_ID")
+                .or_else(|| non_empty_env("PBS_ARRAYID")),
+            crate_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+}
+
+/// Monotonic wall-clock timings (in seconds) broken down by execution stage.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct StageTimingsSecs {
+    /// Dataset loading, optional target encoding, and split loading/preparation time.
+    pub data_load: f64,
+    /// Partition slicing, optional training-only standardization, and optional SMOTE resampling time.
+    pub preprocess: f64,
+    /// Evolutionary search time across generations `0..=n_iter`.
+    pub train: f64,
+    /// Final train/test prediction and metric evaluation time.
+    pub predict: f64,
+    /// Artifact serialization (`per_gen.csv`, `predictions.csv`, `model.json`) and reload verification time.
+    pub serialize: f64,
+    /// Total end-to-end run wall time.
+    pub total: f64,
+}
+
+/// Structural complexity, feature usage, and reload-verification summary of the final elite model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSummary {
+    /// Total structural node count of the final elite.
+    pub nodes_count: usize,
+    /// Effective depth of the final elite.
+    pub depth: usize,
+    /// Number of SLIM blocks (`Some(size)` for SLIM; `None` for GSGP and GP).
+    pub block_count: Option<usize>,
+    /// Raw terminal occurrence counts per feature (`Some` for reconstructed SLIM and GP; `None` otherwise).
+    pub feature_counts: Option<Vec<usize>>,
+    /// Whether structural reconstruction was enabled for this run.
+    pub reconstruct: bool,
+    /// Relative filename of the serialized model inside the run artifact directory (for example, `"model.json"`).
+    pub model_path: Option<String>,
+    /// Result of reloading `model.json` and checking exact test prediction parity, when performed.
+    pub reloaded_match: Option<bool>,
+}
+
+/// One generation record written to `per_gen.csv`.
+///
+/// The two held-out test metrics are task-dependent:
+/// - [`TaskKind::BinaryClassification`]: `elite_test_metric_1` is ordinary sigmoid RMSE and
+///   `elite_test_metric_2` is class-balanced sigmoid RMSE.
+/// - [`TaskKind::Regression`]: `elite_test_metric_1` is RMSE and `elite_test_metric_2` is `R^2`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PerGenRow {
+    /// Generation index (`0` for initialization, `1..=n_iter` for evolution).
+    pub generation: usize,
+    /// Elite training fitness under the configured objective.
+    pub elite_train_objective: f64,
+    /// Primary held-out test metric (ordinary sigmoid RMSE for classification; RMSE for regression).
+    pub elite_test_metric_1: f64,
+    /// Secondary held-out test metric (balanced sigmoid RMSE for classification; `R^2` for regression).
+    pub elite_test_metric_2: f64,
+    /// Elite structural node count at this generation.
+    pub elite_nodes: usize,
+    /// Elite structural depth at this generation.
+    pub elite_depth: usize,
+    /// Arithmetic mean node count across the population at this generation.
+    pub mean_pop_nodes: f64,
+    /// Generation wall-clock time in seconds.
+    pub elapsed_secs: f64,
+}
+
+/// Task-polymorphic training and held-out test metrics stored inside [`RunResult`].
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "task", rename_all = "snake_case")]
+pub enum TaskMetrics {
+    /// Continuous regression metrics evaluated on un-resampled train and held-out test splits.
+    Regression {
+        /// Regression metrics evaluated on the training partition.
+        train: RegressionMetrics,
+        /// Regression metrics evaluated on the held-out test partition.
+        test: RegressionMetrics,
+    },
+    /// Binary classification metrics and diagnostics evaluated on un-resampled train and test splits.
+    BinaryClassification {
+        /// Binary classification metrics evaluated on the un-resampled training partition.
+        train: BinaryMetrics,
+        /// Training-partition diagnostic indicators (including sigmoid saturation share).
+        train_diagnostics: ClassificationDiagnostics,
+        /// Binary classification metrics evaluated on the held-out test partition.
+        test: BinaryMetrics,
+        /// Held-out test diagnostic indicators.
+        test_diagnostics: ClassificationDiagnostics,
+    },
+}
+
+impl TaskMetrics {
+    /// Returns `Some((train, test))` when this value holds [`TaskMetrics::Regression`].
+    #[must_use]
+    pub const fn as_regression(&self) -> Option<(&RegressionMetrics, &RegressionMetrics)> {
+        match self {
+            Self::Regression { train, test } => Some((train, test)),
+            Self::BinaryClassification { .. } => None,
+        }
+    }
+
+    /// Returns `Some((train, train_diagnostics, test, test_diagnostics))` when this value holds
+    /// [`TaskMetrics::BinaryClassification`].
+    #[must_use]
+    pub const fn as_binary_classification(
+        &self,
+    ) -> Option<(
+        &BinaryMetrics,
+        &ClassificationDiagnostics,
+        &BinaryMetrics,
+        &ClassificationDiagnostics,
+    )> {
+        match self {
+            Self::BinaryClassification {
+                train,
+                train_diagnostics,
+                test,
+                test_diagnostics,
+            } => Some((train, train_diagnostics, test, test_diagnostics)),
+            Self::Regression { .. } => None,
+        }
+    }
+}
+
+/// Task-specific scalar summary metrics embedded inside [`SummaryMetricsRow`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "task", rename_all = "snake_case")]
+pub enum SummaryTaskMetrics {
+    /// Compact regression summary fields exported to `results.csv`.
+    Regression {
+        /// Training-partition RMSE.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        train_rmse: f64,
+        /// Held-out test RMSE.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_rmse: f64,
+        /// Held-out test MAE.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_mae: f64,
+        /// Held-out test coefficient of determination (`R^2`).
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_r2: f64,
+    },
+    /// Compact binary classification summary fields exported to `results.csv`.
+    BinaryClassification {
+        /// Training-partition balanced accuracy.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        train_balanced_accuracy: f64,
+        /// Held-out test balanced accuracy.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_balanced_accuracy: f64,
+        /// Held-out test overall accuracy.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_accuracy: f64,
+        /// Held-out test ROC AUC.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_roc_auc: f64,
+        /// Held-out test average precision.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_average_precision: f64,
+        /// Held-out test positive-class F1 score.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_f1: f64,
+        /// Held-out test Matthews correlation coefficient.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_mcc: f64,
+        /// Held-out test ordinary sigmoid RMSE.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_ordinary_rmse: f64,
+        /// Held-out test class-balanced sigmoid RMSE.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        test_balanced_rmse: f64,
+        /// Whether held-out test predictions collapsed to a single class.
+        single_class: bool,
+        /// Training-partition sigmoid saturation share.
+        #[serde(with = "crate::fs_io::f64_serde")]
+        train_saturation_share: f64,
+    },
+}
+
+/// Compact per-run summary carried back from workers and stored in [`ManifestRow`] and
+/// [`AttemptRecord`] so root `results.csv` stays complete across resumes and minimal output runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryMetricsRow {
+    /// Task-specific scalar evaluation metrics.
+    pub metrics: SummaryTaskMetrics,
+    /// Final elite structural node count.
+    pub nodes_count: usize,
+    /// Final elite effective tree depth.
+    pub depth: usize,
+    /// Evolutionary training stage duration in seconds.
+    #[serde(with = "crate::fs_io::f64_serde")]
+    pub train_secs: f64,
+    /// Total end-to-end run wall-clock duration in seconds.
+    #[serde(with = "crate::fs_io::f64_serde")]
+    pub total_secs: f64,
+}
+
+impl SummaryMetricsRow {
+    /// Extracts a compact [`SummaryMetricsRow`] from a completed [`RunResult`].
+    #[must_use]
+    pub fn from_run_result(result: &RunResult) -> Self {
+        let metrics = match &result.metrics {
+            TaskMetrics::Regression { train, test } => SummaryTaskMetrics::Regression {
+                train_rmse: train.rmse,
+                test_rmse: test.rmse,
+                test_mae: test.mae,
+                test_r2: test.r2,
+            },
+            TaskMetrics::BinaryClassification {
+                train,
+                train_diagnostics,
+                test,
+                test_diagnostics,
+            } => SummaryTaskMetrics::BinaryClassification {
+                train_balanced_accuracy: train.balanced_accuracy,
+                test_balanced_accuracy: test.balanced_accuracy,
+                test_accuracy: test.accuracy,
+                test_roc_auc: test.roc_auc,
+                test_average_precision: test.average_precision,
+                test_f1: test.f1,
+                test_mcc: test.mcc,
+                test_ordinary_rmse: test.ordinary_rmse,
+                test_balanced_rmse: test.balanced_rmse,
+                single_class: test_diagnostics.single_class,
+                train_saturation_share: train_diagnostics.sigmoid_saturation_share,
+            },
+        };
+        Self {
+            metrics,
+            nodes_count: result.model_summary.nodes_count,
+            depth: result.model_summary.depth,
+            train_secs: result.timings_secs.train,
+            total_secs: result.timings_secs.total,
+        }
+    }
+}
+
+/// Complete atomic run summary optionally persisted as `result.json` inside the run directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunResult {
+    /// Result schema version (always [`CAMPAIGN_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Stable filesystem-safe run identifier.
+    pub run_id: String,
+    /// Supervised learning task executed by this run.
+    pub task: TaskKind,
+    /// 64-character SHA-256 hex digest of the canonical 12-field [`RunKey`].
+    pub config_hash: String,
+    /// 64-character SHA-256 hex digest of all algorithm-affecting [`SingleRunConfig`] parameters.
+    #[serde(default)]
+    pub execution_params_hash: String,
+    /// 64-character SHA-256 hex digest of the train/test split indices.
+    pub split_hash: String,
+    /// Sorted list of experiment identifiers referencing this run.
+    pub experiments: Vec<String>,
+    /// Canonical 12-field run key with resolved `model_seed`.
+    pub key: RunKey,
+    /// 1-based attempt number that produced this result.
+    pub attempt: u32,
+    /// Final run status (`Completed` if all validation invariants passed, otherwise `InvalidMetrics`).
+    pub status: AttemptStatus,
+    /// Detailed run validation report.
+    pub validation: RunValidationReport,
+    /// Binary target encoding metadata (`Some` for binary classification, `None` for regression).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minority_encoding: Option<MinorityEncoding>,
+    /// Task-specific training and held-out test metrics.
+    pub metrics: TaskMetrics,
+    /// Structural complexity, feature counts, and model reload-parity metadata.
+    pub model_summary: ModelSummary,
+    /// Per-stage monotonic timings in seconds.
+    pub timings_secs: StageTimingsSecs,
+    /// Execution environment metadata captured inside the executing worker.
+    pub environment: EnvironmentInfo,
+}
+
+/// Append-only ledger entry written as one JSON line in `attempts.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    /// Run identifier matching [`RunSpec::run_id`].
+    pub run_id: String,
+    /// 1-based attempt number for this run.
+    pub attempt: u32,
+    /// Logical worker slot identifier (for example, `"mp-worker-0"` or `"thread-worker-0"`).
+    pub worker_id: String,
+    /// Worker OS process ID, when known.
+    pub pid: Option<u32>,
+    /// Scheduler job ID captured for this attempt, if present.
+    pub scheduler_job_id: Option<String>,
+    /// Scheduler array task ID captured for this attempt, if present.
+    pub scheduler_task_id: Option<String>,
+    /// Hostname where the attempt executed.
+    pub host: String,
+    /// CPU model where the attempt executed.
+    pub cpu_model: String,
+    /// Attempt start timestamp in milliseconds since Unix epoch.
+    pub started_unix_ms: u128,
+    /// Attempt end timestamp in milliseconds since Unix epoch.
+    pub ended_unix_ms: u128,
+    /// Monotonic wall-clock duration of the attempt in seconds.
+    pub wall_secs: f64,
+    /// Terminal status of this attempt.
+    pub status: AttemptStatus,
+    /// Process exit code if a child process terminated unexpectedly or timed out.
+    pub exit_code: Option<i32>,
+    /// Diagnostic explanation for non-`Completed` attempts.
+    pub failure_reason: Option<String>,
+    /// Last evolutionary generation completed before finishing or failing, if known.
+    pub last_completed_generation: Option<usize>,
+    /// Relative artifact directory path under the campaign output directory (empty if disabled).
+    pub artifact_dir: String,
+    /// Relative path to `result.json` under the campaign output directory (empty if disabled).
+    pub summary_path: String,
+    /// Relative path to `per_gen.csv` under the campaign output directory (empty if disabled).
+    pub per_gen_log_path: String,
+    /// Compact metrics snapshot captured when the attempt finished evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryMetricsRow>,
+}
+
+/// One unique run entry inside [`CampaignManifest::rows`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManifestRow {
+    /// Stable filesystem-safe run identifier.
+    pub run_id: String,
+    /// 64-character SHA-256 hex digest of the canonical 12-field [`RunKey`].
+    pub config_hash: String,
+    /// 64-character SHA-256 hex digest of all algorithm-affecting [`SingleRunConfig`] parameters.
+    #[serde(default)]
+    pub execution_params_hash: String,
+    /// 64-character SHA-256 hex digest of the train/test split indices.
+    pub split_hash: String,
+    /// Sorted experiment identifiers referencing this unique run.
+    pub experiments: Vec<String>,
+    /// Canonical 12-field run key.
+    pub key: RunKey,
+    /// Latest known status for this run.
+    pub status: AttemptStatus,
+    /// Highest attempt number recorded for this run (`0` if never attempted).
+    pub latest_attempt: u32,
+    /// Relative artifact directory path under the campaign output directory (empty if disabled).
+    pub artifact_dir: String,
+    /// Compact metrics snapshot populated on completion or resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryMetricsRow>,
+}
+
+/// Top-level `manifest.json` written atomically before and after campaign execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CampaignManifest {
+    /// Manifest schema version (always [`CAMPAIGN_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Campaign identifier matching [`CampaignConfig::campaign_name`].
+    pub campaign_name: String,
+    /// Supervised learning task executed by the campaign.
+    #[serde(default)]
+    pub task: TaskKind,
+    /// Manifest creation timestamp in milliseconds since Unix epoch.
+    pub created_unix_ms: u128,
+    /// Coordinator host and execution environment metadata.
+    pub environment: EnvironmentInfo,
+    /// Deduplication and grid-expansion summary for the campaign.
+    pub summary: CampaignExpansionSummary,
+    /// Ordered unique run rows matching [`CampaignConfig::expand_runs`].
+    pub rows: Vec<ManifestRow>,
+}
+
+/// Deterministic mapping written to `experiment_run_map.json` linking each experiment ID to its runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentRunMap {
+    /// Schema version (always [`CAMPAIGN_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Campaign identifier matching [`CampaignConfig::campaign_name`].
+    pub campaign_name: String,
+    /// Map from experiment ID to ordered unique `run_id` entries belonging to that experiment.
+    pub experiments: BTreeMap<String, Vec<String>>,
+}
+
+/// Summary report returned by [`run_campaign`] and [`run_campaign_with_options`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CampaignReport {
+    /// Path to the campaign `manifest.json`.
+    pub manifest_path: PathBuf,
+    /// Path to the append-only `attempts.jsonl` ledger.
+    pub attempts_path: PathBuf,
+    /// Path to `experiment_run_map.json`.
+    pub experiment_map_path: PathBuf,
+    /// Path to the flat root `results.csv` summary table when `output.write_summary_csv` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results_csv_path: Option<PathBuf>,
+    /// Total unique runs declared by the campaign.
+    pub total_runs: usize,
+    /// Total runs ending in [`AttemptStatus::Completed`] (including `skipped_existing`).
+    pub completed: usize,
+    /// Subset of `completed` runs already valid on disk that were skipped on resume.
+    pub skipped_existing: usize,
+    /// Total runs ending in [`AttemptStatus::Failed`] or [`AttemptStatus::OutOfMemory`].
+    pub failed: usize,
+    /// Total runs ending in [`AttemptStatus::InvalidMetrics`].
+    pub invalid_metrics: usize,
+    /// Total runs ending in [`AttemptStatus::ConfigurationMismatch`].
+    pub configuration_mismatch: usize,
+    /// Total runs ending in [`AttemptStatus::Timeout`].
+    pub timed_out: usize,
+    /// Total coordinator wall-clock time in seconds.
+    pub wall_secs: f64,
+}
+
+/// Output returned by [`run_from_config_file`], [`run_from_config_file_with_options`],
+/// [`run_from_config_str`], and [`run_from_config_str_with_options`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigRunOutput {
+    /// Result of executing a standalone [`SingleRunConfig`].
+    Single(Box<RunResult>),
+    /// Report from executing a multi-experiment [`CampaignConfig`].
+    Campaign(CampaignReport),
+}
+
+/// Read-only status summary produced by [`load_campaign_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignStatusSummary {
+    /// Campaign identifier from `manifest.json`.
+    pub campaign_name: String,
+    /// Path to the loaded `manifest.json`.
+    pub manifest_path: PathBuf,
+    /// Path to `attempts.jsonl` inside the campaign output directory.
+    pub attempts_path: PathBuf,
+    /// Total unique runs listed in the manifest.
+    pub total_runs: usize,
+    /// Total attempt records present in `attempts.jsonl` (`0` if absent).
+    pub total_attempts: usize,
+    /// Run counts keyed by canonical `SCREAMING_SNAKE_CASE` [`AttemptStatus`] name.
+    pub status_counts: BTreeMap<String, usize>,
+}
+
+/// Coordinator options passed to [`run_campaign_with_options`] and [`run_from_config_file_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CampaignRunnerOptions {
+    /// Optional explicit path to the worker executable (`slim_campaign`) used in
+    /// [`ExecutionMode::Multiprocess`]. Defaults to [`std::env::current_exe`] when running as
+    /// `slim_campaign`, or a sibling `slim_campaign` executable.
+    pub worker_binary: Option<PathBuf>,
+}
+
+/// Execution overrides controlling a single run via [`execute_single_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleRunExecutionOptions {
+    /// 1-based attempt number recorded in [`RunResult::attempt`] (default: `1`).
+    pub attempt: u32,
+    /// Experiment identifiers recorded in [`RunResult::experiments`] (default: `["single"]`).
+    pub experiments: Vec<String>,
+    /// Optional fallback data directory if `config.data_dir` and `config.dataset_path` are unset.
+    pub fallback_data_dir: Option<PathBuf>,
+    /// Optional explicit artifact directory overriding `{output_dir}/runs/{dataset}/{run_id}` (or `runs/{run_id}`).
+    pub artifact_dir: Option<PathBuf>,
+    /// Optional override for `config.output.validate_reloaded_model` (`None` uses the resolved output config).
+    pub validate_reloaded_model: Option<bool>,
+    /// Force `n_jobs = 1` inside the evolutionary solver (default: `false`).
+    pub enforce_single_thread: bool,
+}
+
+impl Default for SingleRunExecutionOptions {
+    fn default() -> Self {
+        Self {
+            attempt: 1,
+            experiments: vec!["single".to_string()],
+            fallback_data_dir: None,
+            artifact_dir: None,
+            validate_reloaded_model: None,
+            enforce_single_thread: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Environment, Timestamp, Formatting, and Synchronization Helpers
+// ---------------------------------------------------------------------------
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn now_unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn detect_host() -> String {
+    non_empty_env("COMPUTERNAME")
+        .or_else(|| non_empty_env("HOSTNAME"))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn detect_cpu_model() -> String {
+    if let Some(id) = non_empty_env("PROCESSOR_IDENTIFIER") {
+        return id;
+    }
+    if let Ok(file) = File::open("/proc/cpuinfo") {
+        let mut reader = BufReader::new(file.take(64 * 1024));
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.strip_prefix("model name") {
+                if let Some((_, val)) = rest.split_once(':') {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+            line.clear();
+        }
+    }
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+fn detect_peak_rss_bytes() -> Option<u64> {
+    let file = File::open("/proc/self/status").ok()?;
+    let mut reader = BufReader::new(file.take(32 * 1024));
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let mut parts = rest.split_whitespace();
+            if let Some(val_str) = parts.next() {
+                if let Ok(kb) = val_str.parse::<u64>() {
+                    return kb.checked_mul(1024);
+                }
+            }
+        }
+        line.clear();
+    }
+    None
+}
+
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Formats an `f64` for CSV export with optional Python-`g`-style significant-digit precision.
+///
+/// - Non-finite values format deterministically as `"NaN"`, `"inf"`, or `"-inf"`.
+/// - `-0.0` normalizes to `"0"`.
+/// - `precision == None` uses exact lossless Rust `f64` display formatting.
+/// - `precision == Some(p)` (`p` clamped to `1..=17`) formats with `p` significant digits and
+///   no trailing zeros (e.g. `0.461234`, `0`, `1.2e-5`).
+#[must_use]
+pub fn format_csv_f64(value: f64, precision: Option<usize>) -> String {
+    let mut buf = String::new();
+    push_csv_f64(&mut buf, value, precision);
+    buf
+}
+
+fn push_csv_f64(out: &mut String, value: f64, precision: Option<usize>) {
+    if value.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if value.is_infinite() {
+        if value.is_sign_negative() {
+            out.push_str("-inf");
+        } else {
+            out.push_str("inf");
+        }
+        return;
+    }
+    if value == 0.0 {
+        out.push('0');
+        return;
+    }
+
+    let Some(raw_prec) = precision else {
+        let _ = write!(out, "{value}");
+        return;
+    };
+
+    let p = raw_prec.clamp(1, 17);
+    let neg = value.is_sign_negative();
+    let abs = value.abs();
+    let sci = format!("{abs:.prec$e}", prec = p - 1);
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        let _ = write!(out, "{value}");
+        return;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        let _ = write!(out, "{value}");
+        return;
+    };
+
+    let mut digits = String::with_capacity(p);
+    for ch in mantissa.chars() {
+        if ch != '.' {
+            digits.push(ch);
+        }
+    }
+    if digits.is_empty() {
+        let _ = write!(out, "{value}");
+        return;
+    }
+
+    if neg {
+        out.push('-');
+    }
+
+    let p_i32 = p as i32;
+    if exp < -4 || exp >= p_i32 {
+        let trimmed = digits.trim_end_matches('0');
+        let sig = if trimmed.is_empty() { "0" } else { trimmed };
+        let mut chars = sig.chars();
+        if let Some(first) = chars.next() {
+            out.push(first);
+            let rest = chars.as_str();
+            if !rest.is_empty() {
+                out.push('.');
+                out.push_str(rest);
+            }
+        }
+        let _ = write!(out, "e{exp}");
+    } else if exp < 0 {
+        out.push_str("0.");
+        let leading_zeros = (-exp - 1) as usize;
+        for _ in 0..leading_zeros {
+            out.push('0');
+        }
+        let trimmed = digits.trim_end_matches('0');
+        out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+    } else {
+        let int_len = (exp + 1) as usize;
+        if int_len >= digits.len() {
+            out.push_str(&digits);
+            for _ in 0..(int_len - digits.len()) {
+                out.push('0');
+            }
+        } else {
+            let (int_part, frac_raw) = digits.split_at(int_len);
+            let frac_part = frac_raw.trim_end_matches('0');
+            out.push_str(int_part);
+            if !frac_part.is_empty() {
+                out.push('.');
+                out.push_str(frac_part);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. CSV Auto-Detection, DatasetCache, Target Prep, and Split Preparation
+// ---------------------------------------------------------------------------
+
+/// Peeks the first non-empty line of a CSV file and returns `true` if any comma-separated field
+/// fails to parse as `f64`.
+///
+/// Strips an optional leading UTF-8 BOM (`\u{feff}`) before inspecting the first line.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] if the file cannot be opened or read.
+pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut is_first_line = true;
+
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            return Ok(false);
+        }
+        let slice = if is_first_line {
+            is_first_line = false;
+            line.strip_prefix('\u{feff}').unwrap_or(&line)
+        } else {
+            line.as_str()
+        };
+        let trimmed = slice.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_header = trimmed
+            .split(',')
+            .map(str::trim)
+            .any(|field| field.parse::<f64>().is_err());
+        return Ok(has_header);
+    }
+}
+
+/// Loads a numeric CSV dataset with header auto-detection without modifying target values.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`], [`SlimError::Parse`], [`SlimError::ShapeMismatch`], or
+/// [`SlimError::InvalidInput`] if reading or parsing fails.
+pub fn load_dataset(path: &Path) -> Result<Dataset> {
+    let has_header = detect_csv_has_header(path)?;
+    load_csv_file(path, has_header)
+}
+
+/// Loads a binary classification CSV file with header auto-detection and encodes the minority
+/// class as `1.0` via [`encode_minority_as_one`].
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`], [`SlimError::Parse`], [`SlimError::ShapeMismatch`], or
+/// [`SlimError::InvalidInput`] if reading, parsing, or binary label encoding fails.
+pub fn load_encoded_dataset(path: &Path) -> Result<(Dataset, MinorityEncoding)> {
+    let raw = load_dataset(path)?;
+    let (y_encoded, encoding) = encode_minority_as_one(&raw.y)?;
+    let encoded_dataset = Dataset::new(raw.x, y_encoded)?;
+    Ok((encoded_dataset, encoding))
+}
+
+/// In-process dataset cache keyed by CSV path storing parsed raw [`Dataset`] instances.
+///
+/// Caching raw targets without forcing binary label encoding allows both continuous regression
+/// and binary classification runs to share one [`DatasetCache`] seamlessly inside persistent
+/// workers.
+#[derive(Debug, Default)]
+pub struct DatasetCache {
+    entries: HashMap<PathBuf, Arc<Dataset>>,
+}
+
+impl DatasetCache {
+    /// Creates an empty [`DatasetCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Returns the number of cached dataset files currently loaded.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no datasets are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns a cached raw [`Dataset`] for `path`, reading and parsing it on first access.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`load_dataset`].
+    pub fn get_or_load(&mut self, path: &Path) -> Result<Arc<Dataset>> {
+        if let Some(entry) = self.entries.get(path) {
+            return Ok(Arc::clone(entry));
+        }
+        let loaded = Arc::new(load_dataset(path)?);
+        self.entries.insert(path.to_path_buf(), Arc::clone(&loaded));
+        Ok(loaded)
+    }
+}
+
+fn prepare_targets(
+    raw_y: &[f64],
+    task: TaskKind,
+    encode_minority: bool,
+) -> Result<(Cow<'_, [f64]>, Option<MinorityEncoding>)> {
+    match task {
+        TaskKind::Regression => {
+            if raw_y.is_empty() {
+                return Err(SlimError::InvalidInput(
+                    "regression target vector y must be non-empty".into(),
+                ));
+            }
+            for (idx, &v) in raw_y.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(SlimError::InvalidInput(format!(
+                        "regression target vector y contains non-finite value {v} at index {idx}"
+                    )));
+                }
+            }
+            Ok((Cow::Borrowed(raw_y), None))
+        }
+        TaskKind::BinaryClassification => {
+            if encode_minority {
+                let (encoded, meta) = encode_minority_as_one(raw_y)?;
+                Ok((Cow::Owned(encoded), Some(meta)))
+            } else {
+                if raw_y.is_empty() {
+                    return Err(SlimError::InvalidInput(
+                        "binary classification target vector y must be non-empty".into(),
+                    ));
+                }
+                let mut n0 = 0usize;
+                let mut n1 = 0usize;
+                for (idx, &v) in raw_y.iter().enumerate() {
+                    if v == 0.0 {
+                        n0 += 1;
+                    } else if v == 1.0 {
+                        n1 += 1;
+                    } else {
+                        return Err(SlimError::InvalidInput(format!(
+                            "y must contain only binary labels {{0, 1}}, found {v} at index {idx}"
+                        )));
+                    }
+                }
+                if n0 == 0 || n1 == 0 {
+                    return Err(SlimError::InvalidInput(format!(
+                        "y must contain both binary classes 0 and 1 (got class0={n0}, class1={n1})"
+                    )));
+                }
+                let meta = MinorityEncoding {
+                    original_minority_label: 1,
+                    original_majority_label: 0,
+                    flipped: false,
+                    n_minority: n1,
+                    n_majority: n0,
+                };
+                Ok((Cow::Borrowed(raw_y), Some(meta)))
+            }
+        }
+    }
+}
+
+fn expected_stratum_test_count(n_class: usize, test_fraction: f64) -> usize {
+    ((n_class as f64) * test_fraction)
+        .round()
+        .clamp(1.0, (n_class - 1) as f64) as usize
+}
+
+fn expected_random_test_count(n_samples: usize, test_fraction: f64) -> usize {
+    (((n_samples as f64) * test_fraction)
+        .round()
+        .clamp(1.0, (n_samples - 1) as f64) as usize)
+        .clamp(1, n_samples - 1)
+}
+
+fn split_filename(dataset: &str, split_seed: u64, strategy: SplitStrategy) -> String {
+    match strategy {
+        SplitStrategy::Stratified => format!("{dataset}_seed{split_seed}.json"),
+        SplitStrategy::Random => format!("{dataset}_random_seed{split_seed}.json"),
+    }
+}
+
+fn verify_split_integrity(
+    split: &StratifiedSplit,
+    dataset: &str,
+    split_seed: u64,
+    y: &[f64],
+    test_fraction: f64,
+    strategy: SplitStrategy,
+) -> Result<()> {
+    if split.dataset != dataset {
+        return Err(SlimError::InvalidInput(format!(
+            "split file dataset '{}' does not match requested dataset '{dataset}'",
+            split.dataset
+        )));
+    }
+    if split.split_seed != split_seed {
+        return Err(SlimError::InvalidInput(format!(
+            "split file seed {} does not match requested split_seed {split_seed}",
+            split.split_seed
+        )));
+    }
+    if split.n_samples != y.len() {
+        return Err(SlimError::InvalidInput(format!(
+            "split file n_samples ({}) does not match dataset sample count ({})",
+            split.n_samples,
+            y.len()
+        )));
+    }
+    // Enforces partition bounds, disjointness, union coverage, and canonical split_hash integrity.
+    split.verify_split()?;
+
+    match strategy {
+        SplitStrategy::Stratified => {
+            let mut total_0 = 0usize;
+            let mut total_1 = 0usize;
+            for (idx, &label) in y.iter().enumerate() {
+                if label == 0.0 {
+                    total_0 += 1;
+                } else if label == 1.0 {
+                    total_1 += 1;
+                } else {
+                    return Err(SlimError::InvalidInput(format!(
+                        "y must contain only binary labels {{0, 1}}, found {label} at index {idx}"
+                    )));
+                }
+            }
+            if total_0 < 2 || total_1 < 2 {
+                return Err(SlimError::InvalidInput(format!(
+                    "stratified split requires at least 2 samples per class (got class0={total_0}, class1={total_1})"
+                )));
+            }
+
+            let mut train_0 = 0usize;
+            let mut train_1 = 0usize;
+            for &idx in &split.train_indices {
+                if y[idx] == 0.0 {
+                    train_0 += 1;
+                } else {
+                    train_1 += 1;
+                }
+            }
+            let mut test_0 = 0usize;
+            let mut test_1 = 0usize;
+            for &idx in &split.test_indices {
+                if y[idx] == 0.0 {
+                    test_0 += 1;
+                } else {
+                    test_1 += 1;
+                }
+            }
+            if train_0 == 0 || train_1 == 0 || test_0 == 0 || test_1 == 0 {
+                return Err(SlimError::InvalidInput(format!(
+                    "cached split must include both classes in train and test \
+                     (train: class0={train_0}, class1={train_1}; test: class0={test_0}, class1={test_1})"
+                )));
+            }
+
+            let expected_test_0 = expected_stratum_test_count(total_0, test_fraction);
+            let expected_test_1 = expected_stratum_test_count(total_1, test_fraction);
+            if test_0 != expected_test_0 || test_1 != expected_test_1 {
+                return Err(SlimError::InvalidInput(format!(
+                    "cached split test class counts (class0={test_0}, class1={test_1}) do not match \
+                     requested test_fraction={test_fraction} (expected class0={expected_test_0}, class1={expected_test_1})"
+                )));
+            }
+        }
+        SplitStrategy::Random => {
+            if y.len() < 2 {
+                return Err(SlimError::InvalidInput(format!(
+                    "random split requires at least 2 samples (got {})",
+                    y.len()
+                )));
+            }
+            let expected_test = expected_random_test_count(y.len(), test_fraction);
+            if split.test_indices.len() != expected_test {
+                return Err(SlimError::InvalidInput(format!(
+                    "cached random split test size ({}) does not match requested test_fraction={test_fraction} (expected {expected_test})",
+                    split.test_indices.len()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_safe_dataset_filename(dataset: &str) -> Result<()> {
+    if dataset.is_empty()
+        || dataset.trim() != dataset
+        || dataset == "."
+        || dataset == ".."
+        || dataset.contains("..")
+        || dataset.chars().any(|c| {
+            matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+        })
+    {
+        return Err(SlimError::InvalidConfig(format!(
+            "dataset name '{dataset}' is not safe for split filenames"
+        )));
+    }
+    Ok(())
+}
+
+/// Loads a cached train/test split JSON from `splits_dir` if present and valid, or generates and
+/// atomically saves a new split using `strategy`.
+///
+/// Filenames are separated by strategy so stratified classification splits and random regression
+/// splits never collide:
+/// - [`SplitStrategy::Stratified`][] -> `splits_dir/{dataset}_seed{split_seed}.json`
+/// - [`SplitStrategy::Random`][] -> `splits_dir/{dataset}_random_seed{split_seed}.json`
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidConfig`] if `dataset` contains unsafe path characters,
+/// [`SlimError::InvalidInput`] if `test_fraction` is outside `(0.0, 1.0)` or an existing split
+/// file mismatches metadata, sample count, `test_fraction`, partition invariants, or hash, or
+/// propagates I/O and serialization errors.
+pub fn prepare_or_load_split(
+    splits_dir: &Path,
+    dataset: &str,
+    y: &[f64],
+    test_fraction: f64,
+    split_seed: u64,
+    strategy: SplitStrategy,
+) -> Result<StratifiedSplit> {
+    validate_safe_dataset_filename(dataset)?;
+    if !test_fraction.is_finite() || test_fraction <= 0.0 || test_fraction >= 1.0 {
+        return Err(SlimError::InvalidInput(format!(
+            "test_fraction must be strictly between 0 and 1, got {test_fraction}"
+        )));
+    }
+    let split_path = splits_dir.join(split_filename(dataset, split_seed, strategy));
+
+    if split_path.exists() {
+        let split = StratifiedSplit::load_from_file(&split_path)?;
+        verify_split_integrity(&split, dataset, split_seed, y, test_fraction, strategy)?;
+        return Ok(split);
+    }
+
+    let split = match strategy {
+        SplitStrategy::Stratified => {
+            stratified_train_test_split(dataset, y, test_fraction, split_seed)?
+        }
+        SplitStrategy::Random => {
+            random_train_test_split(dataset, y.len(), test_fraction, split_seed)?
+        }
+    };
+    split.verify_split()?;
+    split.save_to_file(&split_path)?;
+    Ok(split)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Single-Run Execution Engine
+// ---------------------------------------------------------------------------
+
+enum TrainedElite {
+    Slim(SlimIndividual),
+    Gsgp(GsgpTree),
+    Gp(GpIndividual),
+}
+
+fn should_record_per_gen(generation: usize, n_iter: usize, stride: usize) -> bool {
+    let step = stride.max(1);
+    generation == 0 || generation == n_iter || generation % step == 0
+}
+
+fn expected_per_gen_row_count(n_iter: usize, stride: usize) -> usize {
+    let step = stride.max(1);
+    let multiples = (n_iter / step).saturating_add(1);
+    if n_iter % step == 0 {
+        multiples
+    } else {
+        multiples.saturating_add(1)
+    }
+}
+
+struct PerGenCapture {
+    rows: Vec<PerGenRow>,
+    last_test_scores: Option<Vec<f64>>,
+    n_iter: usize,
+    task: TaskKind,
+    sigma: Option<f64>,
+    save_per_gen: bool,
+    stride: usize,
+    capture_last_test_scores: bool,
+}
+
+struct GenerationObservation<'a> {
+    generation: usize,
+    elite_train_fitness: Option<f64>,
+    elite_test_predictions: Option<&'a [f64]>,
+    elite_nodes: usize,
+    elite_depth: usize,
+    pop_nodes: usize,
+    pop_size: usize,
+    elapsed_secs: f64,
+}
+
+impl PerGenCapture {
+    fn new(
+        n_iter: usize,
+        task: TaskKind,
+        sigma: Option<f64>,
+        save_per_gen: bool,
+        stride: usize,
+        capture_last_test_scores: bool,
+    ) -> Self {
+        let capacity = if save_per_gen {
+            expected_per_gen_row_count(n_iter, stride)
+        } else {
+            0
+        };
+        Self {
+            rows: Vec::with_capacity(capacity),
+            last_test_scores: None,
+            n_iter,
+            task,
+            sigma,
+            save_per_gen,
+            stride: stride.max(1),
+            capture_last_test_scores,
+        }
+    }
+
+    fn record(&mut self, obs: GenerationObservation<'_>, y_test: &[f64]) {
+        if self.save_per_gen && should_record_per_gen(obs.generation, self.n_iter, self.stride) {
+            let (metric_1, metric_2) = match obs.elite_test_predictions {
+                Some(preds) if preds.len() == y_test.len() => match self.task {
+                    TaskKind::BinaryClassification => {
+                        let s = self.sigma.unwrap_or(1.0);
+                        (
+                            sigmoid_rmse(y_test, preds, s),
+                            balanced_sigmoid_rmse(y_test, preds, s),
+                        )
+                    }
+                    TaskKind::Regression => (rmse(y_test, preds), r2_score(y_test, preds)),
+                },
+                _ => (f64::NAN, f64::NAN),
+            };
+            self.rows.push(PerGenRow {
+                generation: obs.generation,
+                elite_train_objective: obs.elite_train_fitness.unwrap_or(f64::NAN),
+                elite_test_metric_1: metric_1,
+                elite_test_metric_2: metric_2,
+                elite_nodes: obs.elite_nodes,
+                elite_depth: obs.elite_depth,
+                mean_pop_nodes: obs.pop_nodes as f64 / obs.pop_size.max(1) as f64,
+                elapsed_secs: obs.elapsed_secs,
+            });
+        }
+        if self.capture_last_test_scores && obs.generation == self.n_iter {
+            self.last_test_scores = obs.elite_test_predictions.map(<[f64]>::to_vec);
+        }
+    }
+}
+
+fn format_per_gen_csv(rows: &[PerGenRow], task: TaskKind, precision: Option<usize>) -> String {
+    let mut out = String::with_capacity(rows.len().saturating_mul(72).saturating_add(128));
+    match task {
+        TaskKind::BinaryClassification => {
+            out.push_str(
+                "generation,elite_train_objective,elite_test_ordinary_rmse,elite_test_balanced_rmse,\
+                 elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs\n",
+            );
+        }
+        TaskKind::Regression => {
+            out.push_str(
+                "generation,elite_train_objective,elite_test_rmse,elite_test_r2,\
+                 elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs\n",
+            );
+        }
+    }
+    for row in rows {
+        let _ = write!(out, "{},", row.generation);
+        push_csv_f64(&mut out, row.elite_train_objective, precision);
+        out.push(',');
+        push_csv_f64(&mut out, row.elite_test_metric_1, precision);
+        out.push(',');
+        push_csv_f64(&mut out, row.elite_test_metric_2, precision);
+        let _ = write!(out, ",{},{},", row.elite_nodes, row.elite_depth);
+        push_csv_f64(&mut out, row.mean_pop_nodes, precision);
+        out.push(',');
+        push_csv_f64(&mut out, row.elapsed_secs, precision);
+        out.push('\n');
+    }
+    out
+}
+
+fn format_classification_predictions_csv(
+    test_indices: &[usize],
+    y_test: &[f64],
+    raw_scores: &[f64],
+    preds: &[u8],
+    precision: Option<usize>,
+) -> String {
+    let mut out = String::with_capacity(test_indices.len().saturating_mul(40).saturating_add(64));
+    out.push_str("sample_id,y_true,raw_score,pred_class\n");
+    for (((&sample_id, &y_true), &score), &pred_class) in test_indices
+        .iter()
+        .zip(y_test.iter())
+        .zip(raw_scores.iter())
+        .zip(preds.iter())
+    {
+        let y_int = u8::from(y_true == 1.0);
+        let _ = write!(out, "{sample_id},{y_int},");
+        push_csv_f64(&mut out, score, precision);
+        let _ = writeln!(out, ",{pred_class}");
+    }
+    out
+}
+
+fn format_regression_predictions_csv(
+    test_indices: &[usize],
+    y_test: &[f64],
+    y_pred: &[f64],
+    precision: Option<usize>,
+) -> String {
+    let mut out = String::with_capacity(test_indices.len().saturating_mul(48).saturating_add(48));
+    out.push_str("sample_id,y_true,y_pred\n");
+    for ((&sample_id, &y_true), &pred) in test_indices
+        .iter()
+        .zip(y_test.iter())
+        .zip(y_pred.iter())
+    {
+        let _ = write!(out, "{sample_id},");
+        push_csv_f64(&mut out, y_true, precision);
+        out.push(',');
+        push_csv_f64(&mut out, pred, precision);
+        out.push('\n');
+    }
+    out
+}
+
+fn relative_run_artifact_dir(dataset: &str, run_id: &str, shard_by_dataset: bool) -> String {
+    if shard_by_dataset {
+        format!("runs/{dataset}/{run_id}")
+    } else {
+        format!("runs/{run_id}")
+    }
+}
+
+fn abs_run_artifact_dir(
+    output_dir: &Path,
+    dataset: &str,
+    run_id: &str,
+    shard_by_dataset: bool,
+) -> PathBuf {
+    if shard_by_dataset {
+        output_dir.join("runs").join(dataset).join(run_id)
+    } else {
+        output_dir.join("runs").join(run_id)
+    }
+}
+
+fn extract_cached_train_prefix(
+    cached: &[f64],
+    n_train: usize,
+    method_label: &str,
+) -> Result<Vec<f64>> {
+    if cached.len() < n_train {
+        return Err(SlimError::ShapeMismatch {
+            expected: format!("at least {n_train} cached {method_label} training semantics"),
+            actual: format!("{} cached semantics", cached.len()),
+        });
+    }
+    Ok(cached[..n_train].to_vec())
+}
+
+struct ExtractedPredictions {
+    train_scores: Vec<f64>,
+    test_scores: Vec<f64>,
+    nodes_count: usize,
+    depth: usize,
+    block_count: Option<usize>,
+    feature_counts: Option<Vec<usize>>,
+}
+
+fn extract_elite_predictions(
+    elite: &TrainedElite,
+    reconstruct: bool,
+    x_train_proc: &Matrix,
+    x_test_proc: &Matrix,
+    n_train: usize,
+    last_test_scores: Option<Vec<f64>>,
+) -> Result<ExtractedPredictions> {
+    let n_features = x_train_proc.n_cols();
+    match elite {
+        TrainedElite::Slim(ind) => {
+            let (train_scores, test_scores, feature_counts) = if reconstruct {
+                let train = ind.predict(x_train_proc)?;
+                let test = ind.predict(x_test_proc)?;
+                let counts = count_slim_features(ind, n_features)?;
+                (train, test, Some(counts))
+            } else {
+                let cached_train = ind.aggregated_train_semantics().ok_or(
+                    SlimError::PredictionUnavailable(
+                        "cached SLIM training semantics unavailable when reconstruct is false",
+                    ),
+                )?;
+                let train = extract_cached_train_prefix(&cached_train, n_train, "SLIM")?;
+                let test = match last_test_scores {
+                    Some(scores) => scores,
+                    None => ind.aggregated_test_semantics().ok_or(
+                        SlimError::PredictionUnavailable(
+                            "cached SLIM test semantics unavailable when reconstruct is false",
+                        ),
+                    )?,
+                };
+                (train, test, None)
+            };
+            Ok(ExtractedPredictions {
+                train_scores,
+                test_scores,
+                nodes_count: ind.nodes_count,
+                depth: ind.depth,
+                block_count: Some(ind.size),
+                feature_counts,
+            })
+        }
+        TrainedElite::Gsgp(tree) => {
+            let (train_scores, test_scores) = if reconstruct {
+                let train = tree.predict(x_train_proc)?;
+                let test = tree.predict(x_test_proc)?;
+                (train, test)
+            } else {
+                let train = extract_cached_train_prefix(&tree.train_semantics, n_train, "GSGP")?;
+                let test = match last_test_scores {
+                    Some(scores) => scores,
+                    None => tree
+                        .test_semantics
+                        .as_deref()
+                        .cloned()
+                        .ok_or(SlimError::PredictionUnavailable(
+                            "cached GSGP test semantics unavailable when reconstruct is false",
+                        ))?,
+                };
+                (train, test)
+            };
+            Ok(ExtractedPredictions {
+                train_scores,
+                test_scores,
+                nodes_count: tree.nodes,
+                depth: tree.depth,
+                block_count: None,
+                feature_counts: None,
+            })
+        }
+        TrainedElite::Gp(ind) => {
+            let train_scores = ind.predict(x_train_proc)?;
+            let test_scores = ind.predict(x_test_proc)?;
+            let feature_counts = Some(count_gp_features(ind, n_features)?);
+            Ok(ExtractedPredictions {
+                train_scores,
+                test_scores,
+                nodes_count: ind.node_count,
+                depth: ind.depth,
+                block_count: None,
+                feature_counts,
+            })
+        }
+    }
+}
+
+fn scores_bit_exact(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn save_and_verify_model(
+    elite: &TrainedElite,
+    save_model: bool,
+    reconstruct: bool,
+    compact_json: bool,
+    artifact_dir: &Path,
+    x_test_proc: &Matrix,
+    validate_reloaded: bool,
+) -> Result<(Option<String>, Option<Vec<f64>>)> {
+    if !save_model || !reconstruct {
+        return Ok((None, None));
+    }
+    let model_filename = "model.json";
+    let model_file = artifact_dir.join(model_filename);
+    let reloaded_scores = match elite {
+        TrainedElite::Slim(ind) => {
+            save_json_with_compact(&model_file, ind, compact_json)?;
+            if validate_reloaded {
+                let reloaded: SlimIndividual = load_json(&model_file)?;
+                Some(reloaded.predict(x_test_proc)?)
+            } else {
+                None
+            }
+        }
+        TrainedElite::Gsgp(tree) => {
+            save_json_with_compact(&model_file, tree, compact_json)?;
+            if validate_reloaded {
+                let reloaded: GsgpTree = load_json(&model_file)?;
+                Some(reloaded.predict(x_test_proc)?)
+            } else {
+                None
+            }
+        }
+        TrainedElite::Gp(ind) => {
+            save_json_with_compact(&model_file, ind, compact_json)?;
+            if validate_reloaded {
+                let reloaded: GpIndividual = load_json(&model_file)?;
+                Some(reloaded.predict(x_test_proc)?)
+            } else {
+                None
+            }
+        }
+    };
+    Ok((Some(model_filename.to_string()), reloaded_scores))
+}
+
+fn execute_single_run_detailed(
+    config: &SingleRunConfig,
+    options: &SingleRunExecutionOptions,
+    cache: Option<&mut DatasetCache>,
+) -> (Result<RunResult>, Option<usize>) {
+    let mut last_gen: Option<usize> = None;
+    let res = execute_single_run_inner(config, options, cache, &mut last_gen);
+    (res, last_gen)
+}
+
+fn execute_single_run_inner(
+    config: &SingleRunConfig,
+    options: &SingleRunExecutionOptions,
+    cache: Option<&mut DatasetCache>,
+    last_completed_gen: &mut Option<usize>,
+) -> Result<RunResult> {
+    let t_total = Instant::now();
+
+    config.validate()?;
+    let resolved_output = config.output.resolved()?;
+    let mut effective_config = config.clone();
+    if options.enforce_single_thread {
+        effective_config.n_jobs = 1;
+    }
+
+    let key = effective_config.to_run_key()?;
+    let config_hash = key.config_hash()?;
+    let execution_params_hash = effective_config.execution_params_hash()?;
+    let run_id = key.run_id()?;
+    let dataset_path =
+        effective_config.resolve_dataset_path(options.fallback_data_dir.as_deref())?;
+    let splits_dir = effective_config
+        .splits_dir
+        .clone()
+        .unwrap_or_else(|| effective_config.output_dir.join("splits"));
+    let artifact_dir = options.artifact_dir.clone().unwrap_or_else(|| {
+        abs_run_artifact_dir(
+            &effective_config.output_dir,
+            &effective_config.dataset,
+            &run_id,
+            resolved_output.shard_by_dataset,
+        )
+    });
+
+    // Stage 1: Load raw dataset (via persistent cache if provided), prepare targets, and load split.
+    let t_load = Instant::now();
+    let raw_ds = match cache {
+        Some(ds_cache) => ds_cache.get_or_load(&dataset_path)?,
+        None => Arc::new(load_dataset(&dataset_path)?),
+    };
+    let (prepared_y, minority_encoding) = prepare_targets(
+        &raw_ds.y,
+        effective_config.task,
+        effective_config.preprocessing.encode_minority_as_one,
+    )?;
+    let split_strategy = effective_config.effective_split_strategy();
+    let split = prepare_or_load_split(
+        &splits_dir,
+        &effective_config.dataset,
+        &prepared_y,
+        effective_config.test_fraction,
+        effective_config.split_seed,
+        split_strategy,
+    )?;
+    let data_load_secs = t_load.elapsed().as_secs_f64();
+
+    // Stage 2: Zero-leakage preprocessing (optional training-only scaling and optional SMOTE).
+    let t_pre = Instant::now();
+    let x_train_raw = raw_ds.x.select_rows(&split.train_indices)?;
+    let y_train_raw: Vec<f64> = split.train_indices.iter().map(|&i| prepared_y[i]).collect();
+    let x_test_raw = raw_ds.x.select_rows(&split.test_indices)?;
+    let y_test_raw: Vec<f64> = split.test_indices.iter().map(|&i| prepared_y[i]).collect();
+
+    let (x_train_proc, x_test_proc) = if effective_config.preprocessing.scale_features {
+        let scaler = StandardScaler::fit(&x_train_raw)?;
+        (scaler.transform(&x_train_raw)?, scaler.transform(&x_test_raw)?)
+    } else {
+        (x_train_raw, x_test_raw)
+    };
+
+    let smote_resampled = match effective_config.preprocessing.imbalance_treatment {
+        ImbalanceTreatment::None => None,
+        ImbalanceTreatment::Smote => Some(fit_resample_smote(
+            &x_train_proc,
+            &y_train_raw,
+            SmoteConfig {
+                k_neighbors: effective_config.preprocessing.smote_k_neighbors,
+                seed: key.model_seed,
+            },
+        )?),
+    };
+    let (x_fit_ref, y_fit_ref) = match &smote_resampled {
+        Some((x_res, y_res)) => (x_res, y_res.as_slice()),
+        None => (&x_train_proc, y_train_raw.as_slice()),
+    };
+    let preprocess_secs = t_pre.elapsed().as_secs_f64();
+
+    // Stage 3: Evolution with observer capture (skipping per-gen test eval when not needed).
+    let t_train = Instant::now();
+    let effective_reconstruct = effective_config.algorithm.reconstruct();
+    let effective_sigma = effective_config.effective_sigma();
+    let need_test_during_evolution = resolved_output.save_per_gen || !effective_reconstruct;
+    let x_test_evo = need_test_during_evolution.then_some(&x_test_proc);
+    let y_test_evo = need_test_during_evolution.then_some(y_test_raw.as_slice());
+
+    let mut capture = PerGenCapture::new(
+        effective_config.n_iter,
+        effective_config.task,
+        effective_sigma,
+        resolved_output.save_per_gen,
+        resolved_output.per_gen_stride,
+        !effective_reconstruct,
+    );
+
+    let elite = match effective_config.algorithm.method() {
+        MethodKind::Slim => {
+            let mut slim_cfg = effective_config.to_slim_config()?;
+            slim_cfg.test_elite = need_test_during_evolution;
+            let ind = slim_with_observer(
+                x_fit_ref,
+                y_fit_ref,
+                x_test_evo,
+                y_test_evo,
+                &slim_cfg,
+                resolved_output.save_per_gen,
+                |snap| {
+                    *last_completed_gen = Some(snap.generation);
+                    capture.record(
+                        GenerationObservation {
+                            generation: snap.generation,
+                            elite_train_fitness: snap.elite.fitness,
+                            elite_test_predictions: snap.elite_test_predictions,
+                            elite_nodes: snap.elite.nodes_count,
+                            elite_depth: snap.elite.depth,
+                            pop_nodes: snap.pop_nodes,
+                            pop_size: snap.pop_size,
+                            elapsed_secs: snap.elapsed_secs,
+                        },
+                        &y_test_raw,
+                    );
+                },
+            )?;
+            TrainedElite::Slim(ind)
+        }
+        MethodKind::Gsgp => {
+            let mut gsgp_cfg = effective_config.to_gsgp_config()?;
+            gsgp_cfg.test_elite = need_test_during_evolution;
+            let tree = gsgp_with_observer(
+                x_fit_ref,
+                y_fit_ref,
+                x_test_evo,
+                y_test_evo,
+                &gsgp_cfg,
+                |snap| {
+                    *last_completed_gen = Some(snap.generation);
+                    capture.record(
+                        GenerationObservation {
+                            generation: snap.generation,
+                            elite_train_fitness: snap.elite.fitness,
+                            elite_test_predictions: snap.elite_test_predictions,
+                            elite_nodes: snap.elite.nodes,
+                            elite_depth: snap.elite.depth,
+                            pop_nodes: snap.pop_nodes,
+                            pop_size: snap.pop_size,
+                            elapsed_secs: snap.elapsed_secs,
+                        },
+                        &y_test_raw,
+                    );
+                },
+            )?;
+            TrainedElite::Gsgp(tree)
+        }
+        MethodKind::Gp => {
+            let mut gp_cfg = effective_config.to_gp_config()?;
+            gp_cfg.test_elite = need_test_during_evolution;
+            let ind = gp_with_observer(
+                x_fit_ref,
+                y_fit_ref,
+                x_test_evo,
+                y_test_evo,
+                &gp_cfg,
+                |snap| {
+                    *last_completed_gen = Some(snap.generation);
+                    capture.record(
+                        GenerationObservation {
+                            generation: snap.generation,
+                            elite_train_fitness: snap.elite.fitness,
+                            elite_test_predictions: snap.elite_test_predictions,
+                            elite_nodes: snap.elite.node_count,
+                            elite_depth: snap.elite.depth,
+                            pop_nodes: snap.pop_nodes,
+                            pop_size: snap.pop_size,
+                            elapsed_secs: snap.elapsed_secs,
+                        },
+                        &y_test_raw,
+                    );
+                },
+            )?;
+            TrainedElite::Gp(ind)
+        }
+    };
+    let train_secs = t_train.elapsed().as_secs_f64();
+
+    // Stage 4: Final predictions and task-polymorphic metric evaluation (allowing non-finite
+    // predictions so run validation always executes and marks INVALID_METRICS cleanly).
+    let t_pred = Instant::now();
+    let extracted = extract_elite_predictions(
+        &elite,
+        effective_reconstruct,
+        &x_train_proc,
+        &x_test_proc,
+        y_train_raw.len(),
+        capture.last_test_scores,
+    )?;
+
+    let (task_metrics, binary_test_preds) = match effective_config.task {
+        TaskKind::Regression => {
+            let train_metrics =
+                evaluate_regression_allow_nonfinite(&y_train_raw, &extracted.train_scores)?;
+            let test_metrics =
+                evaluate_regression_allow_nonfinite(&y_test_raw, &extracted.test_scores)?;
+            (
+                TaskMetrics::Regression {
+                    train: train_metrics,
+                    test: test_metrics,
+                },
+                None,
+            )
+        }
+        TaskKind::BinaryClassification => {
+            let sigma = effective_sigma.ok_or_else(|| {
+                SlimError::InvalidConfig("missing sigma for binary classification run".into())
+            })?;
+            let test_preds = predict_binary_from_scores(&extracted.test_scores);
+            let (train_metrics, train_diagnostics) = evaluate_binary_classification_allow_nonfinite(
+                &y_train_raw,
+                &extracted.train_scores,
+                sigma,
+            )?;
+            let (test_metrics, test_diagnostics) = evaluate_binary_classification_allow_nonfinite(
+                &y_test_raw,
+                &extracted.test_scores,
+                sigma,
+            )?;
+            (
+                TaskMetrics::BinaryClassification {
+                    train: train_metrics,
+                    train_diagnostics,
+                    test: test_metrics,
+                    test_diagnostics,
+                },
+                Some(test_preds),
+            )
+        }
+    };
+    let predict_secs = t_pred.elapsed().as_secs_f64();
+
+    // Stage 5: Configurable artifact serialization, optional reload parity check, validation, commit.
+    let t_ser = Instant::now();
+    let do_save_model = resolved_output.save_model && effective_reconstruct;
+    let do_validate_reload = do_save_model
+        && options
+            .validate_reloaded_model
+            .unwrap_or(resolved_output.validate_reloaded_model);
+    let writes_any_per_run_file = resolved_output.save_result_json
+        || resolved_output.save_predictions
+        || resolved_output.save_per_gen
+        || do_save_model;
+
+    if writes_any_per_run_file {
+        fs::create_dir_all(&artifact_dir)?;
+    }
+
+    if resolved_output.save_per_gen {
+        let per_gen_csv = format_per_gen_csv(
+            &capture.rows,
+            effective_config.task,
+            resolved_output.per_gen_precision,
+        );
+        write_atomic(&artifact_dir.join("per_gen.csv"), per_gen_csv.as_bytes())?;
+    }
+
+    if resolved_output.save_predictions {
+        let predictions_csv = match effective_config.task {
+            TaskKind::BinaryClassification => {
+                let preds = binary_test_preds.as_deref().unwrap_or(&[]);
+                format_classification_predictions_csv(
+                    &split.test_indices,
+                    &y_test_raw,
+                    &extracted.test_scores,
+                    preds,
+                    resolved_output.predictions_precision,
+                )
+            }
+            TaskKind::Regression => format_regression_predictions_csv(
+                &split.test_indices,
+                &y_test_raw,
+                &extracted.test_scores,
+                resolved_output.predictions_precision,
+            ),
+        };
+        write_atomic(
+            &artifact_dir.join("predictions.csv"),
+            predictions_csv.as_bytes(),
+        )?;
+    }
+
+    let (model_path, reloaded_scores) = save_and_verify_model(
+        &elite,
+        resolved_output.save_model,
+        effective_reconstruct,
+        resolved_output.compact_json,
+        &artifact_dir,
+        &x_test_proc,
+        do_validate_reload,
+    )?;
+    let reloaded_match = reloaded_scores
+        .as_deref()
+        .map(|rs| scores_bit_exact(&extracted.test_scores, rs));
+
+    let per_gen_finite = if resolved_output.save_per_gen {
+        Some(capture.rows.last().is_some_and(|r| {
+            r.elite_train_objective.is_finite()
+                && r.elite_test_metric_1.is_finite()
+                && r.elite_test_metric_2.is_finite()
+                && r.mean_pop_nodes.is_finite()
+                && r.elapsed_secs.is_finite()
+        }))
+    } else {
+        None
+    };
+    let expected_rows = expected_per_gen_row_count(effective_config.n_iter, resolved_output.per_gen_stride);
+    let observed_last_gen = if resolved_output.save_per_gen {
+        capture.rows.last().map(|r| r.generation)
+    } else {
+        *last_completed_gen
+    };
+
+    let validation = match &task_metrics {
+        TaskMetrics::BinaryClassification { train, test, .. } => {
+            let test_preds = binary_test_preds.as_deref().unwrap_or(&[]);
+            let reloaded_binary = reloaded_scores
+                .as_deref()
+                .map(predict_binary_from_scores);
+            let val_input = RunValidationInput {
+                metrics: test,
+                raw_scores: &extracted.test_scores,
+                saved_predictions: test_preds,
+                n_test: y_test_raw.len(),
+                reloaded_predictions: reloaded_binary.as_deref(),
+                last_generation: observed_last_gen,
+                expected_generations: Some(effective_config.n_iter),
+            };
+            let pass_row_count = if resolved_output.save_per_gen && resolved_output.per_gen_stride == 1 {
+                Some(capture.rows.len())
+            } else {
+                None
+            };
+            let mut report = validate_full_run_metrics(
+                &val_input,
+                Some(train),
+                Some(&extracted.train_scores),
+                per_gen_finite,
+                pass_row_count,
+            );
+            if resolved_output.save_per_gen
+                && resolved_output.per_gen_stride > 1
+                && capture.rows.len() != expected_rows
+            {
+                report.failures.push(format!(
+                    "per_gen_row_count ({}) does not equal expected strided row count ({expected_rows})",
+                    capture.rows.len()
+                ));
+            }
+            if reloaded_match == Some(false) {
+                report.failures.push(
+                    "reloaded model raw scores differ bit-for-bit from original test scores".into(),
+                );
+            }
+            report.valid = report.failures.is_empty();
+            report
+        }
+        TaskMetrics::Regression { train, test } => validate_regression_run_metrics(
+            test,
+            Some(train),
+            &extracted.test_scores,
+            Some(&extracted.train_scores),
+            y_test_raw.len(),
+            reloaded_scores.as_deref(),
+            observed_last_gen,
+            Some(effective_config.n_iter),
+            per_gen_finite,
+            resolved_output.save_per_gen.then_some(capture.rows.len()),
+            resolved_output.save_per_gen.then_some(expected_rows),
+        ),
+    };
+
+    let status = if validation.valid {
+        AttemptStatus::Completed
+    } else {
+        AttemptStatus::InvalidMetrics
+    };
+
+    let serialize_secs = t_ser.elapsed().as_secs_f64();
+    let total_secs = t_total.elapsed().as_secs_f64();
+
+    let result = RunResult {
+        schema_version: CAMPAIGN_SCHEMA_VERSION,
+        run_id,
+        task: effective_config.task,
+        config_hash,
+        execution_params_hash,
+        split_hash: split.split_hash,
+        experiments: options.experiments.clone(),
+        key,
+        attempt: options.attempt,
+        status,
+        validation,
+        minority_encoding,
+        metrics: task_metrics,
+        model_summary: ModelSummary {
+            nodes_count: extracted.nodes_count,
+            depth: extracted.depth,
+            block_count: extracted.block_count,
+            feature_counts: extracted.feature_counts,
+            reconstruct: effective_reconstruct,
+            model_path,
+            reloaded_match,
+        },
+        timings_secs: StageTimingsSecs {
+            data_load: data_load_secs,
+            preprocess: preprocess_secs,
+            train: train_secs,
+            predict: predict_secs,
+            serialize: serialize_secs,
+            total: total_secs,
+        },
+        environment: EnvironmentInfo::collect(effective_config.n_jobs),
+    };
+
+    // Write result.json last as the atomic commit marker for resumability.
+    if resolved_output.save_result_json {
+        save_json_with_compact(
+            &artifact_dir.join("result.json"),
+            &result,
+            resolved_output.compact_json,
+        )?;
+    }
+    Ok(result)
+}
+
+/// Executes a single validated regression or binary classification run end-to-end and writes the
+/// artifacts enabled by `config.output`.
+///
+/// When `config.output.save_result_json` resolves to `true`, `result.json` is written atomically
+/// last as the commit marker inside the run artifact directory. When all per-run files are
+/// disabled (such as under [`OutputProfile::Minimal`](crate::run_config::OutputProfile::Minimal)),
+/// no `runs/` directory is created.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidConfig`], [`SlimError::InvalidInput`], [`SlimError::Parse`],
+/// [`SlimError::ShapeMismatch`], [`SlimError::PredictionUnavailable`], [`SlimError::Io`], or
+/// [`SlimError::Serialization`] if configuration validation, dataset loading, preprocessing,
+/// evolution, evaluation, or artifact persistence fails.
+pub fn execute_single_run(
+    config: &SingleRunConfig,
+    options: &SingleRunExecutionOptions,
+    cache: Option<&mut DatasetCache>,
+) -> Result<RunResult> {
+    let (result, _) = execute_single_run_detailed(config, options, cache);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// 5. Direct Config Ingestion Helpers
+// ---------------------------------------------------------------------------
+
+fn execute_config_document(
+    doc: ConfigDocument,
+    options: &CampaignRunnerOptions,
+) -> Result<ConfigRunOutput> {
+    match doc {
+        ConfigDocument::Single(cfg) => {
+            let result = execute_single_run(&cfg, &SingleRunExecutionOptions::default(), None)?;
+            Ok(ConfigRunOutput::Single(Box::new(result)))
+        }
+        ConfigDocument::Campaign(cfg) => {
+            let report = run_campaign_with_options(&cfg, options)?;
+            Ok(ConfigRunOutput::Campaign(report))
+        }
+    }
+}
+
+/// Loads a [`ConfigDocument`] (either a single run or a multi-experiment campaign) from `path`
+/// and executes it with default [`CampaignRunnerOptions`].
+///
+/// # Errors
+///
+/// Propagates any validation, parsing, I/O, or execution error from [`ConfigDocument::from_file`],
+/// [`execute_single_run`], or [`run_campaign`].
+pub fn run_from_config_file(path: impl AsRef<Path>) -> Result<ConfigRunOutput> {
+    run_from_config_file_with_options(path, &CampaignRunnerOptions::default())
+}
+
+/// Loads a [`ConfigDocument`] from `path` and executes it with explicit [`CampaignRunnerOptions`].
+///
+/// # Errors
+///
+/// Propagates any validation, parsing, I/O, or execution error from [`ConfigDocument::from_file`],
+/// [`execute_single_run`], or [`run_campaign_with_options`].
+pub fn run_from_config_file_with_options(
+    path: impl AsRef<Path>,
+    options: &CampaignRunnerOptions,
+) -> Result<ConfigRunOutput> {
+    let doc = ConfigDocument::from_file(path)?;
+    execute_config_document(doc, options)
+}
+
+/// Parses a [`ConfigDocument`] from an in-memory JSON string and executes it with default
+/// [`CampaignRunnerOptions`].
+///
+/// # Errors
+///
+/// Propagates any validation, parsing, I/O, or execution error from
+/// [`ConfigDocument::from_json_str`], [`execute_single_run`], or [`run_campaign`].
+pub fn run_from_config_str(json: &str) -> Result<ConfigRunOutput> {
+    run_from_config_str_with_options(json, &CampaignRunnerOptions::default())
+}
+
+/// Parses a [`ConfigDocument`] from an in-memory JSON string and executes it with explicit
+/// [`CampaignRunnerOptions`].
+///
+/// # Errors
+///
+/// Propagates any validation, parsing, I/O, or execution error from
+/// [`ConfigDocument::from_json_str`], [`execute_single_run`], or [`run_campaign_with_options`].
+pub fn run_from_config_str_with_options(
+    json: &str,
+    options: &CampaignRunnerOptions,
+) -> Result<ConfigRunOutput> {
+    let doc = ConfigDocument::from_json_str(json)?;
+    execute_config_document(doc, options)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Worker IPC Protocol & Persistent Stdio Worker Loop
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum WorkerRequest {
+    Run {
+        run_id: String,
+        experiments: Vec<String>,
+        config: Box<SingleRunConfig>,
+        attempt: u32,
+        fallback_data_dir: Option<PathBuf>,
+        artifact_dir: PathBuf,
+        enforce_single_thread: bool,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerResponse {
+    run_id: String,
+    attempt: u32,
+    status: AttemptStatus,
+    started_unix_ms: u128,
+    ended_unix_ms: u128,
+    wall_secs: f64,
+    pid: u32,
+    host: String,
+    cpu_model: String,
+    scheduler_job_id: Option<String>,
+    scheduler_task_id: Option<String>,
+    failure_reason: Option<String>,
+    last_completed_generation: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<SummaryMetricsRow>,
+}
+
+/// Runs the persistent JSON-line worker loop over `stdin`/`stdout`.
+///
+/// Reuses a single [`DatasetCache`] across all requests, catches panics per run so failures are
+/// reported cleanly as [`AttemptStatus::Failed`], and exits cleanly on `Shutdown` or `stdin` EOF.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if reading `stdin`, decoding a
+/// worker request, or writing/flushing `stdout` fails.
+pub fn run_worker_stdio() -> Result<()> {
+    let base_env = EnvironmentInfo::collect(1);
+    let mut cache = DatasetCache::new();
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let request: WorkerRequest = serde_json::from_str(trimmed)?;
+        match request {
+            WorkerRequest::Shutdown => break,
+            WorkerRequest::Run {
+                run_id,
+                experiments,
+                config,
+                attempt,
+                fallback_data_dir,
+                artifact_dir,
+                enforce_single_thread,
+            } => {
+                let started_unix_ms = now_unix_ms();
+                let t0 = Instant::now();
+                let exec_opts = SingleRunExecutionOptions {
+                    attempt,
+                    experiments,
+                    fallback_data_dir,
+                    artifact_dir: Some(artifact_dir),
+                    validate_reloaded_model: None,
+                    enforce_single_thread,
+                };
+
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    execute_single_run_detailed(&config, &exec_opts, Some(&mut cache))
+                }));
+
+                let (status, failure_reason, last_completed_generation, summary) = match outcome {
+                    Ok((Ok(run_result), last_gen)) => {
+                        let reason = if run_result.validation.valid {
+                            None
+                        } else {
+                            Some(run_result.validation.failures.join("; "))
+                        };
+                        let sum = Some(SummaryMetricsRow::from_run_result(&run_result));
+                        (run_result.status, reason, last_gen, sum)
+                    }
+                    Ok((Err(err), last_gen)) => {
+                        (AttemptStatus::Failed, Some(err.to_string()), last_gen, None)
+                    }
+                    Err(payload) => (
+                        AttemptStatus::Failed,
+                        Some(format!(
+                            "worker panicked: {}",
+                            extract_panic_message(payload.as_ref())
+                        )),
+                        None,
+                        None,
+                    ),
+                };
+
+                let ended_unix_ms = now_unix_ms();
+                let wall_secs = t0.elapsed().as_secs_f64();
+                let response = WorkerResponse {
+                    run_id,
+                    attempt,
+                    status,
+                    started_unix_ms,
+                    ended_unix_ms,
+                    wall_secs,
+                    pid: base_env.pid,
+                    host: base_env.host.clone(),
+                    cpu_model: base_env.cpu_model.clone(),
+                    scheduler_job_id: base_env.scheduler_job_id.clone(),
+                    scheduler_task_id: base_env.scheduler_task_id.clone(),
+                    failure_reason,
+                    last_completed_generation,
+                    summary,
+                };
+
+                let encoded = serde_json::to_string(&response)?;
+                writer.write_all(encoded.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Flat Root Summary CSV (results.csv)
+// ---------------------------------------------------------------------------
+
+fn format_results_csv(task: TaskKind, rows: &[ManifestRow]) -> String {
+    let mut out = String::with_capacity(rows.len().saturating_mul(220).saturating_add(320));
+    match task {
+        TaskKind::BinaryClassification => {
+            out.push_str(
+                "run_id,experiments,dataset,method,variant,objective,imbalance,sigma,max_depth,\
+                 init_depth,p_inflate,ms_upper,split_seed,model_seed,status,\
+                 train_balanced_accuracy,test_balanced_accuracy,test_accuracy,test_roc_auc,\
+                 test_average_precision,test_f1,test_mcc,test_ordinary_rmse,test_balanced_rmse,\
+                 single_class,train_saturation_share,nodes_count,depth,train_secs,total_secs\n",
+            );
+            for row in rows {
+                let k = &row.key;
+                push_csv_escaped(&mut out, &row.run_id);
+                out.push(',');
+                let exps = row.experiments.join(";");
+                push_csv_escaped(&mut out, &exps);
+                out.push(',');
+                push_csv_escaped(&mut out, &k.dataset);
+                out.push(',');
+                push_csv_escaped(&mut out, k.method.as_str());
+                out.push(',');
+                push_csv_escaped(&mut out, k.variant.map_or("", SlimVersion::as_str));
+                out.push(',');
+                push_csv_escaped(&mut out, k.objective.as_str());
+                out.push(',');
+                push_csv_escaped(&mut out, k.imbalance_treatment.as_str());
+                out.push(',');
+                if let Some(sigma) = k.sigma {
+                    push_csv_f64(&mut out, sigma, None);
+                }
+                out.push(',');
+                if let Some(max_d) = k.max_depth {
+                    let _ = write!(out, "{max_d}");
+                }
+                let _ = write!(out, ",{},", k.init_depth);
+                if let Some(p_inf) = k.p_inflate {
+                    push_csv_f64(&mut out, p_inf, None);
+                }
+                out.push(',');
+                if let Some(ms_u) = k.ms_upper {
+                    push_csv_f64(&mut out, ms_u, None);
+                }
+                let _ = write!(out, ",{},{},", k.split_seed, k.model_seed);
+                push_csv_escaped(&mut out, row.status.as_str());
+
+                match &row.summary {
+                    Some(SummaryMetricsRow {
+                        metrics:
+                            SummaryTaskMetrics::BinaryClassification {
+                                train_balanced_accuracy,
+                                test_balanced_accuracy,
+                                test_accuracy,
+                                test_roc_auc,
+                                test_average_precision,
+                                test_f1,
+                                test_mcc,
+                                test_ordinary_rmse,
+                                test_balanced_rmse,
+                                single_class,
+                                train_saturation_share,
+                            },
+                        nodes_count,
+                        depth,
+                        train_secs,
+                        total_secs,
+                    }) => {
+                        out.push(',');
+                        push_csv_f64(&mut out, *train_balanced_accuracy, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_balanced_accuracy, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_accuracy, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_roc_auc, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_average_precision, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_f1, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_mcc, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_ordinary_rmse, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_balanced_rmse, None);
+                        let _ = write!(out, ",{single_class},");
+                        push_csv_f64(&mut out, *train_saturation_share, None);
+                        let _ = write!(out, ",{nodes_count},{depth},");
+                        push_csv_f64(&mut out, *train_secs, Some(6));
+                        out.push(',');
+                        push_csv_f64(&mut out, *total_secs, Some(6));
+                    }
+                    _ => {
+                        out.push_str(",,,,,,,,,,,,,,,");
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        TaskKind::Regression => {
+            out.push_str(
+                "run_id,experiments,dataset,method,variant,objective,max_depth,init_depth,\
+                 p_inflate,ms_upper,split_seed,model_seed,status,train_rmse,test_rmse,test_mae,\
+                 test_r2,nodes_count,depth,train_secs,total_secs\n",
+            );
+            for row in rows {
+                let k = &row.key;
+                push_csv_escaped(&mut out, &row.run_id);
+                out.push(',');
+                let exps = row.experiments.join(";");
+                push_csv_escaped(&mut out, &exps);
+                out.push(',');
+                push_csv_escaped(&mut out, &k.dataset);
+                out.push(',');
+                push_csv_escaped(&mut out, k.method.as_str());
+                out.push(',');
+                push_csv_escaped(&mut out, k.variant.map_or("", SlimVersion::as_str));
+                out.push(',');
+                push_csv_escaped(&mut out, k.objective.as_str());
+                out.push(',');
+                if let Some(max_d) = k.max_depth {
+                    let _ = write!(out, "{max_d}");
+                }
+                let _ = write!(out, ",{},", k.init_depth);
+                if let Some(p_inf) = k.p_inflate {
+                    push_csv_f64(&mut out, p_inf, None);
+                }
+                out.push(',');
+                if let Some(ms_u) = k.ms_upper {
+                    push_csv_f64(&mut out, ms_u, None);
+                }
+                let _ = write!(out, ",{},{},", k.split_seed, k.model_seed);
+                push_csv_escaped(&mut out, row.status.as_str());
+
+                match &row.summary {
+                    Some(SummaryMetricsRow {
+                        metrics:
+                            SummaryTaskMetrics::Regression {
+                                train_rmse,
+                                test_rmse,
+                                test_mae,
+                                test_r2,
+                            },
+                        nodes_count,
+                        depth,
+                        train_secs,
+                        total_secs,
+                    }) => {
+                        out.push(',');
+                        push_csv_f64(&mut out, *train_rmse, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_rmse, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_mae, None);
+                        out.push(',');
+                        push_csv_f64(&mut out, *test_r2, None);
+                        let _ = write!(out, ",{nodes_count},{depth},");
+                        push_csv_f64(&mut out, *train_secs, Some(6));
+                        out.push(',');
+                        push_csv_f64(&mut out, *total_secs, Some(6));
+                    }
+                    _ => {
+                        out.push_str(",,,,,,,,");
+                    }
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 8. Attempt Ledger, Child Process Management & Campaign Coordinator
+// ---------------------------------------------------------------------------
+
+struct AttemptLedger {
+    file: File,
+}
+
+impl AttemptLedger {
+    fn open(path: &Path) -> Result<Self> {
+        ensure_parent_dir(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self { file })
+    }
+
+    fn append(&mut self, record: &AttemptRecord) -> Result<()> {
+        let mut line = serde_json::to_string(record)?;
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
+fn load_attempts_ledger(path: &Path) -> Result<Vec<AttemptRecord>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: AttemptRecord = serde_json::from_str(trimmed).map_err(|err| {
+            SlimError::Serialization(format!(
+                "invalid attempt ledger entry at '{}' line {}: {err}",
+                path.display(),
+                idx + 1
+            ))
+        })?;
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+#[derive(Default)]
+struct BoundedStderr {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl BoundedStderr {
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if self.bytes.len() >= MAX_STDERR_CAPTURE_BYTES {
+            self.truncated = true;
+            return;
+        }
+        let remaining = MAX_STDERR_CAPTURE_BYTES - self.bytes.len();
+        if chunk.len() <= remaining {
+            self.bytes.extend_from_slice(chunk);
+        } else {
+            self.bytes.extend_from_slice(&chunk[..remaining]);
+            self.truncated = true;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.truncated = false;
+    }
+
+    fn take_text(&mut self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).trim().to_string();
+        if self.truncated && !text.is_empty() {
+            text.push_str(" [stderr truncated]");
+        }
+        self.clear();
+        text
+    }
+}
+
+struct ChildWorker {
+    child: Child,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout_rx: mpsc::Receiver<io::Result<Option<String>>>,
+    stdout_thread: Option<thread::JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<BoundedStderr>>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
+    pid: u32,
+}
+
+fn ensure_not_in_worker() -> Result<()> {
+    if std::env::var_os(WORKER_RECURSION_ENV).is_some() {
+        return Err(SlimError::InvalidConfig(
+            "recursive worker spawn detected (SLIM_CAMPAIGN_IN_WORKER is already set); \
+             pass worker_binary explicitly or run via slim_campaign"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_worker_binary_from_exe(explicit: Option<&Path>, current: &Path) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("slim_campaign"))
+    {
+        return Ok(current.to_path_buf());
+    }
+    let sibling_name = format!("slim_campaign{}", std::env::consts::EXE_SUFFIX);
+    if let Some(parent) = current.parent() {
+        let sibling = parent.join(&sibling_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Err(SlimError::InvalidConfig(format!(
+        "cannot resolve '{sibling_name}' worker binary from current executable '{}'; \
+         pass CampaignRunnerOptions {{ worker_binary: Some(path) }} pointing to '{sibling_name}', \
+         run via '{sibling_name}', or use ExecutionMode::Threads",
+        current.display()
+    )))
+}
+
+fn resolve_worker_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    let current = std::env::current_exe()?;
+    resolve_worker_binary_from_exe(None, &current)
+}
+
+impl ChildWorker {
+    fn spawn(worker_exe: &Path) -> Result<Self> {
+        ensure_not_in_worker()?;
+        let mut child = Command::new(worker_exe)
+            .arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env(WORKER_RECURSION_ENV, "1")
+            .env("OMP_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("RAYON_NUM_THREADS", "1")
+            .spawn()?;
+
+        let pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SlimError::Io("failed to capture worker stdin pipe".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SlimError::Io("failed to capture worker stdout pipe".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| SlimError::Io("failed to capture worker stderr pipe".into()))?;
+
+        let stderr_buf = Arc::new(Mutex::new(BoundedStderr::default()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_thread = thread::spawn(move || {
+            let mut reader = stderr;
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = lock_unpoisoned(&stderr_buf_clone);
+                        guard.push_chunk(&buf[..n]);
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let stdout_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                        if tx.send(Ok(Some(trimmed))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin: Some(BufWriter::new(stdin)),
+            stdout_rx: rx,
+            stdout_thread: Some(stdout_thread),
+            stderr_buf,
+            stderr_thread: Some(stderr_thread),
+            pid,
+        })
+    }
+
+    fn send_request(&mut self, req: &WorkerRequest) -> Result<()> {
+        let encoded = serde_json::to_string(req)?;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(SlimError::Io("worker stdin pipe already closed".into()));
+        };
+        stdin.write_all(encoded.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    fn clear_stderr(&self) {
+        let mut guard = lock_unpoisoned(&self.stderr_buf);
+        guard.clear();
+    }
+
+    fn take_stderr(&self) -> String {
+        let mut guard = lock_unpoisoned(&self.stderr_buf);
+        guard.take_text()
+    }
+
+    fn kill_and_reap(mut self) -> (Option<ExitStatus>, String) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let status = self.child.wait().ok();
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        let stderr = self.take_stderr();
+        (status, stderr)
+    }
+
+    fn wait_and_reap(mut self) -> (Option<ExitStatus>, String) {
+        drop(self.stdin.take());
+        let status = self.child.wait().ok();
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        let stderr = self.take_stderr();
+        (status, stderr)
+    }
+
+    fn shutdown_gracefully(mut self) {
+        let _ = self.send_request(&WorkerRequest::Shutdown);
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn classify_crash_status(exit_code: Option<i32>, stderr: &str) -> AttemptStatus {
+    let lower = stderr.to_ascii_lowercase();
+    let stderr_oom = lower.contains("memory allocation of")
+        || lower.contains("out of memory")
+        || lower.contains("cannot allocate memory")
+        || lower.contains("bad_alloc")
+        || lower.contains("outofmemory");
+    // 137 = 128 + SIGKILL (Linux OOM killer); -1073741801 = 0xC0000017 (Windows STATUS_NO_MEMORY).
+    let code_oom = matches!(exit_code, Some(137 | -1073741801));
+    if stderr_oom || code_oom {
+        AttemptStatus::OutOfMemory
+    } else {
+        AttemptStatus::Failed
+    }
+}
+
+fn append_stderr_context(base: String, stderr: &str) -> String {
+    if stderr.is_empty() {
+        base
+    } else {
+        format!("{base}; stderr: {stderr}")
+    }
+}
+
+#[derive(Clone)]
+struct PendingJob {
+    manifest_index: usize,
+    spec: RunSpec,
+    attempt: u32,
+    retries_used: usize,
+    rel_artifact_dir: String,
+    rel_summary_path: String,
+    rel_per_gen_path: String,
+    abs_artifact_dir: PathBuf,
+}
+
+struct CoordinatorAttemptOutcome {
+    pid: Option<u32>,
+    started_unix_ms: u128,
+    ended_unix_ms: u128,
+    wall_secs: f64,
+    status: AttemptStatus,
+    exit_code: Option<i32>,
+    failure_reason: Option<String>,
+    last_completed_generation: Option<usize>,
+    summary: Option<SummaryMetricsRow>,
+}
+
+fn build_attempt_record_from_coordinator(
+    job: &PendingJob,
+    worker_id: &str,
+    coord_env: &EnvironmentInfo,
+    outcome: CoordinatorAttemptOutcome,
+) -> AttemptRecord {
+    AttemptRecord {
+        run_id: job.spec.run_id.clone(),
+        attempt: job.attempt,
+        worker_id: worker_id.to_string(),
+        pid: outcome.pid,
+        scheduler_job_id: coord_env.scheduler_job_id.clone(),
+        scheduler_task_id: coord_env.scheduler_task_id.clone(),
+        host: coord_env.host.clone(),
+        cpu_model: coord_env.cpu_model.clone(),
+        started_unix_ms: outcome.started_unix_ms,
+        ended_unix_ms: outcome.ended_unix_ms,
+        wall_secs: outcome.wall_secs,
+        status: outcome.status,
+        exit_code: outcome.exit_code,
+        failure_reason: outcome.failure_reason,
+        last_completed_generation: outcome.last_completed_generation,
+        artifact_dir: job.rel_artifact_dir.clone(),
+        summary_path: job.rel_summary_path.clone(),
+        per_gen_log_path: job.rel_per_gen_path.clone(),
+        summary: outcome.summary,
+    }
+}
+
+fn should_retry(status: AttemptStatus, retries_used: usize, max_retries: usize) -> bool {
+    matches!(status, AttemptStatus::Failed | AttemptStatus::Timeout) && retries_used < max_retries
+}
+
+struct ManifestSyncState {
+    rows: Vec<ManifestRow>,
+    pending_updates: usize,
+    last_flush: Instant,
+}
+
+struct SharedDispatchState<'a> {
+    config: &'a CampaignConfig,
+    coord_env: &'a EnvironmentInfo,
+    manifest_path: &'a Path,
+    created_unix_ms: u128,
+    summary: &'a CampaignExpansionSummary,
+    queue: &'a Mutex<VecDeque<PendingJob>>,
+    manifest_sync: &'a Mutex<ManifestSyncState>,
+    ledger: &'a Mutex<AttemptLedger>,
+    fatal_error: &'a Mutex<Option<SlimError>>,
+}
+
+impl SharedDispatchState<'_> {
+    fn record_fatal(&self, err: SlimError) {
+        let mut slot = lock_unpoisoned(self.fatal_error);
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    fn finish_attempt(&self, job: PendingJob, record: AttemptRecord) {
+        let status = record.status;
+        if let Err(err) = lock_unpoisoned(self.ledger).append(&record) {
+            self.record_fatal(err);
+            return;
+        }
+        {
+            let mut sync = lock_unpoisoned(self.manifest_sync);
+            if let Some(row) = sync.rows.get_mut(job.manifest_index) {
+                row.status = status;
+                row.latest_attempt = job.attempt;
+                if record.summary.is_some() {
+                    row.summary = record.summary;
+                }
+            }
+            sync.pending_updates = sync.pending_updates.saturating_add(1);
+            if sync.pending_updates >= MANIFEST_CHECKPOINT_INTERVAL_ATTEMPTS
+                || sync.last_flush.elapsed()
+                    >= Duration::from_secs(MANIFEST_CHECKPOINT_INTERVAL_SECS)
+            {
+                let checkpoint = CampaignManifest {
+                    schema_version: CAMPAIGN_SCHEMA_VERSION,
+                    campaign_name: self.config.campaign_name.clone(),
+                    task: self.config.task,
+                    created_unix_ms: self.created_unix_ms,
+                    environment: self.coord_env.clone(),
+                    summary: self.summary.clone(),
+                    rows: sync.rows.clone(),
+                };
+                if let Err(err) = save_manifest_atomic(self.manifest_path, &checkpoint) {
+                    self.record_fatal(err);
+                    return;
+                }
+                sync.pending_updates = 0;
+                sync.last_flush = Instant::now();
+            }
+        }
+        if should_retry(status, job.retries_used, self.config.execution.max_retries) {
+            let mut retry_job = job;
+            retry_job.attempt = retry_job.attempt.saturating_add(1);
+            retry_job.retries_used = retry_job.retries_used.saturating_add(1);
+            lock_unpoisoned(self.queue).push_back(retry_job);
+        }
+    }
+}
+
+fn run_multiprocess_slot(
+    slot_idx: usize,
+    worker_exe: &Path,
+    state: &SharedDispatchState<'_>,
+) {
+    let worker_id = format!("mp-worker-{slot_idx}");
+    let timeout = state
+        .config
+        .execution
+        .worker_timeout_secs
+        .map(Duration::from_secs);
+    let mut worker: Option<ChildWorker> = None;
+
+    loop {
+        if lock_unpoisoned(state.fatal_error).is_some() {
+            break;
+        }
+        let job = {
+            let mut q = lock_unpoisoned(state.queue);
+            q.pop_front()
+        };
+        let Some(job) = job else {
+            break;
+        };
+
+        if worker.is_none() {
+            match ChildWorker::spawn(worker_exe) {
+                Ok(child) => worker = Some(child),
+                Err(err) => {
+                    let now = now_unix_ms();
+                    let record = build_attempt_record_from_coordinator(
+                        &job,
+                        &worker_id,
+                        state.coord_env,
+                        CoordinatorAttemptOutcome {
+                            pid: None,
+                            started_unix_ms: now,
+                            ended_unix_ms: now,
+                            wall_secs: 0.0,
+                            status: AttemptStatus::Failed,
+                            exit_code: None,
+                            failure_reason: Some(format!("failed to spawn worker process: {err}")),
+                            last_completed_generation: None,
+                            summary: None,
+                        },
+                    );
+                    state.finish_attempt(job, record);
+                    continue;
+                }
+            }
+        }
+
+        let Some(mut active_worker) = worker.take() else {
+            continue;
+        };
+        let child_pid = active_worker.pid;
+        active_worker.clear_stderr();
+
+        let started_unix_ms = now_unix_ms();
+        let t0 = Instant::now();
+        let req = WorkerRequest::Run {
+            run_id: job.spec.run_id.clone(),
+            experiments: job.spec.experiments.clone(),
+            config: Box::new(job.spec.config.clone()),
+            attempt: job.attempt,
+            fallback_data_dir: Some(state.config.data_dir.clone()),
+            artifact_dir: job.abs_artifact_dir.clone(),
+            enforce_single_thread: state.config.execution.enforce_single_thread_workers,
+        };
+
+        if let Err(send_err) = active_worker.send_request(&req) {
+            let (exit_status, stderr) = active_worker.wait_and_reap();
+            let exit_code = exit_status.and_then(|s| s.code());
+            let status = classify_crash_status(exit_code, &stderr);
+            let ended_unix_ms = now_unix_ms();
+            let reason = append_stderr_context(
+                format!("failed to send request to worker: {send_err}"),
+                &stderr,
+            );
+            let record = build_attempt_record_from_coordinator(
+                &job,
+                &worker_id,
+                state.coord_env,
+                CoordinatorAttemptOutcome {
+                    pid: Some(child_pid),
+                    started_unix_ms,
+                    ended_unix_ms,
+                    wall_secs: t0.elapsed().as_secs_f64(),
+                    status,
+                    exit_code,
+                    failure_reason: Some(reason),
+                    last_completed_generation: None,
+                    summary: None,
+                },
+            );
+            state.finish_attempt(job, record);
+            continue;
+        }
+
+        let recv_result = match timeout {
+            Some(dur) => active_worker.stdout_rx.recv_timeout(dur),
+            None => active_worker
+                .stdout_rx
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+
+        match recv_result {
+            Ok(Ok(Some(line))) => match serde_json::from_str::<WorkerResponse>(&line) {
+                Ok(resp) => {
+                    let record = AttemptRecord {
+                        run_id: resp.run_id,
+                        attempt: resp.attempt,
+                        worker_id: worker_id.clone(),
+                        pid: Some(resp.pid),
+                        scheduler_job_id: resp.scheduler_job_id,
+                        scheduler_task_id: resp.scheduler_task_id,
+                        host: resp.host,
+                        cpu_model: resp.cpu_model,
+                        started_unix_ms: resp.started_unix_ms,
+                        ended_unix_ms: resp.ended_unix_ms,
+                        wall_secs: resp.wall_secs,
+                        status: resp.status,
+                        exit_code: Some(0),
+                        failure_reason: resp.failure_reason,
+                        last_completed_generation: resp.last_completed_generation,
+                        artifact_dir: job.rel_artifact_dir.clone(),
+                        summary_path: job.rel_summary_path.clone(),
+                        per_gen_log_path: job.rel_per_gen_path.clone(),
+                        summary: resp.summary,
+                    };
+                    // Worker responded cleanly; retain it for subsequent jobs.
+                    worker = Some(active_worker);
+                    state.finish_attempt(job, record);
+                }
+                Err(parse_err) => {
+                    let (exit_status, stderr) = active_worker.kill_and_reap();
+                    let exit_code = exit_status.and_then(|s| s.code());
+                    let ended_unix_ms = now_unix_ms();
+                    let reason = append_stderr_context(
+                        format!("invalid JSON response from worker: {parse_err}"),
+                        &stderr,
+                    );
+                    let record = build_attempt_record_from_coordinator(
+                        &job,
+                        &worker_id,
+                        state.coord_env,
+                        CoordinatorAttemptOutcome {
+                            pid: Some(child_pid),
+                            started_unix_ms,
+                            ended_unix_ms,
+                            wall_secs: t0.elapsed().as_secs_f64(),
+                            status: AttemptStatus::Failed,
+                            exit_code,
+                            failure_reason: Some(reason),
+                            last_completed_generation: None,
+                            summary: None,
+                        },
+                    );
+                    state.finish_attempt(job, record);
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let (exit_status, stderr) = active_worker.kill_and_reap();
+                let exit_code = exit_status.and_then(|s| s.code());
+                let ended_unix_ms = now_unix_ms();
+                let timeout_secs = state.config.execution.worker_timeout_secs.unwrap_or(0);
+                let reason = append_stderr_context(
+                    format!("worker exceeded timeout of {timeout_secs}s"),
+                    &stderr,
+                );
+                let record = build_attempt_record_from_coordinator(
+                    &job,
+                    &worker_id,
+                    state.coord_env,
+                    CoordinatorAttemptOutcome {
+                        pid: Some(child_pid),
+                        started_unix_ms,
+                        ended_unix_ms,
+                        wall_secs: t0.elapsed().as_secs_f64(),
+                        status: AttemptStatus::Timeout,
+                        exit_code,
+                        failure_reason: Some(reason),
+                        last_completed_generation: None,
+                        summary: None,
+                    },
+                );
+                state.finish_attempt(job, record);
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let (exit_status, stderr) = active_worker.wait_and_reap();
+                let exit_code = exit_status.and_then(|s| s.code());
+                let status = classify_crash_status(exit_code, &stderr);
+                let ended_unix_ms = now_unix_ms();
+                let base = match exit_code {
+                    Some(code) => format!("worker exited unexpectedly with code {code}"),
+                    None => "worker terminated unexpectedly without response".to_string(),
+                };
+                let reason = append_stderr_context(base, &stderr);
+                let record = build_attempt_record_from_coordinator(
+                    &job,
+                    &worker_id,
+                    state.coord_env,
+                    CoordinatorAttemptOutcome {
+                        pid: Some(child_pid),
+                        started_unix_ms,
+                        ended_unix_ms,
+                        wall_secs: t0.elapsed().as_secs_f64(),
+                        status,
+                        exit_code,
+                        failure_reason: Some(reason),
+                        last_completed_generation: None,
+                        summary: None,
+                    },
+                );
+                state.finish_attempt(job, record);
+            }
+        }
+    }
+
+    if let Some(active_worker) = worker {
+        active_worker.shutdown_gracefully();
+    }
+}
+
+fn run_threaded_slot(
+    slot_idx: usize,
+    shared_cache: &Mutex<DatasetCache>,
+    state: &SharedDispatchState<'_>,
+) {
+    let worker_id = format!("thread-worker-{slot_idx}");
+    loop {
+        if lock_unpoisoned(state.fatal_error).is_some() {
+            break;
+        }
+        let job = {
+            let mut q = lock_unpoisoned(state.queue);
+            q.pop_front()
+        };
+        let Some(job) = job else {
+            break;
+        };
+
+        let started_unix_ms = now_unix_ms();
+        let t0 = Instant::now();
+
+        // Populate a local 1-entry DatasetCache snapshot from the shared cache so CSV parsing
+        // happens only once across all threads while evolution runs lock-free.
+        let mut local_cache = DatasetCache::new();
+        let preload_res = job
+            .spec
+            .config
+            .resolve_dataset_path(Some(&state.config.data_dir))
+            .and_then(|ds_path| {
+                let shared_arc = lock_unpoisoned(shared_cache).get_or_load(&ds_path)?;
+                local_cache.entries.insert(ds_path, shared_arc);
+                Ok(())
+            });
+
+        let exec_opts = SingleRunExecutionOptions {
+            attempt: job.attempt,
+            experiments: job.spec.experiments.clone(),
+            fallback_data_dir: Some(state.config.data_dir.clone()),
+            artifact_dir: Some(job.abs_artifact_dir.clone()),
+            validate_reloaded_model: None,
+            enforce_single_thread: state.config.execution.enforce_single_thread_workers,
+        };
+
+        let (status, failure_reason, last_gen, summary) = match preload_res {
+            Err(err) => (AttemptStatus::Failed, Some(err.to_string()), None, None),
+            Ok(()) => {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    execute_single_run_detailed(
+                        &job.spec.config,
+                        &exec_opts,
+                        Some(&mut local_cache),
+                    )
+                }));
+                match outcome {
+                    Ok((Ok(run_result), last_gen)) => {
+                        let reason = if run_result.validation.valid {
+                            None
+                        } else {
+                            Some(run_result.validation.failures.join("; "))
+                        };
+                        let sum = Some(SummaryMetricsRow::from_run_result(&run_result));
+                        (run_result.status, reason, last_gen, sum)
+                    }
+                    Ok((Err(err), last_gen)) => {
+                        (AttemptStatus::Failed, Some(err.to_string()), last_gen, None)
+                    }
+                    Err(payload) => (
+                        AttemptStatus::Failed,
+                        Some(format!(
+                            "worker thread panicked: {}",
+                            extract_panic_message(payload.as_ref())
+                        )),
+                        None,
+                        None,
+                    ),
+                }
+            }
+        };
+
+        let ended_unix_ms = now_unix_ms();
+        let record = build_attempt_record_from_coordinator(
+            &job,
+            &worker_id,
+            state.coord_env,
+            CoordinatorAttemptOutcome {
+                pid: Some(state.coord_env.pid),
+                started_unix_ms,
+                ended_unix_ms,
+                wall_secs: t0.elapsed().as_secs_f64(),
+                status,
+                exit_code: None,
+                failure_reason,
+                last_completed_generation: last_gen,
+                summary,
+            },
+        );
+        state.finish_attempt(job, record);
+    }
+}
+
+fn existing_run_artifacts_complete(
+    run_dir: &Path,
+    output: &ResolvedOutputConfig,
+    reconstruct: bool,
+) -> bool {
+    if output.save_predictions && !run_dir.join("predictions.csv").is_file() {
+        return false;
+    }
+    if output.save_per_gen && !run_dir.join("per_gen.csv").is_file() {
+        return false;
+    }
+    if output.save_model && reconstruct && !run_dir.join("model.json").is_file() {
+        return false;
+    }
+    true
+}
+
+fn build_experiment_run_map(config: &CampaignConfig, specs: &[RunSpec]) -> ExperimentRunMap {
+    let mut experiments: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for exp in &config.experiments {
+        experiments.entry(exp.id.clone()).or_default();
+    }
+    for spec in specs {
+        for exp_id in &spec.experiments {
+            experiments
+                .entry(exp_id.clone())
+                .or_default()
+                .push(spec.run_id.clone());
+        }
+    }
+    ExperimentRunMap {
+        schema_version: CAMPAIGN_SCHEMA_VERSION,
+        campaign_name: config.campaign_name.clone(),
+        experiments,
+    }
+}
+
+/// Executes a validated [`CampaignConfig`] using default [`CampaignRunnerOptions`].
+///
+/// In [`ExecutionMode::Multiprocess`], resolves the worker executable from [`std::env::current_exe`]
+/// when running as `slim_campaign` or from a sibling `slim_campaign` binary in the same directory;
+/// otherwise returns [`SlimError::InvalidConfig`] instructing callers to pass
+/// [`CampaignRunnerOptions::worker_binary`] or use [`ExecutionMode::Threads`].
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidConfig`], [`SlimError::InvalidInput`], [`SlimError::Parse`],
+/// [`SlimError::Io`], or [`SlimError::Serialization`] if configuration validation, split
+/// preparation, manifest writing, or ledger updates fail.
+pub fn run_campaign(config: &CampaignConfig) -> Result<CampaignReport> {
+    run_campaign_with_options(config, &CampaignRunnerOptions::default())
+}
+
+/// Executes a validated [`CampaignConfig`] with explicit [`CampaignRunnerOptions`].
+///
+/// Pre-prepares all unique `(dataset, split_seed, split_strategy)` split files sequentially before
+/// spawning workers, inspects existing `result.json` or manifest entries for resumability and
+/// `CONFIGURATION_MISMATCH` protection across all output profiles, dispatches pending runs across
+/// persistent OS child processes ([`ExecutionMode::Multiprocess`]) or a Rayon thread pool
+/// ([`ExecutionMode::Threads`]), and atomically writes `manifest.json` and optional `results.csv`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidConfig`], [`SlimError::InvalidInput`], [`SlimError::Parse`],
+/// [`SlimError::Io`], or [`SlimError::Serialization`] if campaign setup, dataset/split preparation,
+/// worker pool initialization, or atomic manifest/ledger persistence fails.
+pub fn run_campaign_with_options(
+    config: &CampaignConfig,
+    options: &CampaignRunnerOptions,
+) -> Result<CampaignReport> {
+    let campaign_start = Instant::now();
+    config.validate()?;
+    let resolved_output = config.output.resolved()?;
+    let (specs, summary) = config.expand_runs()?;
+
+    fs::create_dir_all(&config.output_dir)?;
+    let splits_dir = config
+        .splits_dir
+        .clone()
+        .unwrap_or_else(|| config.output_dir.join("splits"));
+
+    // Pre-prepare all unique (dataset, split_seed, strategy) files sequentially so parallel
+    // workers never race on split creation and split hashes are known upfront for manifest.json.
+    let mut prep_cache = DatasetCache::new();
+    let mut splits_by_key: HashMap<(String, u64, SplitStrategy), StratifiedSplit> = HashMap::new();
+    for spec in &specs {
+        let strategy = spec.config.effective_split_strategy();
+        let split_key = (spec.key.dataset.clone(), spec.key.split_seed, strategy);
+        if splits_by_key.contains_key(&split_key) {
+            continue;
+        }
+        let csv_path = spec.config.resolve_dataset_path(Some(&config.data_dir))?;
+        let raw_ds = prep_cache.get_or_load(&csv_path)?;
+        let (prepared_y, _) = prepare_targets(
+            &raw_ds.y,
+            spec.config.task,
+            spec.config.preprocessing.encode_minority_as_one,
+        )?;
+        let split = prepare_or_load_split(
+            &splits_dir,
+            &spec.key.dataset,
+            &prepared_y,
+            spec.config.test_fraction,
+            spec.key.split_seed,
+            strategy,
+        )?;
+        splits_by_key.insert(split_key, split);
+    }
+
+    let manifest_path = config.output_dir.join("manifest.json");
+    let attempts_path = config.output_dir.join("attempts.jsonl");
+    let experiment_map_path = config.output_dir.join("experiment_run_map.json");
+    let campaign_config_path = config.output_dir.join("campaign_config.json");
+    let results_csv_path = resolved_output
+        .write_summary_csv
+        .then(|| config.output_dir.join("results.csv"));
+
+    let existing_attempts = load_attempts_ledger(&attempts_path)?;
+    let mut max_attempt_by_run: HashMap<String, u32> = HashMap::new();
+    let mut latest_attempt_by_run: HashMap<&str, &AttemptRecord> = HashMap::new();
+    for rec in &existing_attempts {
+        max_attempt_by_run
+            .entry(rec.run_id.clone())
+            .and_modify(|m| *m = (*m).max(rec.attempt))
+            .or_insert(rec.attempt);
+        latest_attempt_by_run
+            .entry(rec.run_id.as_str())
+            .and_modify(|existing| {
+                if rec.attempt >= existing.attempt {
+                    *existing = rec;
+                }
+            })
+            .or_insert(rec);
+    }
+
+    // Load prior manifest rows when resuming so Minimal profile (no result.json) can skip
+    // completed runs, detect hash mismatches, and retain summary metrics for results.csv.
+    let mut prior_manifest_by_run: HashMap<String, ManifestRow> = HashMap::new();
+    if config.execution.resume && manifest_path.is_file() {
+        let prior_manifest = load_json::<CampaignManifest>(&manifest_path)?;
+        for mut row in prior_manifest.rows {
+            if let Some(rec) = latest_attempt_by_run.get(row.run_id.as_str()) {
+                if rec.attempt >= row.latest_attempt && rec.attempt > 0 {
+                    row.latest_attempt = rec.attempt;
+                    row.status = rec.status;
+                    if rec.summary.is_some() {
+                        row.summary = rec.summary.clone();
+                    }
+                }
+            }
+            prior_manifest_by_run.insert(row.run_id.clone(), row);
+        }
+    }
+
+    let coord_env = EnvironmentInfo::collect(config.execution.workers);
+    let mut manifest_rows = Vec::with_capacity(specs.len());
+    let mut pending_jobs = VecDeque::new();
+    let mut mismatch_records = Vec::new();
+    let mut skipped_existing = 0usize;
+
+    for (manifest_index, spec) in specs.iter().enumerate() {
+        let strategy = spec.config.effective_split_strategy();
+        let split_key = (spec.key.dataset.clone(), spec.key.split_seed, strategy);
+        let split_hash = splits_by_key
+            .get(&split_key)
+            .map(|s| s.split_hash.clone())
+            .ok_or_else(|| {
+                SlimError::InvalidInput(format!(
+                    "internal error: missing prepared split for ({}, {}, {})",
+                    spec.key.dataset, spec.key.split_seed, strategy
+                ))
+            })?;
+
+        let reconstruct = spec.config.algorithm.reconstruct();
+        let writes_any_per_run_file = resolved_output.save_result_json
+            || resolved_output.save_predictions
+            || resolved_output.save_per_gen
+            || (resolved_output.save_model && reconstruct);
+
+        let logical_rel_dir = relative_run_artifact_dir(
+            &spec.key.dataset,
+            &spec.run_id,
+            resolved_output.shard_by_dataset,
+        );
+        let rel_artifact_dir = if writes_any_per_run_file {
+            logical_rel_dir.clone()
+        } else {
+            String::new()
+        };
+        let rel_summary_path = if resolved_output.save_result_json {
+            format!("{logical_rel_dir}/result.json")
+        } else {
+            String::new()
+        };
+        let rel_per_gen_path = if resolved_output.save_per_gen {
+            format!("{logical_rel_dir}/per_gen.csv")
+        } else {
+            String::new()
+        };
+        let abs_artifact_dir = abs_run_artifact_dir(
+            &config.output_dir,
+            &spec.key.dataset,
+            &spec.run_id,
+            resolved_output.shard_by_dataset,
+        );
+        let result_path = abs_artifact_dir.join("result.json");
+        let prev_attempt = max_attempt_by_run.get(&spec.run_id).copied().unwrap_or(0);
+        let expected_exec_hash = spec.config.execution_params_hash()?;
+
+        let mut initial_status = AttemptStatus::Submitted;
+        let mut latest_attempt = prev_attempt;
+        let mut queue_run = true;
+        let mut next_attempt = prev_attempt.saturating_add(1);
+        let mut row_summary: Option<SummaryMetricsRow> = None;
+
+        if config.execution.resume {
+            if resolved_output.save_result_json && result_path.is_file() {
+                match load_json::<RunResult>(&result_path) {
+                    Ok(existing) => {
+                        let high_attempt = prev_attempt.max(existing.attempt);
+                        if existing.task != spec.config.task
+                            || existing.config_hash != spec.config_hash
+                            || existing.split_hash != split_hash
+                            || existing.execution_params_hash != expected_exec_hash
+                        {
+                            queue_run = false;
+                            initial_status = AttemptStatus::ConfigurationMismatch;
+                            latest_attempt = high_attempt.saturating_add(1);
+                            let now = now_unix_ms();
+                            mismatch_records.push(AttemptRecord {
+                                run_id: spec.run_id.clone(),
+                                attempt: latest_attempt,
+                                worker_id: "coordinator".to_string(),
+                                pid: Some(coord_env.pid),
+                                scheduler_job_id: coord_env.scheduler_job_id.clone(),
+                                scheduler_task_id: coord_env.scheduler_task_id.clone(),
+                                host: coord_env.host.clone(),
+                                cpu_model: coord_env.cpu_model.clone(),
+                                started_unix_ms: now,
+                                ended_unix_ms: now,
+                                wall_secs: 0.0,
+                                status: AttemptStatus::ConfigurationMismatch,
+                                exit_code: None,
+                                failure_reason: Some(format!(
+                                    "existing result.json mismatch: task (disk={}, expected={}), \
+                                     config_hash (disk={}, expected={}), \
+                                     split_hash (disk={}, expected={}), \
+                                     execution_params_hash (disk={}, expected={})",
+                                    existing.task,
+                                    spec.config.task,
+                                    existing.config_hash,
+                                    spec.config_hash,
+                                    existing.split_hash,
+                                    split_hash,
+                                    existing.execution_params_hash,
+                                    expected_exec_hash
+                                )),
+                                last_completed_generation: None,
+                                artifact_dir: rel_artifact_dir.clone(),
+                                summary_path: rel_summary_path.clone(),
+                                per_gen_log_path: rel_per_gen_path.clone(),
+                                summary: None,
+                            });
+                        } else if existing.status == AttemptStatus::Completed
+                            && existing.validation.valid
+                            && existing_run_artifacts_complete(
+                                &abs_artifact_dir,
+                                &resolved_output,
+                                reconstruct,
+                            )
+                        {
+                            queue_run = false;
+                            initial_status = AttemptStatus::Completed;
+                            latest_attempt = high_attempt;
+                            row_summary = Some(SummaryMetricsRow::from_run_result(&existing));
+                            skipped_existing += 1;
+                        } else {
+                            next_attempt = high_attempt.saturating_add(1);
+                        }
+                    }
+                    Err(err) => {
+                        queue_run = false;
+                        initial_status = AttemptStatus::ConfigurationMismatch;
+                        latest_attempt = prev_attempt.saturating_add(1);
+                        let now = now_unix_ms();
+                        mismatch_records.push(AttemptRecord {
+                            run_id: spec.run_id.clone(),
+                            attempt: latest_attempt,
+                            worker_id: "coordinator".to_string(),
+                            pid: Some(coord_env.pid),
+                            scheduler_job_id: coord_env.scheduler_job_id.clone(),
+                            scheduler_task_id: coord_env.scheduler_task_id.clone(),
+                            host: coord_env.host.clone(),
+                            cpu_model: coord_env.cpu_model.clone(),
+                            started_unix_ms: now,
+                            ended_unix_ms: now,
+                            wall_secs: 0.0,
+                            status: AttemptStatus::ConfigurationMismatch,
+                            exit_code: None,
+                            failure_reason: Some(format!(
+                                "existing result.json could not be parsed: {err}"
+                            )),
+                            last_completed_generation: None,
+                            artifact_dir: rel_artifact_dir.clone(),
+                            summary_path: rel_summary_path.clone(),
+                            per_gen_log_path: rel_per_gen_path.clone(),
+                            summary: None,
+                        });
+                    }
+                }
+            } else if let Some(prior) = prior_manifest_by_run.get(&spec.run_id) {
+                let high_attempt = prev_attempt.max(prior.latest_attempt);
+                if prior.config_hash != spec.config_hash
+                    || prior.split_hash != split_hash
+                    || prior.execution_params_hash != expected_exec_hash
+                {
+                    queue_run = false;
+                    initial_status = AttemptStatus::ConfigurationMismatch;
+                    latest_attempt = high_attempt.saturating_add(1);
+                    let now = now_unix_ms();
+                    mismatch_records.push(AttemptRecord {
+                        run_id: spec.run_id.clone(),
+                        attempt: latest_attempt,
+                        worker_id: "coordinator".to_string(),
+                        pid: Some(coord_env.pid),
+                        scheduler_job_id: coord_env.scheduler_job_id.clone(),
+                        scheduler_task_id: coord_env.scheduler_task_id.clone(),
+                        host: coord_env.host.clone(),
+                        cpu_model: coord_env.cpu_model.clone(),
+                        started_unix_ms: now,
+                        ended_unix_ms: now,
+                        wall_secs: 0.0,
+                        status: AttemptStatus::ConfigurationMismatch,
+                        exit_code: None,
+                        failure_reason: Some(format!(
+                            "existing manifest row mismatch: config_hash (disk={}, expected={}), \
+                             split_hash (disk={}, expected={}), execution_params_hash (disk={}, expected={})",
+                            prior.config_hash,
+                            spec.config_hash,
+                            prior.split_hash,
+                            split_hash,
+                            prior.execution_params_hash,
+                            expected_exec_hash
+                        )),
+                        last_completed_generation: None,
+                        artifact_dir: rel_artifact_dir.clone(),
+                        summary_path: rel_summary_path.clone(),
+                        per_gen_log_path: rel_per_gen_path.clone(),
+                        summary: None,
+                    });
+                } else if !resolved_output.save_result_json
+                    && prior.status == AttemptStatus::Completed
+                    && existing_run_artifacts_complete(
+                        &abs_artifact_dir,
+                        &resolved_output,
+                        reconstruct,
+                    )
+                {
+                    queue_run = false;
+                    initial_status = AttemptStatus::Completed;
+                    latest_attempt = high_attempt;
+                    row_summary = prior.summary.clone();
+                    skipped_existing += 1;
+                } else {
+                    next_attempt = high_attempt.saturating_add(1);
+                }
+            }
+        }
+
+        manifest_rows.push(ManifestRow {
+            run_id: spec.run_id.clone(),
+            config_hash: spec.config_hash.clone(),
+            execution_params_hash: expected_exec_hash,
+            split_hash,
+            experiments: spec.experiments.clone(),
+            key: spec.key.clone(),
+            status: initial_status,
+            latest_attempt,
+            artifact_dir: rel_artifact_dir.clone(),
+            summary: row_summary,
+        });
+
+        if queue_run {
+            pending_jobs.push_back(PendingJob {
+                manifest_index,
+                spec: spec.clone(),
+                attempt: next_attempt,
+                retries_used: 0,
+                rel_artifact_dir,
+                rel_summary_path,
+                rel_per_gen_path,
+                abs_artifact_dir,
+            });
+        }
+    }
+
+    // Atomically write initial campaign metadata before executing workers.
+    save_json_atomic(&campaign_config_path, config)?;
+    let experiment_map = build_experiment_run_map(config, &specs);
+    save_json_atomic(&experiment_map_path, &experiment_map)?;
+
+    let created_unix_ms = now_unix_ms();
+    let initial_manifest = CampaignManifest {
+        schema_version: CAMPAIGN_SCHEMA_VERSION,
+        campaign_name: config.campaign_name.clone(),
+        task: config.task,
+        created_unix_ms,
+        environment: coord_env.clone(),
+        summary: summary.clone(),
+        rows: manifest_rows.clone(),
+    };
+    save_manifest_atomic(&manifest_path, &initial_manifest)?;
+
+    let mut fatal_err_out: Option<SlimError> = None;
+
+    if !mismatch_records.is_empty() || !pending_jobs.is_empty() {
+        let mut ledger = AttemptLedger::open(&attempts_path)?;
+        for rec in mismatch_records {
+            ledger.append(&rec)?;
+        }
+
+        if !pending_jobs.is_empty() {
+            let resolved_worker_exe = match config.execution.mode {
+                ExecutionMode::Multiprocess => {
+                    ensure_not_in_worker()?;
+                    Some(resolve_worker_binary(options.worker_binary.as_deref())?)
+                }
+                ExecutionMode::Threads => None,
+            };
+
+            let n_workers = config.execution.workers.min(pending_jobs.len()).max(1);
+            let queue_mutex = Mutex::new(pending_jobs);
+            let sync_mutex = Mutex::new(ManifestSyncState {
+                rows: manifest_rows,
+                pending_updates: 0,
+                last_flush: Instant::now(),
+            });
+            let ledger_mutex = Mutex::new(ledger);
+            let fatal_error: Mutex<Option<SlimError>> = Mutex::new(None);
+
+            let state = SharedDispatchState {
+                config,
+                coord_env: &coord_env,
+                manifest_path: &manifest_path,
+                created_unix_ms,
+                summary: &summary,
+                queue: &queue_mutex,
+                manifest_sync: &sync_mutex,
+                ledger: &ledger_mutex,
+                fatal_error: &fatal_error,
+            };
+
+            match config.execution.mode {
+                ExecutionMode::Multiprocess => {
+                    let worker_exe = resolved_worker_exe.ok_or_else(|| {
+                        SlimError::InvalidConfig(
+                            "internal error: missing resolved worker binary".into(),
+                        )
+                    })?;
+                    thread::scope(|s| {
+                        for slot_idx in 0..n_workers {
+                            let exe_ref = &worker_exe;
+                            let state_ref = &state;
+                            s.spawn(move || {
+                                run_multiprocess_slot(slot_idx, exe_ref, state_ref);
+                            });
+                        }
+                    });
+                }
+                ExecutionMode::Threads => {
+                    let shared_cache = Mutex::new(prep_cache);
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(n_workers)
+                        .build()
+                        .map_err(|err| {
+                            SlimError::Io(format!("failed to build campaign thread pool: {err}"))
+                        })?;
+                    pool.scope(|s| {
+                        for slot_idx in 0..n_workers {
+                            let cache_ref = &shared_cache;
+                            let state_ref = &state;
+                            s.spawn(move |_| {
+                                run_threaded_slot(slot_idx, cache_ref, state_ref);
+                            });
+                        }
+                    });
+                }
+            }
+
+            // Explicitly close ledger handle before returning so temp dirs can be removed on Windows.
+            drop(ledger_mutex);
+            fatal_err_out = lock_unpoisoned(&fatal_error).take();
+            manifest_rows = sync_mutex.into_inner().unwrap_or_else(|e| e.into_inner()).rows;
+        }
+    }
+
+    let final_manifest = CampaignManifest {
+        schema_version: CAMPAIGN_SCHEMA_VERSION,
+        campaign_name: config.campaign_name.clone(),
+        task: config.task,
+        created_unix_ms,
+        environment: coord_env,
+        summary,
+        rows: manifest_rows,
+    };
+    if let Some(err) = fatal_err_out {
+        // Persist latest manifest and summary CSV progress before surfacing coordinator error.
+        let _ = save_manifest_atomic(&manifest_path, &final_manifest);
+        if let Some(ref csv_path) = results_csv_path {
+            let csv_text = format_results_csv(config.task, &final_manifest.rows);
+            let _ = write_atomic(csv_path, csv_text.as_bytes());
+        }
+        return Err(err);
+    }
+    save_manifest_atomic(&manifest_path, &final_manifest)?;
+    if let Some(ref csv_path) = results_csv_path {
+        let csv_text = format_results_csv(config.task, &final_manifest.rows);
+        write_atomic(csv_path, csv_text.as_bytes())?;
+    }
+
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    let mut invalid_metrics = 0usize;
+    let mut configuration_mismatch = 0usize;
+    let mut timed_out = 0usize;
+
+    for row in &final_manifest.rows {
+        match row.status {
+            AttemptStatus::Completed => completed += 1,
+            AttemptStatus::InvalidMetrics => invalid_metrics += 1,
+            AttemptStatus::ConfigurationMismatch => configuration_mismatch += 1,
+            AttemptStatus::Timeout => timed_out += 1,
+            AttemptStatus::Failed
+            | AttemptStatus::OutOfMemory
+            | AttemptStatus::Incomplete
+            | AttemptStatus::Missing
+            | AttemptStatus::Submitted
+            | AttemptStatus::Running => failed += 1,
+        }
+    }
+
+    Ok(CampaignReport {
+        manifest_path,
+        attempts_path,
+        experiment_map_path,
+        results_csv_path,
+        total_runs: final_manifest.rows.len(),
+        completed,
+        skipped_existing,
+        failed,
+        invalid_metrics,
+        configuration_mismatch,
+        timed_out,
+        wall_secs: campaign_start.elapsed().as_secs_f64(),
+    })
+}
+
+/// Loads `manifest.json` and `attempts.jsonl` from `output_dir` and summarizes campaign progress.
+///
+/// Overlays the highest-attempt status per `run_id` from `attempts.jsonl` onto `manifest.json`
+/// rows before computing `status_counts`, so progress reports remain accurate mid-run and after
+/// scheduler walltime termination.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` is missing or
+/// malformed, or if `attempts.jsonl` contains invalid JSON lines.
+pub fn load_campaign_status(output_dir: &Path) -> Result<CampaignStatusSummary> {
+    let manifest_path = output_dir.join("manifest.json");
+    let attempts_path = output_dir.join("attempts.jsonl");
+    let mut manifest: CampaignManifest = load_json(&manifest_path)?;
+    let attempts = load_attempts_ledger(&attempts_path)?;
+
+    let mut latest_by_run: HashMap<&str, (u32, AttemptStatus)> = HashMap::new();
+    for rec in &attempts {
+        latest_by_run
+            .entry(rec.run_id.as_str())
+            .and_modify(|entry| {
+                if rec.attempt >= entry.0 {
+                    *entry = (rec.attempt, rec.status);
+                }
+            })
+            .or_insert((rec.attempt, rec.status));
+    }
+
+    let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &mut manifest.rows {
+        if let Some(&(att, status)) = latest_by_run.get(row.run_id.as_str()) {
+            if att >= row.latest_attempt && att > 0 {
+                row.latest_attempt = att;
+                row.status = status;
+            }
+        }
+        *status_counts
+            .entry(row.status.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    Ok(CampaignStatusSummary {
+        campaign_name: manifest.campaign_name,
+        manifest_path,
+        attempts_path,
+        total_runs: manifest.rows.len(),
+        total_attempts: attempts.len(),
+        status_counts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_config::ObjectiveKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slim_gsgp_campaign_unit_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create unit temp dir");
+        dir
+    }
+
+    #[test]
+    fn attempt_status_serializes_as_screaming_snake_case() {
+        let cases = [
+            (AttemptStatus::Missing, "\"MISSING\""),
+            (AttemptStatus::Submitted, "\"SUBMITTED\""),
+            (AttemptStatus::Running, "\"RUNNING\""),
+            (AttemptStatus::Timeout, "\"TIMEOUT\""),
+            (AttemptStatus::OutOfMemory, "\"OUT_OF_MEMORY\""),
+            (AttemptStatus::Failed, "\"FAILED\""),
+            (AttemptStatus::Incomplete, "\"INCOMPLETE\""),
+            (AttemptStatus::InvalidMetrics, "\"INVALID_METRICS\""),
+            (AttemptStatus::ConfigurationMismatch, "\"CONFIGURATION_MISMATCH\""),
+            (AttemptStatus::Completed, "\"COMPLETED\""),
+        ];
+        for (status, expected) in cases {
+            let encoded = serde_json::to_string(&status).expect("serialize status");
+            assert_eq!(encoded, expected);
+            let decoded: AttemptStatus = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded, status);
+            assert_eq!(format!("\"{}\"", status.as_str()), expected);
+        }
+    }
+
+    #[test]
+    fn format_csv_f64_handles_special_exact_and_sig_digits() {
+        assert_eq!(format_csv_f64(f64::NAN, Some(6)), "NaN");
+        assert_eq!(format_csv_f64(f64::INFINITY, Some(6)), "inf");
+        assert_eq!(format_csv_f64(f64::NEG_INFINITY, Some(6)), "-inf");
+        assert_eq!(format_csv_f64(0.0, Some(6)), "0");
+        assert_eq!(format_csv_f64(-0.0, Some(6)), "0");
+        assert_eq!(format_csv_f64(-0.0, None), "0");
+
+        assert_eq!(format_csv_f64(0.4612344, Some(6)), "0.461234");
+        assert_eq!(format_csv_f64(0.5, Some(6)), "0.5");
+        assert_eq!(format_csv_f64(1.0, Some(6)), "1");
+        assert_eq!(format_csv_f64(12.3400, Some(6)), "12.34");
+        assert_eq!(format_csv_f64(100_000.0, Some(6)), "100000");
+        assert_eq!(format_csv_f64(1_000_000.0, Some(6)), "1e6");
+        assert_eq!(format_csv_f64(1.2e-5, Some(6)), "1.2e-5");
+        assert_eq!(format_csv_f64(-0.0001234567, Some(6)), "-0.000123457");
+        assert_eq!(format_csv_f64(0.9999999, Some(6)), "1");
+        assert_eq!(format_csv_f64(5.0, Some(1)), "5");
+        assert_eq!(format_csv_f64(50.0, Some(1)), "5e1");
+        assert_eq!(format_csv_f64(0.00005, Some(1)), "5e-5");
+
+        let exact = 0.12345678901234568_f64;
+        assert_eq!(
+            format_csv_f64(exact, None).parse::<f64>().unwrap().to_bits(),
+            exact.to_bits()
+        );
+    }
+
+    #[test]
+    fn csv_header_autodetection_handles_bom_header_and_headerless() {
+        let dir = temp_dir("csv_header");
+        let with_hdr = dir.join("hdr.csv");
+        let no_hdr = dir.join("no_hdr.csv");
+        let bom_no_hdr = dir.join("bom_no_hdr.csv");
+
+        fs::write(&with_hdr, "\u{feff}x0,x1,y\n1.0,2.0,0\n3.0,4.0,1\n").unwrap();
+        fs::write(&no_hdr, "\n  1.0, 2.0, 0\n3.0, 4.0, 1\n").unwrap();
+        fs::write(&bom_no_hdr, "\u{feff}1.0,2.0,0\n3.0,4.0,1\n").unwrap();
+
+        assert!(detect_csv_has_header(&with_hdr).unwrap());
+        assert!(!detect_csv_has_header(&no_hdr).unwrap());
+        assert!(!detect_csv_has_header(&bom_no_hdr).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_or_load_split_supports_stratified_and_random_and_rejects_mismatch() {
+        let dir = temp_dir("split");
+        let y_bin = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let s1 =
+            prepare_or_load_split(&dir, "toy", &y_bin, 0.3, 42, SplitStrategy::Stratified).unwrap();
+        let s2 =
+            prepare_or_load_split(&dir, "toy", &y_bin, 0.3, 42, SplitStrategy::Stratified).unwrap();
+        assert_eq!(s1, s2);
+        assert!(dir.join("toy_seed42.json").is_file());
+
+        // Random split uses distinct filename and supports continuous targets.
+        let y_reg: Vec<f64> = (0..10).map(|i| (i as f64) * 1.75 - 3.2).collect();
+        let r1 =
+            prepare_or_load_split(&dir, "toy", &y_reg, 0.3, 42, SplitStrategy::Random).unwrap();
+        let r2 =
+            prepare_or_load_split(&dir, "toy", &y_reg, 0.3, 42, SplitStrategy::Random).unwrap();
+        assert_eq!(r1, r2);
+        assert!(dir.join("toy_random_seed42.json").is_file());
+        assert_eq!(r1.test_indices.len(), 3);
+
+        // Wrong test_fraction on cached random split must fail verification.
+        assert!(
+            prepare_or_load_split(&dir, "toy", &y_reg, 0.5, 42, SplitStrategy::Random).is_err()
+        );
+
+        // Wrong sample count must fail verification.
+        let y_short = vec![0.0, 0.0, 1.0, 1.0];
+        assert!(
+            prepare_or_load_split(&dir, "toy", &y_short, 0.3, 42, SplitStrategy::Stratified)
+                .is_err()
+        );
+
+        // Path traversal dataset name must be rejected.
+        assert!(prepare_or_load_split(
+            &dir,
+            "../escape",
+            &y_bin,
+            0.3,
+            42,
+            SplitStrategy::Stratified
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn results_csv_column_counts_match_headers_for_populated_and_empty_rows() {
+        let reg_key = RunKey {
+            dataset: "housing".into(),
+            method: MethodKind::Slim,
+            variant: Some(SlimVersion::PlusSig2),
+            objective: ObjectiveKind::Rmse,
+            imbalance_treatment: ImbalanceTreatment::None,
+            sigma: None,
+            max_depth: Some(15),
+            init_depth: 6,
+            p_inflate: Some(0.2),
+            ms_upper: Some(1.0),
+            split_seed: 42,
+            model_seed: 123,
+        };
+        let reg_rows = vec![
+            ManifestRow {
+                run_id: "r1".into(),
+                config_hash: "a".repeat(64),
+                execution_params_hash: "b".repeat(64),
+                split_hash: "c".repeat(64),
+                experiments: vec!["e1".into(), "e2".into()],
+                key: reg_key.clone(),
+                status: AttemptStatus::Completed,
+                latest_attempt: 1,
+                artifact_dir: String::new(),
+                summary: Some(SummaryMetricsRow {
+                    metrics: SummaryTaskMetrics::Regression {
+                        train_rmse: 0.5,
+                        test_rmse: 0.75,
+                        test_mae: 0.6,
+                        test_r2: 0.91,
+                    },
+                    nodes_count: 15,
+                    depth: 4,
+                    train_secs: 0.12,
+                    total_secs: 0.15,
+                }),
+            },
+            ManifestRow {
+                run_id: "r2".into(),
+                config_hash: "a".repeat(64),
+                execution_params_hash: "b".repeat(64),
+                split_hash: "c".repeat(64),
+                experiments: vec!["e1".into()],
+                key: reg_key,
+                status: AttemptStatus::Failed,
+                latest_attempt: 1,
+                artifact_dir: String::new(),
+                summary: None,
+            },
+        ];
+        let reg_csv = format_results_csv(TaskKind::Regression, &reg_rows);
+        let reg_lines: Vec<&str> = reg_csv.lines().collect();
+        assert_eq!(reg_lines.len(), 3);
+        let reg_cols = reg_lines[0].split(',').count();
+        assert_eq!(reg_cols, 21);
+        assert_eq!(reg_lines[1].split(',').count(), reg_cols);
+        assert_eq!(reg_lines[2].split(',').count(), reg_cols);
+
+        let cls_key = RunKey {
+            dataset: "blood".into(),
+            method: MethodKind::Slim,
+            variant: Some(SlimVersion::PlusSig2),
+            objective: ObjectiveKind::BalancedSigmoidRmse,
+            imbalance_treatment: ImbalanceTreatment::None,
+            sigma: Some(1.0),
+            max_depth: Some(10),
+            init_depth: 6,
+            p_inflate: Some(0.5),
+            ms_upper: Some(1.0),
+            split_seed: 42,
+            model_seed: 456,
+        };
+        let cls_rows = vec![
+            ManifestRow {
+                run_id: "c1".into(),
+                config_hash: "a".repeat(64),
+                execution_params_hash: "b".repeat(64),
+                split_hash: "c".repeat(64),
+                experiments: vec!["e1".into()],
+                key: cls_key.clone(),
+                status: AttemptStatus::Completed,
+                latest_attempt: 1,
+                artifact_dir: "runs/blood/c1".into(),
+                summary: Some(SummaryMetricsRow {
+                    metrics: SummaryTaskMetrics::BinaryClassification {
+                        train_balanced_accuracy: 0.85,
+                        test_balanced_accuracy: 0.80,
+                        test_accuracy: 0.82,
+                        test_roc_auc: 0.88,
+                        test_average_precision: 0.79,
+                        test_f1: 0.77,
+                        test_mcc: 0.62,
+                        test_ordinary_rmse: 0.31,
+                        test_balanced_rmse: 0.33,
+                        single_class: false,
+                        train_saturation_share: 0.05,
+                    },
+                    nodes_count: 23,
+                    depth: 6,
+                    train_secs: 0.25,
+                    total_secs: 0.30,
+                }),
+            },
+            ManifestRow {
+                run_id: "c2".into(),
+                config_hash: "a".repeat(64),
+                execution_params_hash: "b".repeat(64),
+                split_hash: "c".repeat(64),
+                experiments: vec!["e1".into()],
+                key: cls_key,
+                status: AttemptStatus::Timeout,
+                latest_attempt: 1,
+                artifact_dir: "runs/blood/c2".into(),
+                summary: None,
+            },
+        ];
+        let cls_csv = format_results_csv(TaskKind::BinaryClassification, &cls_rows);
+        let cls_lines: Vec<&str> = cls_csv.lines().collect();
+        assert_eq!(cls_lines.len(), 3);
+        let cls_cols = cls_lines[0].split(',').count();
+        assert_eq!(cls_cols, 30);
+        assert_eq!(cls_lines[1].split(',').count(), cls_cols);
+        assert_eq!(cls_lines[2].split(',').count(), cls_cols);
+    }
+
+    #[test]
+    fn per_gen_stride_math_matches_explicit_enumeration() {
+        for n_iter in [1usize, 3, 5, 10, 12, 25] {
+            for stride in [1usize, 2, 5, 7, 50] {
+                let explicit = (0..=n_iter)
+                    .filter(|&g| should_record_per_gen(g, n_iter, stride))
+                    .count();
+                assert_eq!(
+                    expected_per_gen_row_count(n_iter, stride),
+                    explicit,
+                    "mismatch for n_iter={n_iter}, stride={stride}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_stderr_and_oom_classification() {
+        let mut buf = BoundedStderr::default();
+        buf.push_chunk(&vec![b'a'; MAX_STDERR_CAPTURE_BYTES + 128]);
+        let text = buf.take_text();
+        assert!(text.ends_with("[stderr truncated]"));
+        assert!(text.len() <= MAX_STDERR_CAPTURE_BYTES + 32);
+
+        assert_eq!(
+            classify_crash_status(Some(137), ""),
+            AttemptStatus::OutOfMemory
+        );
+        assert_eq!(
+            classify_crash_status(Some(-1073741801), ""),
+            AttemptStatus::OutOfMemory
+        );
+        assert_eq!(
+            classify_crash_status(Some(101), "memory allocation of 4096 bytes failed"),
+            AttemptStatus::OutOfMemory
+        );
+        assert_eq!(
+            classify_crash_status(Some(1), "generic crash"),
+            AttemptStatus::Failed
+        );
+    }
+
+    #[test]
+    fn resolve_worker_binary_handles_slim_campaign_sibling_and_custom_exe() {
+        let dir = temp_dir("worker_resolve");
+        let exe_suffix = std::env::consts::EXE_SUFFIX;
+        let slim_exe = dir.join(format!("slim_campaign{exe_suffix}"));
+        let custom_exe = dir.join(format!("my_app{exe_suffix}"));
+
+        // 1. Explicit path always wins.
+        assert_eq!(
+            resolve_worker_binary_from_exe(Some(&custom_exe), &custom_exe).unwrap(),
+            custom_exe
+        );
+
+        // 2. When current_exe is slim_campaign, it resolves to itself.
+        assert_eq!(
+            resolve_worker_binary_from_exe(None, &slim_exe).unwrap(),
+            slim_exe
+        );
+
+        // 3. Custom exe without sibling slim_campaign fails with InvalidConfig (no fork-bomb).
+        let err = resolve_worker_binary_from_exe(None, &custom_exe).unwrap_err();
+        assert!(matches!(err, SlimError::InvalidConfig(ref m) if m.contains("slim_campaign")));
+
+        // 4. Custom exe WITH sibling slim_campaign file resolves to the sibling.
+        fs::write(&slim_exe, b"stub").unwrap();
+        assert_eq!(
+            resolve_worker_binary_from_exe(None, &custom_exe).unwrap(),
+            slim_exe
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -539,11 +539,25 @@ impl FromStr for FitnessKind {
 /// Thread-safe custom fitness callback type.
 pub type CustomFitnessFn = Arc<dyn Fn(&[f64], &[f64]) -> f64 + Send + Sync>;
 
-/// Either a built-in scalar fitness metric or a user-supplied custom closure.
+/// Either a built-in scalar fitness metric, a parameterized binary classification objective,
+/// or a user-supplied custom closure.
 #[derive(Clone)]
 pub enum FitnessMetric {
     /// One of the built-in scalar regression metrics.
     Builtin(FitnessKind),
+    /// Ordinary sigmoid RMSE for binary classification:
+    /// `sqrt(mean((S_sigma(P(x)) - y)^2))` where `S_sigma(z) = 1 / (1 + exp(-sigma * z))`.
+    SigmoidRmse {
+        /// Strictly positive finite logistic scaling parameter (`sigma > 0.0`).
+        sigma: f64,
+    },
+    /// Class-balanced sigmoid RMSE for binary classification:
+    /// `sqrt(0.5 * (MSE_1 + MSE_0))` where `MSE_c` is mean `(S_sigma(P(x)) - y)^2`
+    /// over instances of class `c in {0, 1}`.
+    BalancedSigmoidRmse {
+        /// Strictly positive finite logistic scaling parameter (`sigma > 0.0`).
+        sigma: f64,
+    },
     /// User-supplied custom fitness closure with a human-readable identifier.
     Custom {
         /// Metric name recorded in experiment settings logs.
@@ -553,7 +567,36 @@ pub enum FitnessMetric {
     },
 }
 
+fn validate_sigmoid_sigma(metric_name: &str, sigma: f64) -> Result<()> {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return Err(SlimError::InvalidConfig(format!(
+            "{metric_name} requires a finite strictly positive sigma (> 0.0), got {sigma}"
+        )));
+    }
+    Ok(())
+}
+
 impl FitnessMetric {
+    /// Constructs an ordinary sigmoid RMSE metric after validating that `sigma` is finite and `> 0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidConfig`] if `sigma` is non-finite or `<= 0.0`.
+    pub fn sigmoid_rmse(sigma: f64) -> Result<Self> {
+        validate_sigmoid_sigma("sigmoid_rmse", sigma)?;
+        Ok(Self::SigmoidRmse { sigma })
+    }
+
+    /// Constructs a class-balanced sigmoid RMSE metric after validating that `sigma` is finite and `> 0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidConfig`] if `sigma` is non-finite or `<= 0.0`.
+    pub fn balanced_sigmoid_rmse(sigma: f64) -> Result<Self> {
+        validate_sigmoid_sigma("balanced_sigmoid_rmse", sigma)?;
+        Ok(Self::BalancedSigmoidRmse { sigma })
+    }
+
     /// Wraps a custom `(y_true, y_pred) -> f64` closure as a [`FitnessMetric`].
     #[must_use]
     pub fn custom<F>(name: impl Into<String>, func: F) -> Self
@@ -566,11 +609,31 @@ impl FitnessMetric {
         }
     }
 
+    /// Returns the logistic scaling parameter `sigma` for sigmoid RMSE metrics, or `None` otherwise.
+    #[must_use]
+    pub const fn sigma(&self) -> Option<f64> {
+        match self {
+            Self::SigmoidRmse { sigma } | Self::BalancedSigmoidRmse { sigma } => Some(*sigma),
+            Self::Builtin(_) | Self::Custom { .. } => None,
+        }
+    }
+
+    /// Returns `true` if this metric is one of the built-in binary classification objectives.
+    #[must_use]
+    pub const fn is_binary_classification(&self) -> bool {
+        matches!(
+            self,
+            Self::SigmoidRmse { .. } | Self::BalancedSigmoidRmse { .. }
+        )
+    }
+
     /// Returns the metric's identifier string.
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Builtin(k) => k.name(),
+            Self::SigmoidRmse { .. } => "sigmoid_rmse",
+            Self::BalancedSigmoidRmse { .. } => "balanced_sigmoid_rmse",
             Self::Custom { name, .. } => name.as_str(),
         }
     }
@@ -580,6 +643,7 @@ impl FitnessMetric {
     pub const fn default_minimization(&self) -> Option<bool> {
         match self {
             Self::Builtin(k) => Some(k.default_minimization()),
+            Self::SigmoidRmse { .. } | Self::BalancedSigmoidRmse { .. } => Some(true),
             Self::Custom { .. } => None,
         }
     }
@@ -601,6 +665,15 @@ impl fmt::Debug for FitnessMetric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Builtin(k) => write!(f, "FitnessMetric::Builtin({k:?})"),
+            Self::SigmoidRmse { sigma } => {
+                write!(f, "FitnessMetric::SigmoidRmse {{ sigma: {sigma:?} }}")
+            }
+            Self::BalancedSigmoidRmse { sigma } => {
+                write!(
+                    f,
+                    "FitnessMetric::BalancedSigmoidRmse {{ sigma: {sigma:?} }}"
+                )
+            }
             Self::Custom { name, .. } => write!(f, "FitnessMetric::Custom({name:?})"),
         }
     }
@@ -1002,5 +1075,67 @@ mod tests {
         assert!(!LogLevel::Diversity.logs_population());
         assert!(LogLevel::Population.logs_population());
         assert!(LogLevel::Full.logs_population());
+    }
+
+    #[test]
+    fn sigmoid_fitness_metrics_validate_sigma_and_expose_metadata() {
+        const CONST_SIGMA: Option<f64> = FitnessMetric::SigmoidRmse { sigma: 0.25 }.sigma();
+        const CONST_BIN: bool =
+            FitnessMetric::BalancedSigmoidRmse { sigma: 1.0 }.is_binary_classification();
+        const {
+            assert!(CONST_BIN);
+        }
+        assert_eq!(CONST_SIGMA, Some(0.25));
+
+        let ord = FitnessMetric::sigmoid_rmse(0.001).unwrap();
+        assert_eq!(ord.sigma(), Some(0.001));
+        assert_eq!(ord.name(), "sigmoid_rmse");
+        assert_eq!(ord.to_string(), "sigmoid_rmse");
+        assert_eq!(ord.default_minimization(), Some(true));
+        assert!(ord.is_binary_classification());
+        assert!(format!("{ord:?}").contains("SigmoidRmse"));
+        assert!(format!("{ord:?}").contains("0.001"));
+
+        let bal = FitnessMetric::balanced_sigmoid_rmse(2.5).unwrap();
+        assert_eq!(bal.sigma(), Some(2.5));
+        assert_eq!(bal.name(), "balanced_sigmoid_rmse");
+        assert_eq!(bal.to_string(), "balanced_sigmoid_rmse");
+        assert_eq!(bal.default_minimization(), Some(true));
+        assert!(bal.is_binary_classification());
+        assert!(format!("{bal:?}").contains("BalancedSigmoidRmse"));
+        assert!(format!("{bal:?}").contains("2.5"));
+
+        let reg = FitnessMetric::Builtin(FitnessKind::Rmse);
+        assert_eq!(reg.sigma(), None);
+        assert!(!reg.is_binary_classification());
+
+        let custom = FitnessMetric::custom("custom", |_, _| 0.0);
+        assert_eq!(custom.sigma(), None);
+        assert!(!custom.is_binary_classification());
+
+        for bad_sigma in [
+            0.0,
+            -0.0,
+            -1e-12,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(
+                matches!(
+                    FitnessMetric::sigmoid_rmse(bad_sigma),
+                    Err(SlimError::InvalidConfig(_))
+                ),
+                "sigmoid_rmse should reject sigma={bad_sigma:?}"
+            );
+            assert!(
+                matches!(
+                    FitnessMetric::balanced_sigmoid_rmse(bad_sigma),
+                    Err(SlimError::InvalidConfig(_))
+                ),
+                "balanced_sigmoid_rmse should reject sigma={bad_sigma:?}"
+            );
+        }
     }
 }

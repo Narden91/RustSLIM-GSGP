@@ -7,22 +7,30 @@ use super::operators::{
 use super::tree::{GsgpNode, GsgpStructure, GsgpTree};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig, ScratchPool,
+    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, ReportConfig,
+    ScratchPool,
 };
 use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
 use crate::fitness::PreparedMetric;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
 use crate::tree::{create_grow_random_tree, initialize_trees, EvalScratch, ExprNode, TreeSpec};
-use crate::types::{Matrix, Result, CLAMP_MAX, CLAMP_MIN};
+use crate::types::{Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 const RANDOM_CACHE_MAX_ENTRIES: usize = 4_096;
+const NODE_TEST_CACHE_PRUNE_THRESHOLD: usize = 1_024;
+const NODE_TEST_CACHE_MAX_ENTRIES: usize = 2_048;
+
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type NodeTestCache = HashMap<usize, (Weak<GsgpNode>, Arc<Vec<f64>>), FxBuildHasher>;
 
 #[derive(Clone)]
 struct CachedSem {
@@ -50,6 +58,25 @@ impl RandomTreeCaches {
     }
 }
 
+/// Read-only per-generation best-individual snapshot passed to [`gsgp_with_observer`].
+#[derive(Debug, Clone, Copy)]
+pub struct GsgpGenerationSnapshot<'a> {
+    /// Generation index (`0` for initialization, `1..=n_iter` for evolution).
+    pub generation: usize,
+    /// Best individual in this generation.
+    pub elite: &'a GsgpTree,
+    /// Test fitness evaluated for `elite` on this generation, if test evaluation is active.
+    pub elite_test_fitness: Option<f64>,
+    /// Test predictions `P(x_test)` for `elite`, populated whenever test evaluation is active (including `reconstruct = false`).
+    pub elite_test_predictions: Option<&'a [f64]>,
+    /// Total symbolic node count summed across all individuals in this generation's population.
+    pub pop_nodes: usize,
+    /// Number of individuals in this generation's population.
+    pub pop_size: usize,
+    /// Elapsed wall-clock time in seconds for this generation.
+    pub elapsed_secs: f64,
+}
+
 struct EvolutionContext<'a> {
     x_train: &'a Matrix,
     y_train: &'a [f64],
@@ -57,6 +84,7 @@ struct EvolutionContext<'a> {
     train_metric: PreparedMetric<'a>,
     test_metric: Option<PreparedMetric<'a>>,
     log_path: Option<&'a Path>,
+    record_test: bool,
     needs_per_gen_test: bool,
     eager_test: bool,
     spec: TreeSpec<'a>,
@@ -74,10 +102,12 @@ impl<'a> EvolutionContext<'a> {
         y_test: Option<&'a [f64]>,
         config: &'a GsgpConfig,
         pool: Option<&'a rayon::ThreadPool>,
+        record_test: bool,
     ) -> Self {
         let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
         let log_path = active_log_path(config.log_path.as_deref(), config.log_level);
-        let needs_per_gen_test = test_pair.is_some() && (config.verbose || log_path.is_some());
+        let needs_per_gen_test =
+            test_pair.is_some() && (config.verbose || log_path.is_some() || record_test);
         // When `reconstruct == true`, evaluate test semantics lazily on elites only;
         // when `reconstruct == false`, propagate test semantics eagerly because predict() is unavailable.
         let eager_test = test_pair.is_some() && !config.reconstruct;
@@ -93,6 +123,7 @@ impl<'a> EvolutionContext<'a> {
             train_metric,
             test_metric,
             log_path,
+            record_test,
             needs_per_gen_test,
             eager_test,
             spec: TreeSpec {
@@ -813,15 +844,164 @@ fn breed_and_evaluate_generation<R: Rng>(
     Ok((next_pop, next_fits))
 }
 
+struct EliteTestState {
+    scratch: EvalScratch,
+    r1_buf: Vec<f64>,
+    r2_buf: Vec<f64>,
+    node_cache: NodeTestCache,
+    last_elite_node: Option<Weak<GsgpNode>>,
+    last_elite_sem: Option<Arc<Vec<f64>>>,
+    last_elite_fit: Option<f64>,
+}
+
+impl EliteTestState {
+    fn new() -> Self {
+        Self {
+            scratch: EvalScratch::new(),
+            r1_buf: Vec::new(),
+            r2_buf: Vec::new(),
+            node_cache: HashMap::with_hasher(FxBuildHasher::default()),
+            last_elite_node: None,
+            last_elite_sem: None,
+            last_elite_fit: None,
+        }
+    }
+}
+
+#[inline]
+fn node_cache_key(node: &Arc<GsgpNode>) -> usize {
+    Arc::as_ptr(node) as usize
+}
+
+#[inline]
+fn lookup_cached_node(cache: &NodeTestCache, node: &Arc<GsgpNode>) -> Option<Arc<Vec<f64>>> {
+    let key = node_cache_key(node);
+    cache.get(&key).and_then(|(weak, sem)| {
+        weak.upgrade()
+            .is_some_and(|live| Arc::ptr_eq(&live, node))
+            .then(|| Arc::clone(sem))
+    })
+}
+
+fn insert_cached_node(cache: &mut NodeTestCache, node: &Arc<GsgpNode>, sem: &Arc<Vec<f64>>) {
+    let key = node_cache_key(node);
+    if let Some((weak, _)) = cache.get(&key) {
+        if weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, node)) {
+            return;
+        }
+        cache.remove(&key);
+    }
+    if cache.len() > NODE_TEST_CACHE_PRUNE_THRESHOLD {
+        cache.retain(|_, (weak, _)| weak.strong_count() > 0);
+    }
+    if cache.len() < NODE_TEST_CACHE_MAX_ENTRIES {
+        cache.insert(key, (Arc::downgrade(node), Arc::clone(sem)));
+    }
+}
+
+/// Evaluates `root` on `x` using an iterative post-order walk that stops at any cached
+/// ancestor node in `state.node_cache`, producing output bit-identical to `GsgpTree::predict`.
+fn eval_dag_cached(
+    root: &Arc<GsgpNode>,
+    x: &Matrix,
+    state: &mut EliteTestState,
+) -> Result<Arc<Vec<f64>>> {
+    if let Some(hit) = lookup_cached_node(&state.node_cache, root) {
+        return Ok(hit);
+    }
+
+    let mut local: HashMap<usize, Arc<Vec<f64>>, FxBuildHasher> =
+        HashMap::with_hasher(FxBuildHasher::default());
+    let mut visited: HashSet<usize, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher::default());
+    let mut postorder: Vec<&Arc<GsgpNode>> = Vec::new();
+    let mut stack: Vec<(&Arc<GsgpNode>, bool)> = vec![(root, false)];
+
+    while let Some((node, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(node);
+            continue;
+        }
+        let key = node_cache_key(node);
+        if !visited.insert(key) {
+            continue;
+        }
+        if let Some(hit) = lookup_cached_node(&state.node_cache, node) {
+            local.insert(key, hit);
+            continue;
+        }
+        stack.push((node, true));
+        node.for_each_parent(|p| stack.push((p, false)));
+    }
+
+    let n_rows = x.n_rows();
+    for node in postorder {
+        let key = node_cache_key(node);
+        let out_vec = match node.as_ref() {
+            GsgpNode::Base(expr) => {
+                let mut out = Vec::with_capacity(n_rows);
+                expr.eval_into(x, &mut state.scratch, &mut out)?;
+                out
+            }
+            GsgpNode::Crossover {
+                parent1,
+                parent2,
+                random_tree,
+            } => {
+                let p1 = local.get(&node_cache_key(parent1)).ok_or_else(|| {
+                    SlimError::InvalidInput("missing parent1 semantics during GSGP DAG eval".into())
+                })?;
+                let p2 = local.get(&node_cache_key(parent2)).ok_or_else(|| {
+                    SlimError::InvalidInput("missing parent2 semantics during GSGP DAG eval".into())
+                })?;
+                random_tree.eval_logistic_into(x, &mut state.scratch, &mut state.r1_buf)?;
+                geometric_crossover_semantics(p1, p2, &state.r1_buf)
+            }
+            GsgpNode::MutationTwoTrees {
+                parent,
+                r1,
+                r2,
+                ms,
+                product,
+            } => {
+                let p = local.get(&node_cache_key(parent)).ok_or_else(|| {
+                    SlimError::InvalidInput("missing parent semantics during GSGP DAG eval".into())
+                })?;
+                r1.eval_logistic_into(x, &mut state.scratch, &mut state.r1_buf)?;
+                r2.eval_logistic_into(x, &mut state.scratch, &mut state.r2_buf)?;
+                apply_two_tree_mutation(p, &state.r1_buf, &state.r2_buf, *ms, *product)
+            }
+            GsgpNode::MutationOneTree {
+                parent,
+                r1,
+                ms,
+                product,
+            } => {
+                let p = local.get(&node_cache_key(parent)).ok_or_else(|| {
+                    SlimError::InvalidInput("missing parent semantics during GSGP DAG eval".into())
+                })?;
+                r1.eval_into(x, &mut state.scratch, &mut state.r1_buf)?;
+                apply_one_tree_mutation(p, &state.r1_buf, *ms, *product)
+            }
+        };
+        let sem = Arc::new(out_vec);
+        insert_cached_node(&mut state.node_cache, node, &sem);
+        local.insert(key, sem);
+    }
+
+    local
+        .remove(&node_cache_key(root))
+        .ok_or_else(|| SlimError::InvalidInput("missing root semantics after GSGP DAG eval".into()))
+}
+
 fn evaluate_elite_on_test(
     ctx: &EvolutionContext<'_>,
     elite: &mut GsgpTree,
-    scratch: &mut EvalScratch,
+    state: &mut EliteTestState,
 ) -> Result<()> {
     let Some((xt, yt)) = ctx.test_pair else {
         return Ok(());
     };
-    if elite.test_fitness.is_some() {
+    if elite.test_fitness.is_some() && elite.test_semantics.is_some() {
         return Ok(());
     }
     let metric = ctx.test_metric.as_ref().expect("prepared test metric");
@@ -831,8 +1011,29 @@ fn evaluate_elite_on_test(
             .as_deref()
             .expect("eager test semantics present");
         elite.test_fitness = Some(metric.evaluate(yt, sem));
+    } else if ctx.needs_per_gen_test {
+        let root = elite.structure.as_ref().expect("reconstruct enabled");
+        if state
+            .last_elite_node
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|prev| Arc::ptr_eq(&prev, root))
+        {
+            if let (Some(sem), Some(fit)) = (&state.last_elite_sem, state.last_elite_fit) {
+                elite.test_semantics = Some(Arc::clone(sem));
+                elite.test_fitness = Some(fit);
+                return Ok(());
+            }
+        }
+        let test_sem = eval_dag_cached(root, xt, state)?;
+        let fit = metric.evaluate(yt, &test_sem);
+        elite.test_fitness = Some(fit);
+        elite.test_semantics = Some(Arc::clone(&test_sem));
+        state.last_elite_node = Some(Arc::downgrade(root));
+        state.last_elite_sem = Some(test_sem);
+        state.last_elite_fit = Some(fit);
     } else {
-        let test_sem = elite.predict_with_scratch(xt, scratch)?;
+        let test_sem = elite.predict_with_scratch(xt, &mut state.scratch)?;
         elite.test_fitness = Some(metric.evaluate(yt, &test_sem));
         elite.test_semantics = Some(Arc::new(test_sem));
     }
@@ -843,12 +1044,12 @@ fn select_elites_and_test(
     ctx: &EvolutionContext<'_>,
     population: &mut [GsgpTree],
     fits: &[f64],
-    elite_scratch: &mut EvalScratch,
+    elite_test_state: &mut EliteTestState,
 ) -> Result<(Vec<GsgpTree>, GsgpTree)> {
     let (elite_indices, best_idx) =
         get_best_indices(fits, ctx.effective_n_elites, ctx.config.minimization);
     if ctx.needs_per_gen_test {
-        evaluate_elite_on_test(ctx, &mut population[best_idx], elite_scratch)?;
+        evaluate_elite_on_test(ctx, &mut population[best_idx], elite_test_state)?;
     }
     let elites: Vec<GsgpTree> = elite_indices
         .into_iter()
@@ -869,11 +1070,16 @@ fn compute_semantic_diversity(population: &[GsgpTree], pool: Option<&rayon::Thre
     gsgp_pop_div_from_vectors_clamped_with_pool(&sem_slices, CLAMP_MIN, CLAMP_MAX, pool)
 }
 
+struct GenMetrics {
+    generation: usize,
+    timing: f64,
+    pop_nodes: usize,
+}
+
 fn log_and_report(
     ctx: &EvolutionContext<'_>,
     writer: Option<&mut GenerationLogWriter>,
-    generation: usize,
-    timing: f64,
+    metrics: GenMetrics,
     population: &[GsgpTree],
     fits: &[f64],
     elite: &GsgpTree,
@@ -881,13 +1087,6 @@ fn log_and_report(
     if ctx.log_path.is_none() && !ctx.config.verbose {
         return Ok(());
     }
-    let pop_nodes = if ctx.log_path.is_some() {
-        population
-            .iter()
-            .fold(0usize, |acc, ind| acc.saturating_add(ind.nodes))
-    } else {
-        0
-    };
     let report_cfg = ReportConfig {
         log_path: ctx.log_path,
         log_level: ctx.config.log_level,
@@ -896,12 +1095,12 @@ fn log_and_report(
         run_info: &ctx.run_info,
     };
     let report = GenerationReport {
-        generation,
-        timing,
+        generation: metrics.generation,
+        timing: metrics.timing,
         elite_fit: elite.fitness.unwrap_or(f64::NAN),
         elite_test_fit: elite.test_fitness,
         elite_nodes: elite.nodes,
-        pop_nodes,
+        pop_nodes: metrics.pop_nodes,
     };
     report_generation(
         &report_cfg,
@@ -911,6 +1110,147 @@ fn log_and_report(
         |_all_nodes| compute_semantic_diversity(population, ctx.pool),
         || population.iter().map(|ind| ind.nodes).collect(),
     )
+}
+
+fn sum_population_nodes(population: &[GsgpTree]) -> usize {
+    population
+        .iter()
+        .fold(0usize, |acc, ind| acc.saturating_add(ind.nodes))
+}
+
+fn gsgp_inner<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GsgpConfig,
+    record_test: bool,
+    mut observer: F,
+) -> Result<GsgpTree>
+where
+    F: FnMut(GsgpGenerationSnapshot<'_>),
+{
+    config.validate(x_train, y_train, x_test, y_test)?;
+
+    let pool = cached_thread_pool(config.n_jobs)?;
+    let ctx = EvolutionContext::new(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        pool.as_deref(),
+        record_test,
+    );
+    let mut log_writer = match ctx.log_path {
+        Some(path) => GenerationLogWriter::open(path, config.log_level)?,
+        None => None,
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut caches = RandomTreeCaches::new();
+    let mut scratch_pool = ScratchPool::<GsgpWorkerScratch>::new();
+    let mut elite_test_state = EliteTestState::new();
+    let needs_pop_nodes = ctx.log_path.is_some() || ctx.record_test;
+
+    let gen0_start = Instant::now();
+    let (mut population, mut fits) = initialize_population(&ctx, &mut scratch_pool, &mut rng)?;
+    let gen0_timing = gen0_start.elapsed().as_secs_f64();
+
+    let (mut elites, mut elite) =
+        select_elites_and_test(&ctx, &mut population, &fits, &mut elite_test_state)?;
+    let gen0_pop_nodes = if needs_pop_nodes {
+        sum_population_nodes(&population)
+    } else {
+        0
+    };
+    log_and_report(
+        &ctx,
+        log_writer.as_mut(),
+        GenMetrics {
+            generation: 0,
+            timing: gen0_timing,
+            pop_nodes: gen0_pop_nodes,
+        },
+        &population,
+        &fits,
+        &elite,
+    )?;
+    if ctx.record_test {
+        observer(GsgpGenerationSnapshot {
+            generation: 0,
+            elite: &elite,
+            elite_test_fitness: elite.test_fitness,
+            elite_test_predictions: ctx
+                .test_pair
+                .and_then(|_| elite.test_semantics.as_deref().map(Vec::as_slice)),
+            pop_nodes: gen0_pop_nodes,
+            pop_size: population.len(),
+            elapsed_secs: gen0_timing,
+        });
+    }
+
+    for generation in 1..=config.n_iter {
+        let gen_start = Instant::now();
+        (population, fits) = breed_and_evaluate_generation(
+            &ctx,
+            &population,
+            &fits,
+            elites,
+            &mut caches,
+            &mut scratch_pool,
+            &mut rng,
+        )?;
+        let timing = gen_start.elapsed().as_secs_f64();
+
+        (elites, elite) =
+            select_elites_and_test(&ctx, &mut population, &fits, &mut elite_test_state)?;
+        let pop_nodes = if needs_pop_nodes {
+            sum_population_nodes(&population)
+        } else {
+            0
+        };
+        log_and_report(
+            &ctx,
+            log_writer.as_mut(),
+            GenMetrics {
+                generation,
+                timing,
+                pop_nodes,
+            },
+            &population,
+            &fits,
+            &elite,
+        )?;
+        if ctx.record_test {
+            observer(GsgpGenerationSnapshot {
+                generation,
+                elite: &elite,
+                elite_test_fitness: elite.test_fitness,
+                elite_test_predictions: ctx
+                    .test_pair
+                    .and_then(|_| elite.test_semantics.as_deref().map(Vec::as_slice)),
+                pop_nodes,
+                pop_size: population.len(),
+                elapsed_secs: timing,
+            });
+        }
+    }
+
+    evaluate_elite_on_test(&ctx, &mut elite, &mut elite_test_state)?;
+    elite.n_features = Some(x_train.n_cols());
+
+    if let Some(writer) = log_writer.as_mut() {
+        writer.flush()?;
+    }
+
+    let summary = settings_summary(config, ctx.effective_n_elites, ctx.test_pair.is_some());
+    write_settings_if_logged(
+        ctx.log_path,
+        config.log_level,
+        &ctx.run_info.run_id,
+        &summary,
+    )?;
+    Ok(elite)
 }
 
 /// Executes Standard Geometric Semantic Genetic Programming (GSGP) and returns the final elite.
@@ -928,75 +1268,35 @@ pub fn gsgp(
     y_test: Option<&[f64]>,
     config: &GsgpConfig,
 ) -> Result<GsgpTree> {
-    config.validate(x_train, y_train, x_test, y_test)?;
+    gsgp_inner(x_train, y_train, x_test, y_test, config, false, |_| {})
+}
 
-    let pool = cached_thread_pool(config.n_jobs)?;
-    let ctx = EvolutionContext::new(x_train, y_train, x_test, y_test, config, pool.as_deref());
-    let mut log_writer = match ctx.log_path {
-        Some(path) => GenerationLogWriter::open(path, config.log_level)?,
-        None => None,
-    };
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut caches = RandomTreeCaches::new();
-    let mut scratch_pool = ScratchPool::<GsgpWorkerScratch>::new();
-    let mut elite_scratch = EvalScratch::new();
-
-    let gen0_start = Instant::now();
-    let (mut population, mut fits) = initialize_population(&ctx, &mut scratch_pool, &mut rng)?;
-    let gen0_timing = gen0_start.elapsed().as_secs_f64();
-
-    let (mut elites, mut elite) =
-        select_elites_and_test(&ctx, &mut population, &fits, &mut elite_scratch)?;
-    log_and_report(
-        &ctx,
-        log_writer.as_mut(),
-        0,
-        gen0_timing,
-        &population,
-        &fits,
-        &elite,
-    )?;
-
-    for generation in 1..=config.n_iter {
-        let gen_start = Instant::now();
-        (population, fits) = breed_and_evaluate_generation(
-            &ctx,
-            &population,
-            &fits,
-            elites,
-            &mut caches,
-            &mut scratch_pool,
-            &mut rng,
-        )?;
-        let timing = gen_start.elapsed().as_secs_f64();
-
-        (elites, elite) = select_elites_and_test(&ctx, &mut population, &fits, &mut elite_scratch)?;
-        log_and_report(
-            &ctx,
-            log_writer.as_mut(),
-            generation,
-            timing,
-            &population,
-            &fits,
-            &elite,
-        )?;
-    }
-
-    evaluate_elite_on_test(&ctx, &mut elite, &mut elite_scratch)?;
-    elite.n_features = Some(x_train.n_cols());
-
-    if let Some(writer) = log_writer.as_mut() {
-        writer.flush()?;
-    }
-
-    let summary = settings_summary(config, ctx.effective_n_elites, ctx.test_pair.is_some());
-    write_settings_if_logged(
-        ctx.log_path,
-        config.log_level,
-        &ctx.run_info.run_id,
-        &summary,
-    )?;
-    Ok(elite)
+/// Executes Standard GSGP and invokes `observer` sequentially after each generation `0..=n_iter`.
+///
+/// Produces bit-identical evolution and final elite to [`gsgp`], including across `n_jobs = 1`
+/// and `n_jobs > 1`. When test evaluation is active (`config.test_elite && x_test.is_some() &&
+/// y_test.is_some()`), populates [`GsgpGenerationSnapshot::elite_test_fitness`] and
+/// [`GsgpGenerationSnapshot::elite_test_predictions`] in both `reconstruct = true` and
+/// `reconstruct = false` modes.
+///
+/// # Errors
+///
+/// Returns [`crate::SlimError::ShapeMismatch`] or [`crate::SlimError::InvalidInput`] if dataset
+/// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
+/// [`GsgpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
+/// logging fails.
+pub fn gsgp_with_observer<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GsgpConfig,
+    observer: F,
+) -> Result<GsgpTree>
+where
+    F: FnMut(GsgpGenerationSnapshot<'_>),
+{
+    gsgp_inner(x_train, y_train, x_test, y_test, config, true, observer)
 }
 
 #[cfg(test)]
@@ -1322,5 +1622,64 @@ mod tests {
         assert!(!cache.has_room(0));
         cache.insert_owned(e3.clone(), 30, 0);
         assert!(cache.get(&e3).is_none());
+    }
+
+    #[test]
+    fn node_test_cache_reuses_ancestors_prunes_dead_and_caps_live_entries() {
+        let (_, _, x_test, _) = sample_dataset();
+        let mut state = EliteTestState::new();
+
+        // Build a 2,100-step mutation chain to verify iterative stack-safety and O(1) incremental hits.
+        let mut cur = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
+        let base_sem = eval_dag_cached(&cur, &x_test, &mut state).unwrap();
+        assert_eq!(state.node_cache.len(), 1);
+        assert_slice_bit_exact(&base_sem, x_test.col(0), "base");
+
+        for step in 0..2_100usize {
+            let next = Arc::new(GsgpNode::MutationOneTree {
+                parent: Arc::clone(&cur),
+                r1: ExprNode::Constant((step % 11) as f64 * 0.25 - 1.0),
+                ms: 0.1,
+                product: false,
+            });
+            let cached_sem = eval_dag_cached(&next, &x_test, &mut state).unwrap();
+            if step == 2_099 {
+                let direct = GsgpTree::from_node(Arc::clone(&next), Some(x_test.n_cols()))
+                    .predict(&x_test)
+                    .unwrap();
+                assert_slice_bit_exact(&cached_sem, &direct, "deep 2100-step chain");
+            }
+            cur = next;
+        }
+        assert_eq!(state.node_cache.len(), NODE_TEST_CACHE_MAX_ENTRIES);
+        drop(cur);
+
+        // Push dead Weak entries past NODE_TEST_CACHE_PRUNE_THRESHOLD; next miss prunes dead entries.
+        let mut fresh_state = EliteTestState::new();
+        for i in 0..=NODE_TEST_CACHE_PRUNE_THRESHOLD {
+            let dead = Arc::new(GsgpNode::Base(ExprNode::Constant(i as f64)));
+            let sem = eval_dag_cached(&dead, &x_test, &mut fresh_state).unwrap();
+            assert_eq!(sem[0], i as f64);
+        }
+        assert_eq!(
+            fresh_state.node_cache.len(),
+            NODE_TEST_CACHE_PRUNE_THRESHOLD + 1
+        );
+
+        let survivor = Arc::new(GsgpNode::Base(ExprNode::Constant(77.0)));
+        let sem = eval_dag_cached(&survivor, &x_test, &mut fresh_state).unwrap();
+        assert_eq!(sem[0], 77.0);
+        assert_eq!(fresh_state.node_cache.len(), 1);
+
+        // Live entries past NODE_TEST_CACHE_MAX_ENTRIES are capped without breaking evaluation.
+        let mut live = Vec::with_capacity(NODE_TEST_CACHE_MAX_ENTRIES + 8);
+        live.push(survivor);
+        for i in 0..(NODE_TEST_CACHE_MAX_ENTRIES + 4) {
+            let node = Arc::new(GsgpNode::Base(ExprNode::Constant(i as f64)));
+            let val = eval_dag_cached(&node, &x_test, &mut fresh_state).unwrap();
+            assert_eq!(val[0], i as f64);
+            live.push(node);
+        }
+        assert_eq!(fresh_state.node_cache.len(), NODE_TEST_CACHE_MAX_ENTRIES);
     }
 }

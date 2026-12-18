@@ -6,7 +6,7 @@ mod individual;
 mod population;
 
 pub use config::GpConfig;
-pub use engine::gp;
+pub use engine::{gp, gp_with_observer, GpGenerationSnapshot};
 pub use individual::GpIndividual;
 pub use population::GpPopulation;
 

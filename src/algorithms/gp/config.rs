@@ -4,7 +4,8 @@ use crate::types::{
     Result, SlimError,
 };
 use crate::utils::{
-    validate_common_inputs, validate_fitness_direction, validate_probability, CommonValidation,
+    validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
+    validate_probability, CommonValidation,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -121,6 +122,7 @@ impl GpConfig {
 
         validate_probability("p_xo", self.p_xo)?;
         validate_fitness_direction(&self.fitness_function, self.minimization)?;
+        validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
 
         if let Some(max_depth) = self.max_depth {
             if max_depth < self.init_depth {
@@ -141,6 +143,7 @@ pub(super) struct GpSettingsExtra {
     p_xo: f64,
     p_m: f64,
     test_elite: bool,
+    fitness_sigma: Option<f64>,
 }
 
 pub(super) fn settings_record(
@@ -172,6 +175,7 @@ pub(super) fn settings_record(
             p_xo: config.p_xo,
             p_m: 1.0 - config.p_xo,
             test_elite: effective_test_elite,
+            fitness_sigma: config.fitness_function.sigma(),
         },
     }
 }
@@ -282,5 +286,13 @@ mod tests {
         assert_eq!(value["p_m"], 0.25);
         assert_eq!(value["max_depth"], 17);
         assert_eq!(value["test_elite"], false);
+        assert!(value["fitness_sigma"].is_null());
+
+        let sig_cfg = GpConfig {
+            fitness_function: FitnessMetric::BalancedSigmoidRmse { sigma: 0.5 },
+            ..cfg
+        };
+        let sig_val = serde_json::to_value(settings_record(&sig_cfg, 0, false)).unwrap();
+        assert_eq!(sig_val["fitness_sigma"], 0.5);
     }
 }

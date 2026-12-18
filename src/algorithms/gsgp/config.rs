@@ -4,8 +4,8 @@ use crate::types::{
     Result,
 };
 use crate::utils::{
-    validate_common_inputs, validate_fitness_direction, validate_ms_bounds, validate_probability,
-    CommonValidation,
+    validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
+    validate_ms_bounds, validate_probability, CommonValidation,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -173,6 +173,7 @@ impl GsgpConfig {
         validate_probability("p_xo", self.p_xo)?;
         validate_ms_bounds(self.ms_lower, self.ms_upper)?;
         validate_fitness_direction(&self.fitness_function, self.minimization)?;
+        validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
         Ok(())
     }
 }
@@ -186,6 +187,7 @@ pub(super) struct GsgpSettingsExtra {
     mutator: &'static str,
     reconstruct: bool,
     test_elite: bool,
+    fitness_sigma: Option<f64>,
 }
 
 pub(super) fn settings_summary(
@@ -220,6 +222,7 @@ pub(super) fn settings_summary(
             mutator: config.mutator.as_str(),
             reconstruct: config.reconstruct,
             test_elite: effective_test_elite,
+            fitness_sigma: config.fitness_function.sigma(),
         },
     }
 }
@@ -357,5 +360,13 @@ mod tests {
             value["tree_functions"],
             serde_json::json!(["add", "subtract", "multiply", "divide"])
         );
+        assert!(value["fitness_sigma"].is_null());
+
+        let sig_cfg = GsgpConfig {
+            fitness_function: FitnessMetric::SigmoidRmse { sigma: 2.0 },
+            ..cfg
+        };
+        let sig_val = serde_json::to_value(settings_summary(&sig_cfg, 0, false)).unwrap();
+        assert_eq!(sig_val["fitness_sigma"], 2.0);
     }
 }

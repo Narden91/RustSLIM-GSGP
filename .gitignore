@@ -6,6 +6,7 @@ Cargo.lock
 /graft/
 /log/
 /results/
+/manuscript/
 *.csv
 .agents/
 .claude/

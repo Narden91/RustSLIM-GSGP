@@ -202,12 +202,80 @@ pub(crate) fn validate_probability(name: &str, value: f64) -> Result<()> {
     Ok(())
 }
 
-/// Rejects contradictory optimization directions for built-in metrics.
+/// Validates that every label in `y` is strictly binary (`0.0` or `1.0`), and optionally
+/// requires that both classes (`0` and `1`) appear at least once.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if any element is outside `{0.0, 1.0}` (including `NaN`
+/// or infinities), or if `require_both_classes` is `true` and either class has zero samples.
+pub fn validate_binary_labels(name: &str, y: &[f64], require_both_classes: bool) -> Result<()> {
+    let mut n0 = 0usize;
+    let mut n1 = 0usize;
+    for (idx, &v) in y.iter().enumerate() {
+        if v == 0.0 {
+            n0 += 1;
+        } else if v == 1.0 {
+            n1 += 1;
+        } else {
+            return Err(SlimError::InvalidInput(format!(
+                "{name} must contain only binary labels 0.0 or 1.0, got {v} at index {idx}"
+            )));
+        }
+    }
+    if require_both_classes && (n0 == 0 || n1 == 0) {
+        return Err(SlimError::InvalidInput(format!(
+            "{name} must contain at least one sample of each binary class 0 and 1 (got {n0} zeros and {n1} ones)"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects contradictory optimization directions and invalid metric parameters for built-in metrics.
 pub(crate) fn validate_fitness_direction(metric: &FitnessMetric, minimization: bool) -> Result<()> {
-    if matches!(metric, FitnessMetric::Builtin(FitnessKind::R2)) && minimization {
-        return Err(SlimError::InvalidConfig(
+    match metric {
+        FitnessMetric::Builtin(FitnessKind::R2) if minimization => Err(SlimError::InvalidConfig(
             "R2 is a maximization metric; set minimization = false".into(),
-        ));
+        )),
+        FitnessMetric::SigmoidRmse { sigma } | FitnessMetric::BalancedSigmoidRmse { sigma } => {
+            if !sigma.is_finite() || *sigma <= 0.0 {
+                return Err(SlimError::InvalidConfig(format!(
+                    "{} requires a finite strictly positive sigma (> 0.0), got {sigma}",
+                    metric.name()
+                )));
+            }
+            if !minimization {
+                return Err(SlimError::InvalidConfig(format!(
+                    "{} is a minimization metric; set minimization = true",
+                    metric.name()
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validates target vectors against metric-specific domain constraints.
+///
+/// For binary classification metrics (`SigmoidRmse` and `BalancedSigmoidRmse`), requires `y_train`
+/// to contain only `{0.0, 1.0}` labels with at least one sample of each class, and requires any
+/// provided `y_test` to contain only `{0.0, 1.0}` labels (allowing single-class test folds).
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if a classification objective receives non-binary targets
+/// or a single-class training partition.
+pub fn validate_fitness_targets(
+    metric: &FitnessMetric,
+    y_train: &[f64],
+    y_test: Option<&[f64]>,
+) -> Result<()> {
+    if metric.is_binary_classification() {
+        validate_binary_labels("y_train", y_train, true)?;
+        if let Some(y_test) = y_test {
+            validate_binary_labels("y_test", y_test, false)?;
+        }
     }
     Ok(())
 }
@@ -733,6 +801,108 @@ mod tests {
             Err(SlimError::InvalidConfig(_))
         ));
         assert!(validate_fitness_direction(&FitnessMetric::custom("c", |_, _| 0.0), true).is_ok());
+
+        for metric in [
+            FitnessMetric::sigmoid_rmse(1.0).unwrap(),
+            FitnessMetric::balanced_sigmoid_rmse(0.01).unwrap(),
+        ] {
+            assert!(validate_fitness_direction(&metric, true).is_ok());
+            assert!(matches!(
+                validate_fitness_direction(&metric, false),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
+        for bad_sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                validate_fitness_direction(&FitnessMetric::SigmoidRmse { sigma: bad_sigma }, true),
+                Err(SlimError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                validate_fitness_direction(
+                    &FitnessMetric::BalancedSigmoidRmse { sigma: bad_sigma },
+                    true
+                ),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_binary_labels_and_fitness_targets_enforce_binary_contracts() {
+        assert!(validate_binary_labels("y_train", &[0.0, 1.0, -0.0, 1.0], true).is_ok());
+        assert!(validate_binary_labels("y_test", &[0.0, 0.0], false).is_ok());
+        assert!(validate_binary_labels("y_test", &[1.0, 1.0], false).is_ok());
+
+        for bad in [
+            &[0.0, 0.5, 1.0][..],
+            &[-1.0, 1.0][..],
+            &[0.0, 2.0][..],
+            &[0.0, f64::NAN, 1.0][..],
+            &[0.0, f64::INFINITY, 1.0][..],
+        ] {
+            assert!(matches!(
+                validate_binary_labels("y_train", bad, true),
+                Err(SlimError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                validate_binary_labels("y_test", bad, false),
+                Err(SlimError::InvalidInput(_))
+            ));
+        }
+
+        // Single-class or empty slices rejected when require_both_classes is true.
+        for single in [&[][..], &[0.0, 0.0][..], &[1.0, 1.0][..]] {
+            assert!(matches!(
+                validate_binary_labels("y_train", single, true),
+                Err(SlimError::InvalidInput(_))
+            ));
+        }
+
+        let valid_train = [0.0, 1.0, 0.0, 1.0];
+        let single_test = [0.0, 0.0];
+        for metric in [
+            FitnessMetric::sigmoid_rmse(1.0).unwrap(),
+            FitnessMetric::balanced_sigmoid_rmse(0.5).unwrap(),
+        ] {
+            assert!(validate_fitness_targets(&metric, &valid_train, None).is_ok());
+            assert!(validate_fitness_targets(&metric, &valid_train, Some(&[0.0, 1.0])).is_ok());
+            // Tiny single-class test fold is accepted (balanced_sigmoid_rmse returns NaN at eval time).
+            assert!(validate_fitness_targets(&metric, &valid_train, Some(&single_test)).is_ok());
+
+            // Single-class training partition must be rejected.
+            assert!(matches!(
+                validate_fitness_targets(&metric, &[0.0, 0.0, 0.0], None),
+                Err(SlimError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                validate_fitness_targets(&metric, &[1.0, 1.0, 1.0], None),
+                Err(SlimError::InvalidInput(_))
+            ));
+
+            // Non-binary labels in train or test must be rejected.
+            assert!(matches!(
+                validate_fitness_targets(&metric, &[0.0, 0.5, 1.0], None),
+                Err(SlimError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                validate_fitness_targets(&metric, &valid_train, Some(&[0.0, 2.0])),
+                Err(SlimError::InvalidInput(_))
+            ));
+        }
+
+        // Regression and custom metrics ignore binary-label requirements.
+        assert!(validate_fitness_targets(
+            &FitnessMetric::Builtin(FitnessKind::Rmse),
+            &[1.5, -2.5, 3.5],
+            Some(&[10.0])
+        )
+        .is_ok());
+        assert!(validate_fitness_targets(
+            &FitnessMetric::custom("c", |_, _| 0.0),
+            &[0.5, 0.5],
+            None
+        )
+        .is_ok());
     }
 
     #[test]

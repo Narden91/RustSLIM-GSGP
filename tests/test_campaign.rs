@@ -1,0 +1,1490 @@
+use slim_gsgp::campaign::{
+    load_campaign_status, prepare_or_load_split, run_campaign_with_options,
+    run_from_config_file_with_options, run_from_config_str, run_from_config_str_with_options,
+    AttemptRecord, AttemptStatus, CampaignManifest, CampaignRunnerOptions, ExperimentRunMap,
+};
+use slim_gsgp::classification::StratifiedSplit;
+use slim_gsgp::run_config::{
+    EvolutionaryDefaults, ExperimentGridSpec, RUN_CONFIG_SCHEMA_VERSION,
+};
+use slim_gsgp::{
+    run_campaign, AlgorithmConfig, CampaignConfig, ConfigRunOutput, ExecutionConfig, ExecutionMode,
+    ImbalanceTreatment, MethodKind, ObjectiveKind, OutputConfig, OutputProfile,
+    PreprocessingConfig, RunResult, SingleRunConfig, SlimError, SlimVersion, SplitStrategy,
+    TaskKind,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "slim_gsgp_test_campaign_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create integration test temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn worker_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_slim_campaign"))
+}
+
+/// Writes two deterministic synthetic binary classification CSVs into `data_dir`:
+/// - `ds_header.csv`: has header, 40 rows, 3 features, class `1` is minority (10 pos / 30 neg).
+/// - `ds_noheader.csv`: no header, 40 rows, 3 features, class `0` is minority (10 neg / 30 pos,
+///   triggering `MinorityEncoding.flipped == true` when `encode_minority_as_one == true`).
+fn write_synthetic_classification_datasets(data_dir: &Path) {
+    fs::create_dir_all(data_dir).expect("create data_dir");
+
+    let mut with_hdr = String::from("f0,f1,f2,target\n");
+    let mut no_hdr = String::new();
+    for i in 0..40usize {
+        let is_minority = i < 10;
+        let t = (i as f64) * 0.17;
+        let shift = if is_minority { 1.8 } else { -1.2 };
+        let f0 = shift + (t * 1.3).sin() * 0.4;
+        let f1 = shift * 0.6 + (t * 0.7).cos() * 0.5;
+        let f2 = ((i % 7) as f64 - 3.0) * 0.35;
+
+        let y_minor_is_one = if is_minority { 1 } else { 0 };
+        let y_major_is_one = if is_minority { 0 } else { 1 };
+
+        with_hdr.push_str(&format!("{f0:.6},{f1:.6},{f2:.6},{y_minor_is_one}\n"));
+        no_hdr.push_str(&format!("{f0:.6},{f1:.6},{f2:.6},{y_major_is_one}\n"));
+    }
+
+    fs::write(data_dir.join("ds_header.csv"), with_hdr).expect("write ds_header.csv");
+    fs::write(data_dir.join("ds_noheader.csv"), no_hdr).expect("write ds_noheader.csv");
+}
+
+/// Writes two deterministic synthetic continuous regression CSVs into `data_dir`:
+/// - `reg_header.csv`: has header, 40 rows, 3 features, continuous `y = 2.5*f0 - 1.2*f1 + 0.5*f2 + 3.0`.
+/// - `reg_noheader.csv`: no header, 40 rows, 3 features, continuous nonlinear target.
+fn write_synthetic_regression_datasets(data_dir: &Path) {
+    fs::create_dir_all(data_dir).expect("create data_dir");
+
+    let mut with_hdr = String::from("x0,x1,x2,y\n");
+    let mut no_hdr = String::new();
+    for i in 0..40usize {
+        let t = (i as f64) * 0.21;
+        let f0 = (t * 1.1).sin() * 2.5 + (i as f64) * 0.05;
+        let f1 = (t * 0.7).cos() * 1.8 - 0.5;
+        let f2 = ((i % 9) as f64 - 4.0) * 0.4;
+        let y_lin = 2.5 * f0 - 1.2 * f1 + 0.5 * f2 + 3.0;
+        let y_nonlin = 0.8 * f0 * f1 + 1.5 * f2 - 2.25;
+
+        with_hdr.push_str(&format!("{f0:.6},{f1:.6},{f2:.6},{y_lin:.6}\n"));
+        no_hdr.push_str(&format!("{f0:.6},{f1:.6},{f2:.6},{y_nonlin:.6}\n"));
+    }
+
+    fs::write(data_dir.join("reg_header.csv"), with_hdr).expect("write reg_header.csv");
+    fs::write(data_dir.join("reg_noheader.csv"), no_hdr).expect("write reg_noheader.csv");
+}
+
+fn empty_grid(id: &str, method: MethodKind) -> ExperimentGridSpec {
+    ExperimentGridSpec {
+        id: id.to_string(),
+        description: String::new(),
+        datasets: Vec::new(),
+        method,
+        slim_variants: Vec::new(),
+        objectives: Vec::new(),
+        imbalance_treatments: Vec::new(),
+        sigmas: Vec::new(),
+        max_depths: Vec::new(),
+        init_depths: Vec::new(),
+        clamp_init_depth_to_max: false,
+        p_inflates: Vec::new(),
+        ms_uppers: Vec::new(),
+        split_seeds: Vec::new(),
+        pop_size_override: None,
+        n_iter_override: None,
+        reconstruct_override: None,
+        preprocessing_override: None,
+    }
+}
+
+fn build_regression_campaign(
+    data_dir: &Path,
+    out_dir: &Path,
+    mode: ExecutionMode,
+    output: OutputConfig,
+) -> CampaignConfig {
+    let defaults = EvolutionaryDefaults {
+        pop_size: 12,
+        n_iter: 5,
+        tournament_size: 3,
+        ..EvolutionaryDefaults::default()
+    };
+
+    CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "test_regression_multi".to_string(),
+        description: "Regression sweep across SLIM+SIG2, GSGP (recon on/off), and GP (R2)"
+            .to_string(),
+        task: TaskKind::Regression,
+        data_dir: data_dir.to_path_buf(),
+        output_dir: out_dir.to_path_buf(),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::default(),
+        execution: ExecutionConfig {
+            mode,
+            workers: 2,
+            worker_timeout_secs: (mode == ExecutionMode::Multiprocess).then_some(60),
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults,
+        output,
+        experiments: vec![
+            ExperimentGridSpec {
+                datasets: vec!["reg_header".into(), "reg_noheader".into()],
+                slim_variants: vec![SlimVersion::PlusSig2],
+                objectives: vec![ObjectiveKind::Rmse],
+                split_seeds: vec![42],
+                ..empty_grid("REG_SLIM", MethodKind::Slim)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["reg_header".into()],
+                objectives: vec![ObjectiveKind::Rmse],
+                init_depths: vec![4],
+                split_seeds: vec![42],
+                reconstruct_override: Some(true),
+                ..empty_grid("REG_GSGP_RECON", MethodKind::Gsgp)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["reg_noheader".into()],
+                objectives: vec![ObjectiveKind::Rmse],
+                init_depths: vec![4],
+                split_seeds: vec![42],
+                reconstruct_override: Some(false),
+                preprocessing_override: Some(PreprocessingConfig {
+                    scale_features: true,
+                    ..PreprocessingConfig::default()
+                }),
+                ..empty_grid("REG_GSGP_NORECON_SCALED", MethodKind::Gsgp)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["reg_header".into()],
+                objectives: vec![ObjectiveKind::R2],
+                max_depths: vec![Some(6)],
+                init_depths: vec![4],
+                split_seeds: vec![42],
+                ..empty_grid("REG_GP_R2", MethodKind::Gp)
+            },
+        ],
+    }
+}
+
+fn build_classification_campaign(
+    data_dir: &Path,
+    out_dir: &Path,
+    mode: ExecutionMode,
+    output: OutputConfig,
+) -> CampaignConfig {
+    let defaults = EvolutionaryDefaults {
+        pop_size: 12,
+        n_iter: 5,
+        tournament_size: 3,
+        allow_shallow_max_depth: true,
+        ..EvolutionaryDefaults::default()
+    };
+
+    CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "test_classification_multi".to_string(),
+        description:
+            "Classification sweep covering SLIM shallow/deep/SMOTE/no-flip, GSGP recon on/off, GP"
+                .to_string(),
+        task: TaskKind::BinaryClassification,
+        data_dir: data_dir.to_path_buf(),
+        output_dir: out_dir.to_path_buf(),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::classification_default(),
+        execution: ExecutionConfig {
+            mode,
+            workers: 2,
+            worker_timeout_secs: (mode == ExecutionMode::Multiprocess).then_some(60),
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults,
+        output,
+        experiments: vec![
+            ExperimentGridSpec {
+                datasets: vec!["ds_header".into(), "ds_noheader".into()],
+                slim_variants: vec![SlimVersion::PlusSig2],
+                objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
+                imbalance_treatments: vec![ImbalanceTreatment::None],
+                sigmas: vec![1.0],
+                max_depths: vec![Some(10), Some(2)],
+                init_depths: vec![6],
+                clamp_init_depth_to_max: true,
+                p_inflates: vec![0.7],
+                ms_uppers: vec![1.0],
+                split_seeds: vec![42],
+                ..empty_grid("CLS_SLIM_DEPTHS", MethodKind::Slim)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["ds_header".into()],
+                slim_variants: vec![SlimVersion::PlusSig2],
+                objectives: vec![ObjectiveKind::SigmoidRmse],
+                imbalance_treatments: vec![ImbalanceTreatment::Smote],
+                sigmas: vec![1.0],
+                max_depths: vec![Some(10)],
+                init_depths: vec![6],
+                p_inflates: vec![0.7],
+                ms_uppers: vec![1.0],
+                split_seeds: vec![42],
+                ..empty_grid("CLS_SLIM_SMOTE", MethodKind::Slim)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["ds_header".into()],
+                objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
+                sigmas: vec![1.0],
+                init_depths: vec![4],
+                split_seeds: vec![42],
+                reconstruct_override: Some(true),
+                ..empty_grid("CLS_GSGP_RECON", MethodKind::Gsgp)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["ds_noheader".into()],
+                objectives: vec![ObjectiveKind::SigmoidRmse],
+                sigmas: vec![1.0],
+                init_depths: vec![4],
+                split_seeds: vec![42],
+                reconstruct_override: Some(false),
+                preprocessing_override: Some(PreprocessingConfig {
+                    scale_features: true,
+                    encode_minority_as_one: false,
+                    imbalance_treatment: ImbalanceTreatment::None,
+                    smote_k_neighbors: 5,
+                }),
+                ..empty_grid("CLS_GSGP_NORECON_NOFLIP", MethodKind::Gsgp)
+            },
+            ExperimentGridSpec {
+                datasets: vec!["ds_header".into()],
+                objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
+                sigmas: vec![1.0],
+                max_depths: vec![Some(6)],
+                init_depths: vec![4],
+                split_seeds: vec![42],
+                ..empty_grid("CLS_GP", MethodKind::Gp)
+            },
+        ],
+    }
+}
+
+fn read_attempt_records(path: &Path) -> Vec<AttemptRecord> {
+    let text = fs::read_to_string(path).expect("read attempts.jsonl");
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<AttemptRecord>(l).expect("parse AttemptRecord"))
+        .collect()
+}
+
+fn strip_timing_col_from_per_gen(csv: &str) -> Vec<String> {
+    csv.lines()
+        .map(|line| match line.rsplit_once(',') {
+            Some((prefix, _)) => prefix.to_string(),
+            None => line.to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn regression_multiprocess_end_to_end_all_methods_sharded_and_compact() {
+    let tmp = TempDir::new("reg_mp_e2e");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    write_synthetic_regression_datasets(&data_dir);
+
+    let cfg = build_regression_campaign(
+        &data_dir,
+        &out_dir,
+        ExecutionMode::Multiprocess,
+        OutputConfig::with_profile(OutputProfile::Full),
+    );
+    let opts = CampaignRunnerOptions {
+        worker_binary: Some(worker_bin()),
+    };
+
+    let report = run_campaign_with_options(&cfg, &opts).expect("regression multiprocess campaign");
+    let attempts_debug = read_attempt_records(&report.attempts_path);
+    // 2 (SLIM) + 1 (GSGP recon) + 1 (GSGP no-recon scaled) + 1 (GP R2) = 5 unique runs.
+    assert_eq!(report.total_runs, 5);
+    assert_eq!(
+        report.completed, 5,
+        "report={report:?}, attempts={attempts_debug:?}"
+    );
+    assert_eq!(report.skipped_existing, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.invalid_metrics, 0);
+    assert_eq!(report.configuration_mismatch, 0);
+    assert_eq!(report.timed_out, 0);
+
+    // Random split files must exist under splits/{dataset}_random_seed42.json.
+    for ds in ["reg_header", "reg_noheader"] {
+        let split_path = out_dir
+            .join("splits")
+            .join(format!("{ds}_random_seed42.json"));
+        let split = StratifiedSplit::load_from_file(&split_path).expect("load random split");
+        assert_eq!(split.dataset, ds);
+        assert_eq!(split.split_seed, 42);
+        assert_eq!(split.n_samples, 40);
+        assert_eq!(split.test_indices.len(), 12);
+    }
+
+    // Flat regression results.csv must exist with 21 columns and 5 completed rows.
+    let results_csv = report
+        .results_csv_path
+        .as_ref()
+        .expect("results_csv_path present");
+    let csv_text = fs::read_to_string(results_csv).expect("read results.csv");
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines.len(), 6);
+    assert_eq!(
+        csv_lines[0],
+        "run_id,experiments,dataset,method,variant,objective,max_depth,init_depth,p_inflate,\
+         ms_upper,split_seed,model_seed,status,train_rmse,test_rmse,test_mae,test_r2,\
+         nodes_count,depth,train_secs,total_secs"
+    );
+    for line in &csv_lines[1..] {
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), 21);
+        assert_eq!(cols[12], "COMPLETED");
+        assert!(cols[13].parse::<f64>().unwrap().is_finite());
+        assert!(cols[14].parse::<f64>().unwrap().is_finite());
+        assert!(cols[15].parse::<f64>().unwrap().is_finite());
+        assert!(cols[16].parse::<f64>().unwrap().is_finite());
+    }
+
+    let manifest: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&report.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.task, TaskKind::Regression);
+    assert_eq!(manifest.rows.len(), 5);
+
+    let mut saw_gp_r2 = false;
+    let mut saw_gsgp_recon = false;
+    let mut saw_gsgp_norecon = false;
+
+    for row in &manifest.rows {
+        // Default shard_by_dataset = true -> runs/{dataset}/{run_id}.
+        assert_eq!(
+            row.artifact_dir,
+            format!("runs/{}/{}", row.key.dataset, row.run_id)
+        );
+        let run_dir = out_dir.join(&row.artifact_dir);
+        let result_raw = fs::read_to_string(run_dir.join("result.json")).unwrap();
+        // Default compact_json = true -> single-line compact JSON.
+        assert!(!result_raw.contains('\n'));
+        let result: RunResult = serde_json::from_str(&result_raw).unwrap();
+
+        assert_eq!(result.task, TaskKind::Regression);
+        assert_eq!(result.status, AttemptStatus::Completed);
+        assert!(result.validation.valid, "{:?}", result.validation.failures);
+        assert!(result.minority_encoding.is_none());
+        let (train_m, test_m) = result
+            .metrics
+            .as_regression()
+            .expect("regression metrics variant");
+        assert!(train_m.rmse.is_finite() && test_m.rmse.is_finite() && test_m.r2.is_finite());
+
+        // Regression per_gen.csv header + 6 rows (gens 0..=5).
+        let per_gen = fs::read_to_string(run_dir.join("per_gen.csv")).unwrap();
+        let pg_lines: Vec<&str> = per_gen.lines().collect();
+        assert_eq!(pg_lines.len(), 7);
+        assert_eq!(
+            pg_lines[0],
+            "generation,elite_train_objective,elite_test_rmse,elite_test_r2,\
+             elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs"
+        );
+
+        // Regression predictions.csv header + 12 test rows (3 columns).
+        let preds = fs::read_to_string(run_dir.join("predictions.csv")).unwrap();
+        let pred_lines: Vec<&str> = preds.lines().collect();
+        assert_eq!(pred_lines.len(), 13);
+        assert_eq!(pred_lines[0], "sample_id,y_true,y_pred");
+        for line in &pred_lines[1..] {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), 3);
+            let _id: usize = cols[0].parse().unwrap();
+            assert!(cols[1].parse::<f64>().unwrap().is_finite());
+            assert!(cols[2].parse::<f64>().unwrap().is_finite());
+        }
+
+        // Compact model.json & bit-exact reload check.
+        let model_file = run_dir.join("model.json");
+        if result.model_summary.reconstruct {
+            let model_raw = fs::read_to_string(&model_file).unwrap();
+            assert!(!model_raw.contains('\n'), "model.json should be compact");
+            assert_eq!(result.model_summary.reloaded_match, Some(true));
+            if result.key.method == MethodKind::Gsgp {
+                saw_gsgp_recon = true;
+            }
+            if result.key.method == MethodKind::Gp {
+                assert_eq!(result.key.objective, ObjectiveKind::R2);
+                saw_gp_r2 = true;
+            }
+        } else {
+            assert!(!model_file.exists());
+            assert_eq!(result.model_summary.reloaded_match, None);
+            saw_gsgp_norecon = true;
+        }
+    }
+
+    assert!(saw_gp_r2);
+    assert!(saw_gsgp_recon);
+    assert!(saw_gsgp_norecon);
+}
+
+#[test]
+fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
+    let tmp = TempDir::new("cls_mp_e2e");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    write_synthetic_classification_datasets(&data_dir);
+
+    let cfg = build_classification_campaign(
+        &data_dir,
+        &out_dir,
+        ExecutionMode::Multiprocess,
+        OutputConfig::with_profile(OutputProfile::Full),
+    );
+    let opts = CampaignRunnerOptions {
+        worker_binary: Some(worker_bin()),
+    };
+
+    let report = run_campaign_with_options(&cfg, &opts).expect("classification campaign succeeds");
+    // 4 (SLIM depths) + 1 (SLIM SMOTE) + 1 (GSGP recon) + 1 (GSGP no-recon/no-flip) + 1 (GP) = 8.
+    assert_eq!(report.total_runs, 8);
+    assert_eq!(report.completed, 8);
+    assert_eq!(report.skipped_existing, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.invalid_metrics, 0);
+    assert_eq!(report.configuration_mismatch, 0);
+    assert_eq!(report.timed_out, 0);
+
+    assert!(out_dir.join("campaign_config.json").is_file());
+    let manifest: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&report.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.task, TaskKind::BinaryClassification);
+    assert_eq!(manifest.rows.len(), 8);
+    assert!(manifest
+        .rows
+        .iter()
+        .all(|r| r.status == AttemptStatus::Completed && r.latest_attempt == 1));
+
+    let exp_map: ExperimentRunMap =
+        serde_json::from_str(&fs::read_to_string(&report.experiment_map_path).unwrap()).unwrap();
+    assert_eq!(exp_map.experiments.len(), 5);
+    assert_eq!(exp_map.experiments["CLS_SLIM_DEPTHS"].len(), 4);
+
+    // Classification results.csv has 30 columns and 8 completed rows.
+    let results_csv = report
+        .results_csv_path
+        .as_ref()
+        .expect("results.csv written");
+    let csv_text = fs::read_to_string(results_csv).unwrap();
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines.len(), 9);
+    assert_eq!(
+        csv_lines[0],
+        "run_id,experiments,dataset,method,variant,objective,imbalance,sigma,max_depth,init_depth,\
+         p_inflate,ms_upper,split_seed,model_seed,status,train_balanced_accuracy,\
+         test_balanced_accuracy,test_accuracy,test_roc_auc,test_average_precision,test_f1,\
+         test_mcc,test_ordinary_rmse,test_balanced_rmse,single_class,train_saturation_share,\
+         nodes_count,depth,train_secs,total_secs"
+    );
+    for line in &csv_lines[1..] {
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), 30);
+        assert_eq!(cols[14], "COMPLETED");
+        assert!(cols[16].parse::<f64>().unwrap().is_finite());
+        assert!(cols[18].parse::<f64>().unwrap().is_finite());
+    }
+
+    let attempts = read_attempt_records(&report.attempts_path);
+    assert_eq!(attempts.len(), 8);
+    for att in &attempts {
+        assert_eq!(att.status, AttemptStatus::Completed);
+        assert!(att.worker_id.starts_with("mp-worker-"));
+        assert!(att.pid.is_some());
+        assert_eq!(att.last_completed_generation, Some(5));
+        assert!(att.failure_reason.is_none());
+        assert!(att.summary.is_some());
+    }
+
+    for ds in ["ds_header", "ds_noheader"] {
+        let split_path = out_dir.join("splits").join(format!("{ds}_seed42.json"));
+        let split = StratifiedSplit::load_from_file(&split_path).expect("load split file");
+        assert_eq!(split.dataset, ds);
+        assert_eq!(split.split_seed, 42);
+        assert_eq!(split.n_samples, 40);
+    }
+
+    let mut saw_gsgp_recon = false;
+    let mut saw_gsgp_norecon_noflip = false;
+    let mut saw_slim_smote = false;
+    let mut saw_slim_depth2 = false;
+    let mut saw_gp = false;
+
+    for row in &manifest.rows {
+        let run_dir = out_dir.join(&row.artifact_dir);
+        let result: RunResult =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("result.json")).unwrap())
+                .unwrap();
+        assert_eq!(result.task, TaskKind::BinaryClassification);
+        assert_eq!(result.status, AttemptStatus::Completed);
+        assert!(result.validation.valid, "{:?}", result.validation.failures);
+        assert_eq!(result.config_hash, row.config_hash);
+        assert_eq!(result.split_hash, row.split_hash);
+
+        let encoding = result
+            .minority_encoding
+            .as_ref()
+            .expect("minority_encoding present");
+        let (_, _, test_metrics, _) = result
+            .metrics
+            .as_binary_classification()
+            .expect("classification metrics");
+
+        // Verify per_gen.csv classification header & 6 rows (gens 0..=5).
+        let per_gen_text = fs::read_to_string(run_dir.join("per_gen.csv")).unwrap();
+        let per_gen_lines: Vec<&str> = per_gen_text.lines().collect();
+        assert_eq!(per_gen_lines.len(), 7);
+        assert_eq!(
+            per_gen_lines[0],
+            "generation,elite_train_objective,elite_test_ordinary_rmse,elite_test_balanced_rmse,\
+             elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs"
+        );
+        for (idx, line) in per_gen_lines.iter().skip(1).enumerate() {
+            let gen_str = line.split(',').next().unwrap();
+            assert_eq!(gen_str, idx.to_string());
+        }
+
+        // Verify lightweight 4-column predictions.csv with clean integer y_true (0 or 1).
+        let pred_text = fs::read_to_string(run_dir.join("predictions.csv")).unwrap();
+        let pred_lines: Vec<&str> = pred_text.lines().collect();
+        assert_eq!(pred_lines[0], "sample_id,y_true,raw_score,pred_class");
+        assert_eq!(pred_lines.len(), test_metrics.confusion.total() + 1);
+        for line in pred_lines.iter().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), 4);
+            assert!(cols[1] == "0" || cols[1] == "1", "got y_true={}", cols[1]);
+            let score: f64 = cols[2].parse().unwrap();
+            let pred: u8 = cols[3].parse().unwrap();
+            assert_eq!(pred, u8::from(score > 0.0));
+        }
+
+        let model_file = run_dir.join("model.json");
+        match result.key.method {
+            MethodKind::Slim => {
+                assert!(model_file.is_file());
+                assert!(!fs::read_to_string(&model_file).unwrap().contains('\n'));
+                assert_eq!(result.model_summary.model_path.as_deref(), Some("model.json"));
+                assert_eq!(result.model_summary.reloaded_match, Some(true));
+                assert!(result.model_summary.block_count.is_some());
+                assert_eq!(
+                    result.model_summary.feature_counts.as_ref().map(Vec::len),
+                    Some(3)
+                );
+                if result.key.dataset == "ds_noheader" {
+                    assert!(encoding.flipped);
+                } else {
+                    assert!(!encoding.flipped);
+                }
+                if result.key.imbalance_treatment == ImbalanceTreatment::Smote {
+                    saw_slim_smote = true;
+                }
+                if result.key.max_depth == Some(2) {
+                    assert_eq!(result.key.init_depth, 2);
+                    assert!(result.model_summary.depth <= 2);
+                    saw_slim_depth2 = true;
+                }
+            }
+            MethodKind::Gsgp => {
+                assert!(result.model_summary.block_count.is_none());
+                assert!(result.model_summary.feature_counts.is_none());
+                if result.model_summary.reconstruct {
+                    assert!(model_file.is_file());
+                    assert_eq!(result.model_summary.reloaded_match, Some(true));
+                    saw_gsgp_recon = true;
+                } else {
+                    assert!(!model_file.exists());
+                    assert!(result.model_summary.model_path.is_none());
+                    assert!(result.model_summary.reloaded_match.is_none());
+                    // This experiment explicitly disabled encode_minority_as_one on ds_noheader.
+                    assert!(!encoding.flipped);
+                    assert_eq!(encoding.n_minority, 30);
+                    assert_eq!(encoding.n_majority, 10);
+                    saw_gsgp_norecon_noflip = true;
+                }
+            }
+            MethodKind::Gp => {
+                assert!(model_file.is_file());
+                assert_eq!(result.model_summary.reloaded_match, Some(true));
+                assert!(result.model_summary.block_count.is_none());
+                assert_eq!(
+                    result.model_summary.feature_counts.as_ref().map(Vec::len),
+                    Some(3)
+                );
+                saw_gp = true;
+            }
+        }
+    }
+
+    assert!(saw_gsgp_recon);
+    assert!(saw_gsgp_norecon_noflip);
+    assert!(saw_slim_smote);
+    assert!(saw_slim_depth2);
+    assert!(saw_gp);
+}
+
+#[test]
+fn output_profiles_minimal_standard_full_strided_and_flat_sharding() {
+    let tmp = TempDir::new("output_profiles");
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    let opts = CampaignRunnerOptions {
+        worker_binary: Some(worker_bin()),
+    };
+
+    let make_campaign = |out_dir: PathBuf, n_iter: usize, output: OutputConfig| CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "profiles_test".into(),
+        description: "Verify Minimal, Standard, and Full strided output profiles".into(),
+        task: TaskKind::Regression,
+        data_dir: data_dir.clone(),
+        output_dir: out_dir,
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::default(),
+        execution: ExecutionConfig {
+            mode: ExecutionMode::Multiprocess,
+            workers: 2,
+            worker_timeout_secs: Some(60),
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults: EvolutionaryDefaults {
+            pop_size: 10,
+            n_iter,
+            tournament_size: 3,
+            ..EvolutionaryDefaults::default()
+        },
+        output,
+        experiments: vec![ExperimentGridSpec {
+            datasets: vec!["reg_header".into()],
+            slim_variants: vec![SlimVersion::PlusSig2],
+            objectives: vec![ObjectiveKind::Rmse],
+            split_seeds: vec![42, 43],
+            ..empty_grid("P1", MethodKind::Slim)
+        }],
+    };
+
+    // 1. Minimal profile: zero runs/ directory created, results.csv complete, clean resume & mismatch.
+    let out_min = tmp.path().join("out_minimal");
+    let cfg_min = make_campaign(
+        out_min.clone(),
+        12,
+        OutputConfig::with_profile(OutputProfile::Minimal),
+    );
+    let rep_min = run_campaign_with_options(&cfg_min, &opts).expect("minimal run");
+    assert_eq!(rep_min.completed, 2);
+    assert_eq!(rep_min.skipped_existing, 0);
+    assert!(
+        !out_min.join("runs").exists(),
+        "Minimal profile must not create runs/ directory"
+    );
+    let min_csv = fs::read_to_string(rep_min.results_csv_path.as_ref().unwrap()).unwrap();
+    let min_lines: Vec<&str> = min_csv.lines().collect();
+    assert_eq!(min_lines.len(), 3);
+    let min_test_rmse_0: f64 = min_lines[1].split(',').nth(14).unwrap().parse().unwrap();
+    assert!(min_test_rmse_0.is_finite());
+
+    // Re-running Minimal skips all completed runs AND preserves metrics in results.csv!
+    let rep_min_resume = run_campaign_with_options(&cfg_min, &opts).expect("minimal resume");
+    assert_eq!(rep_min_resume.completed, 2);
+    assert_eq!(rep_min_resume.skipped_existing, 2);
+    assert!(!out_min.join("runs").exists());
+    assert_eq!(read_attempt_records(&rep_min_resume.attempts_path).len(), 2);
+    let min_csv_after =
+        fs::read_to_string(rep_min_resume.results_csv_path.as_ref().unwrap()).unwrap();
+    assert_eq!(min_csv_after, min_csv);
+
+    // Changing n_iter under Minimal detects ConfigurationMismatch via ManifestRow.execution_params_hash!
+    let cfg_min_changed = make_campaign(
+        out_min.clone(),
+        20,
+        OutputConfig::with_profile(OutputProfile::Minimal),
+    );
+    let rep_min_mismatch =
+        run_campaign_with_options(&cfg_min_changed, &opts).expect("minimal mismatch");
+    assert_eq!(rep_min_mismatch.configuration_mismatch, 2);
+    assert_eq!(rep_min_mismatch.completed, 0);
+
+    // 2. Standard profile: result.json + predictions.csv + results.csv, NO model.json or per_gen.csv.
+    let out_std = tmp.path().join("out_standard");
+    let cfg_std = make_campaign(
+        out_std.clone(),
+        12,
+        OutputConfig::with_profile(OutputProfile::Standard),
+    );
+    let rep_std = run_campaign_with_options(&cfg_std, &opts).expect("standard run");
+    assert_eq!(rep_std.completed, 2);
+    let std_manifest: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&rep_std.manifest_path).unwrap()).unwrap();
+    for row in &std_manifest.rows {
+        let rdir = out_std.join(&row.artifact_dir);
+        assert!(rdir.join("result.json").is_file());
+        assert!(rdir.join("predictions.csv").is_file());
+        assert!(!rdir.join("per_gen.csv").exists());
+        assert!(!rdir.join("model.json").exists());
+    }
+    let std_csv = fs::read_to_string(rep_std.results_csv_path.as_ref().unwrap()).unwrap();
+    let std_test_rmse_0: f64 = std_csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(14)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Minimal and Standard must evolve the exact same model (bit-exact test RMSE).
+    assert_eq!(min_test_rmse_0.to_bits(), std_test_rmse_0.to_bits());
+
+    // Resuming Standard skips all runs.
+    let rep_std_resume = run_campaign_with_options(&cfg_std, &opts).expect("standard resume");
+    assert_eq!(rep_std_resume.skipped_existing, 2);
+
+    // 3. Full profile with per_gen_stride = 5, n_iter = 12, and flat (unsharded) runs/{run_id}/.
+    let out_full = tmp.path().join("out_full_stride");
+    let cfg_full = make_campaign(
+        out_full.clone(),
+        12,
+        OutputConfig {
+            profile: OutputProfile::Full,
+            per_gen_stride: Some(5),
+            shard_by_dataset: Some(false),
+            ..OutputConfig::default()
+        },
+    );
+    let rep_full = run_campaign_with_options(&cfg_full, &opts).expect("full strided run");
+    assert_eq!(rep_full.completed, 2);
+    let full_manifest: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&rep_full.manifest_path).unwrap()).unwrap();
+    for row in &full_manifest.rows {
+        assert_eq!(row.artifact_dir, format!("runs/{}", row.run_id));
+        let rdir = out_full.join(&row.artifact_dir);
+        assert!(rdir.join("result.json").is_file());
+        assert!(rdir.join("predictions.csv").is_file());
+        assert!(rdir.join("model.json").is_file());
+
+        let pg_text = fs::read_to_string(rdir.join("per_gen.csv")).unwrap();
+        let gens: Vec<usize> = pg_text
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').next().unwrap().parse::<usize>().unwrap())
+            .collect();
+        assert_eq!(gens, vec![0, 5, 10, 12]);
+    }
+    let full_csv = fs::read_to_string(rep_full.results_csv_path.as_ref().unwrap()).unwrap();
+    let full_test_rmse_0: f64 = full_csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(14)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(min_test_rmse_0.to_bits(), full_test_rmse_0.to_bits());
+}
+
+#[test]
+fn multiprocess_and_threads_bit_exact_parity_regression_and_classification() {
+    let tmp = TempDir::new("mp_vs_threads_both");
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    write_synthetic_classification_datasets(&data_dir);
+
+    let opts = CampaignRunnerOptions {
+        worker_binary: Some(worker_bin()),
+    };
+
+    let verify_parity = |cfg_mp: CampaignConfig, cfg_th: CampaignConfig| {
+        let out_mp = cfg_mp.output_dir.clone();
+        let out_th = cfg_th.output_dir.clone();
+        let rep_mp = run_campaign_with_options(&cfg_mp, &opts).expect("mp run");
+        let rep_th = run_campaign_with_options(&cfg_th, &opts).expect("threads run");
+        assert_eq!(rep_mp.total_runs, rep_th.total_runs);
+        assert_eq!(rep_mp.completed, rep_mp.total_runs);
+        assert_eq!(rep_th.completed, rep_th.total_runs);
+
+        let man_mp: CampaignManifest =
+            serde_json::from_str(&fs::read_to_string(&rep_mp.manifest_path).unwrap()).unwrap();
+        let man_th: CampaignManifest =
+            serde_json::from_str(&fs::read_to_string(&rep_th.manifest_path).unwrap()).unwrap();
+        assert_eq!(man_mp.rows.len(), man_th.rows.len());
+
+        for (row_mp, row_th) in man_mp.rows.iter().zip(man_th.rows.iter()) {
+            assert_eq!(row_mp.run_id, row_th.run_id);
+            assert_eq!(row_mp.config_hash, row_th.config_hash);
+            assert_eq!(row_mp.split_hash, row_th.split_hash);
+
+            let dir_mp = out_mp.join(&row_mp.artifact_dir);
+            let dir_th = out_th.join(&row_th.artifact_dir);
+
+            assert_eq!(
+                fs::read_to_string(dir_mp.join("predictions.csv")).unwrap(),
+                fs::read_to_string(dir_th.join("predictions.csv")).unwrap(),
+                "predictions.csv parity mismatch for {}",
+                row_mp.run_id
+            );
+            assert_eq!(
+                strip_timing_col_from_per_gen(
+                    &fs::read_to_string(dir_mp.join("per_gen.csv")).unwrap()
+                ),
+                strip_timing_col_from_per_gen(
+                    &fs::read_to_string(dir_th.join("per_gen.csv")).unwrap()
+                ),
+                "per_gen.csv parity mismatch for {}",
+                row_mp.run_id
+            );
+
+            let res_mp: RunResult =
+                serde_json::from_str(&fs::read_to_string(dir_mp.join("result.json")).unwrap())
+                    .unwrap();
+            let res_th: RunResult =
+                serde_json::from_str(&fs::read_to_string(dir_th.join("result.json")).unwrap())
+                    .unwrap();
+            assert_eq!(res_mp.minority_encoding, res_th.minority_encoding);
+            assert_eq!(res_mp.metrics, res_th.metrics);
+            assert_eq!(res_mp.model_summary, res_th.model_summary);
+
+            if res_mp.model_summary.reconstruct {
+                assert_eq!(
+                    fs::read_to_string(dir_mp.join("model.json")).unwrap(),
+                    fs::read_to_string(dir_th.join("model.json")).unwrap(),
+                    "model.json parity mismatch for {}",
+                    row_mp.run_id
+                );
+            }
+        }
+    };
+
+    verify_parity(
+        build_regression_campaign(
+            &data_dir,
+            &tmp.path().join("reg_mp"),
+            ExecutionMode::Multiprocess,
+            OutputConfig::with_profile(OutputProfile::Full),
+        ),
+        build_regression_campaign(
+            &data_dir,
+            &tmp.path().join("reg_th"),
+            ExecutionMode::Threads,
+            OutputConfig::with_profile(OutputProfile::Full),
+        ),
+    );
+
+    verify_parity(
+        build_classification_campaign(
+            &data_dir,
+            &tmp.path().join("cls_mp"),
+            ExecutionMode::Multiprocess,
+            OutputConfig::with_profile(OutputProfile::Full),
+        ),
+        build_classification_campaign(
+            &data_dir,
+            &tmp.path().join("cls_th"),
+            ExecutionMode::Threads,
+            OutputConfig::with_profile(OutputProfile::Full),
+        ),
+    );
+}
+
+#[test]
+fn library_config_ingestion_single_and_campaign_from_file_and_str() {
+    let tmp = TempDir::new("config_ingestion");
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    write_synthetic_classification_datasets(&data_dir);
+
+    // 1. Minimal hand-written single-run regression JSON via `run_from_config_str`.
+    let single_out = tmp.path().join("single_reg_out");
+    let single_json = serde_json::json!({
+        "dataset": "reg_header",
+        "data_dir": data_dir,
+        "output_dir": single_out,
+        "objective": "rmse",
+        "pop_size": 10,
+        "n_iter": 4,
+        "algorithm": { "type": "slim" }
+    })
+    .to_string();
+
+    let single_out_val = run_from_config_str(&single_json).expect("run_from_config_str single");
+    match single_out_val {
+        ConfigRunOutput::Single(res) => {
+            assert_eq!(res.task, TaskKind::Regression);
+            assert_eq!(res.status, AttemptStatus::Completed);
+            let (_, test_m) = res.metrics.as_regression().expect("regression metrics");
+            assert!(test_m.rmse.is_finite());
+        }
+        ConfigRunOutput::Campaign(_) => panic!("expected Single output"),
+    }
+
+    // 2. Single-run classification JSON from file via `run_from_config_file_with_options`.
+    let cls_cfg_path = tmp.path().join("single_cls.json");
+    let mut cls_cfg = SingleRunConfig::classification_template(
+        "ds_header",
+        &data_dir,
+        tmp.path().join("single_cls_out"),
+    );
+    cls_cfg.pop_size = 10;
+    cls_cfg.n_iter = 4;
+    cls_cfg.save_to_file(&cls_cfg_path).unwrap();
+
+    let cls_out =
+        run_from_config_file_with_options(&cls_cfg_path, &CampaignRunnerOptions::default())
+            .expect("run_from_config_file_with_options single");
+    assert!(matches!(
+        cls_out,
+        ConfigRunOutput::Single(res) if res.task == TaskKind::BinaryClassification && res.status == AttemptStatus::Completed
+    ));
+
+    // 3. Campaign JSON via `run_from_config_file_with_options` (multiprocess) and `run_from_config_str_with_options`.
+    let camp_cfg_path = tmp.path().join("camp_reg.json");
+    let mut camp = CampaignConfig::regression_sweep_template(
+        &data_dir,
+        tmp.path().join("camp_file_out"),
+    );
+    camp.defaults.pop_size = 8;
+    camp.defaults.n_iter = 3;
+    camp.execution.workers = 2;
+    for exp in &mut camp.experiments {
+        exp.datasets = vec!["reg_header".into()];
+        exp.split_seeds = vec![42];
+    }
+    camp.save_to_file(&camp_cfg_path).unwrap();
+
+    let opts = CampaignRunnerOptions {
+        worker_binary: Some(worker_bin()),
+    };
+    let camp_file_out =
+        run_from_config_file_with_options(&camp_cfg_path, &opts).expect("campaign from file");
+    match camp_file_out {
+        ConfigRunOutput::Campaign(rep) => {
+            assert_eq!(rep.total_runs, 4);
+            assert_eq!(rep.completed, 4);
+            assert!(rep.results_csv_path.as_ref().unwrap().is_file());
+        }
+        ConfigRunOutput::Single(_) => panic!("expected Campaign output"),
+    }
+
+    camp.output_dir = tmp.path().join("camp_str_out");
+    camp.execution.mode = ExecutionMode::Threads;
+    let camp_json = serde_json::to_string(&camp).unwrap();
+    let camp_str_out =
+        run_from_config_str_with_options(&camp_json, &opts).expect("campaign from str");
+    assert!(matches!(
+        camp_str_out,
+        ConfigRunOutput::Campaign(rep) if rep.total_runs == 4 && rep.completed == 4
+    ));
+}
+
+#[test]
+fn resumability_mismatch_corrupt_result_and_stale_manifest_overlay() {
+    let tmp = TempDir::new("resume_mismatch_overlay");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    write_synthetic_classification_datasets(&data_dir);
+
+    let make_cfg = |n_iter: usize| CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "resume_exec_test".into(),
+        description: "Resume, n_iter mismatch, config_hash tamper, corrupt result.json".into(),
+        task: TaskKind::BinaryClassification,
+        data_dir: data_dir.clone(),
+        output_dir: out_dir.clone(),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::classification_default(),
+        execution: ExecutionConfig {
+            mode: ExecutionMode::Multiprocess,
+            workers: 2,
+            worker_timeout_secs: Some(60),
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults: EvolutionaryDefaults {
+            pop_size: 10,
+            n_iter,
+            tournament_size: 3,
+            ..EvolutionaryDefaults::default()
+        },
+        output: OutputConfig::with_profile(OutputProfile::Full),
+        experiments: vec![ExperimentGridSpec {
+            datasets: vec!["ds_header".into()],
+            slim_variants: vec![SlimVersion::PlusSig2],
+            objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
+            sigmas: vec![1.0],
+            max_depths: vec![Some(12)],
+            init_depths: vec![6],
+            split_seeds: vec![42, 43],
+            ..empty_grid("EX1", MethodKind::Slim)
+        }],
+    };
+    let opts = CampaignRunnerOptions {
+        worker_binary: Some(worker_bin()),
+    };
+
+    // 1. Initial run completes 2 runs.
+    let cfg_5 = make_cfg(5);
+    let rep1 = run_campaign_with_options(&cfg_5, &opts).expect("initial run");
+    assert_eq!(rep1.completed, 2);
+    assert_eq!(rep1.skipped_existing, 0);
+
+    // 2. Resume with identical config skips both runs.
+    let rep2 = run_campaign_with_options(&cfg_5, &opts).expect("clean resume");
+    assert_eq!(rep2.completed, 2);
+    assert_eq!(rep2.skipped_existing, 2);
+    assert_eq!(read_attempt_records(&rep2.attempts_path).len(), 2);
+
+    let man: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&rep2.manifest_path).unwrap()).unwrap();
+    let run0_res = out_dir.join(&man.rows[0].artifact_dir).join("result.json");
+    let run1_res = out_dir.join(&man.rows[1].artifact_dir).join("result.json");
+    let orig_run0_bytes = fs::read_to_string(&run0_res).unwrap();
+
+    // 3. Resume with n_iter = 10 -> ConfigurationMismatch on both without overwriting!
+    let cfg_10 = make_cfg(10);
+    let rep3 = run_campaign_with_options(&cfg_10, &opts).expect("n_iter mismatch");
+    assert_eq!(rep3.configuration_mismatch, 2);
+    assert_eq!(rep3.completed, 0);
+    assert_eq!(fs::read_to_string(&run0_res).unwrap(), orig_run0_bytes);
+
+    // 4. Corrupt result.json on run 1 and resume with n_iter = 5:
+    //    run 0 skips cleanly; run 1 is flagged ConfigurationMismatch and corrupt bytes preserved!
+    let corrupt_payload = "{ not valid json !!!";
+    fs::write(&run1_res, corrupt_payload).unwrap();
+    let rep4 = run_campaign_with_options(&cfg_5, &opts).expect("corrupt resume");
+    assert_eq!(rep4.completed, 1);
+    assert_eq!(rep4.skipped_existing, 1);
+    assert_eq!(rep4.configuration_mismatch, 1);
+    assert_eq!(fs::read_to_string(&run1_res).unwrap(), corrupt_payload);
+
+    // 5. Simulate stale SUBMITTED manifest overlaid by attempts.jsonl in load_campaign_status.
+    let out_ov = tmp.path().join("out_overlay");
+    let mut cfg_ov = make_cfg(3);
+    cfg_ov.output_dir = out_ov.clone();
+    cfg_ov.execution.mode = ExecutionMode::Threads;
+    cfg_ov.execution.worker_timeout_secs = None;
+    let rep_ov = run_campaign_with_options(&cfg_ov, &CampaignRunnerOptions::default()).unwrap();
+    assert_eq!(rep_ov.completed, 2);
+
+    let mut stale: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&rep_ov.manifest_path).unwrap()).unwrap();
+    for row in &mut stale.rows {
+        row.status = AttemptStatus::Submitted;
+        row.latest_attempt = 0;
+    }
+    fs::write(
+        &rep_ov.manifest_path,
+        serde_json::to_string_pretty(&stale).unwrap(),
+    )
+    .unwrap();
+
+    let status = load_campaign_status(&out_ov).expect("load_campaign_status");
+    assert_eq!(status.total_runs, 2);
+    assert_eq!(status.total_attempts, 2);
+    assert_eq!(status.status_counts.get("COMPLETED").copied(), Some(2));
+    assert_eq!(status.status_counts.get("SUBMITTED").copied(), None);
+}
+
+#[test]
+fn split_validation_and_worker_recursion_guard() {
+    let tmp = TempDir::new("split_and_guard");
+    let splits_dir = tmp.path().join("splits");
+    let mut y = vec![0.0; 30];
+    y.extend(std::iter::repeat(1.0).take(10));
+
+    // Stratified split checks.
+    let split_30 =
+        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.3, 42, SplitStrategy::Stratified)
+            .expect("create 0.3 stratified split");
+    assert_eq!(split_30.test_indices.len(), 12);
+    assert_eq!(
+        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.3, 42, SplitStrategy::Stratified)
+            .unwrap(),
+        split_30
+    );
+    let err_mismatch =
+        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.5, 42, SplitStrategy::Stratified)
+            .unwrap_err();
+    assert!(matches!(
+        err_mismatch,
+        SlimError::InvalidInput(ref msg) if msg.contains("test_fraction")
+    ));
+    assert!(matches!(
+        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.0, 42, SplitStrategy::Stratified),
+        Err(SlimError::InvalidInput(_))
+    ));
+
+    // Random split checks (same dataset + seed does NOT collide with stratified file!).
+    let y_reg: Vec<f64> = (0..40).map(|i| (i as f64) * 0.75 - 5.0).collect();
+    let rand_30 =
+        prepare_or_load_split(&splits_dir, "ds_frac", &y_reg, 0.3, 42, SplitStrategy::Random)
+            .expect("create 0.3 random split");
+    assert_eq!(rand_30.test_indices.len(), 12);
+    assert!(prepare_or_load_split(&splits_dir, "ds_frac", &y_reg, 0.5, 42, SplitStrategy::Random)
+        .is_err());
+
+    // Recursion guard & non-slim_campaign binary resolution.
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    let cfg = CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "guard_test".into(),
+        description: "Verify recursion guard and binary resolution".into(),
+        task: TaskKind::Regression,
+        data_dir: data_dir.clone(),
+        output_dir: tmp.path().join("out_guard"),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::default(),
+        execution: ExecutionConfig {
+            mode: ExecutionMode::Multiprocess,
+            workers: 1,
+            worker_timeout_secs: Some(30),
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults: EvolutionaryDefaults {
+            pop_size: 8,
+            n_iter: 2,
+            tournament_size: 3,
+            ..EvolutionaryDefaults::default()
+        },
+        output: OutputConfig::with_profile(OutputProfile::Minimal),
+        experiments: vec![ExperimentGridSpec {
+            datasets: vec!["reg_header".into()],
+            slim_variants: vec![SlimVersion::PlusSig2],
+            objectives: vec![ObjectiveKind::Rmse],
+            split_seeds: vec![42],
+            ..empty_grid("G1", MethodKind::Slim)
+        }],
+    };
+
+    match run_campaign(&cfg) {
+        Ok(rep) => {
+            assert_eq!(rep.total_runs, 1);
+            assert_eq!(rep.completed, 1);
+        }
+        Err(SlimError::InvalidConfig(ref msg)) if msg.contains("slim_campaign") => {}
+        Err(other) => panic!("unexpected error from run_campaign: {other:?}"),
+    }
+
+    let mut rec_cfg = cfg;
+    rec_cfg.output_dir = tmp.path().join("out_rec");
+    let cfg_path = tmp.path().join("guard.json");
+    rec_cfg.save_to_file(&cfg_path).unwrap();
+    let rec_out = Command::new(worker_bin())
+        .args(["run", "--config", cfg_path.to_str().unwrap()])
+        .env("SLIM_CAMPAIGN_IN_WORKER", "1")
+        .output()
+        .expect("run slim_campaign with recursion env");
+    assert!(!rec_out.status.success());
+    assert!(String::from_utf8_lossy(&rec_out.stderr).contains("SLIM_CAMPAIGN_IN_WORKER"));
+}
+
+#[test]
+fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
+    let tmp = TempDir::new("cli_smoke");
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    write_synthetic_classification_datasets(&data_dir);
+
+    let bin = worker_bin();
+
+    // 1. --help succeeds and lists subcommands.
+    let help_out = Command::new(&bin).arg("--help").output().expect("--help");
+    assert!(help_out.status.success());
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_stdout.contains("init-config"));
+    assert!(help_stdout.contains("inspect-config"));
+    assert!(help_stdout.contains("run-single"));
+
+    // 2. init-config --template regression + inspect-config + `run` (auto-detecting single run!).
+    let reg_single_path = tmp.path().join("reg_single.json");
+    let reg_single_out = tmp.path().join("reg_single_out");
+    let init_reg = Command::new(&bin)
+        .args([
+            "init-config",
+            "--template",
+            "regression",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--out-dir",
+            reg_single_out.to_str().unwrap(),
+            "--config",
+            reg_single_path.to_str().unwrap(),
+            "--dataset",
+            "reg_header",
+            "--output-profile",
+            "standard",
+        ])
+        .output()
+        .expect("init-config regression");
+    assert!(
+        init_reg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_reg.stderr)
+    );
+
+    let mut reg_cfg = SingleRunConfig::from_file(&reg_single_path).unwrap();
+    reg_cfg.pop_size = 10;
+    reg_cfg.n_iter = 3;
+    reg_cfg.save_to_file(&reg_single_path).unwrap();
+
+    let inspect_reg = Command::new(&bin)
+        .args(["inspect-config", "--config", reg_single_path.to_str().unwrap()])
+        .output()
+        .expect("inspect-config regression");
+    assert!(inspect_reg.status.success());
+    let inspect_reg_out = String::from_utf8_lossy(&inspect_reg.stdout);
+    assert!(inspect_reg_out.contains("type: single_run"));
+    assert!(inspect_reg_out.contains("task: regression"));
+    assert!(inspect_reg_out.contains("dataset: reg_header"));
+
+    let run_reg = Command::new(&bin)
+        .args(["run", "--config", reg_single_path.to_str().unwrap()])
+        .output()
+        .expect("run single via auto-detect");
+    assert!(
+        run_reg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_reg.stderr)
+    );
+    let run_reg_stdout = String::from_utf8_lossy(&run_reg.stdout);
+    assert!(run_reg_stdout.contains("task=regression"));
+    assert!(run_reg_stdout.contains("status=COMPLETED"));
+
+    let reg_run_id = reg_cfg.to_run_key().unwrap().run_id().unwrap();
+    let reg_run_dir = reg_single_out
+        .join("runs")
+        .join("reg_header")
+        .join(&reg_run_id);
+    assert!(reg_run_dir.join("result.json").is_file());
+    assert!(reg_run_dir.join("predictions.csv").is_file());
+    assert!(!reg_run_dir.join("model.json").exists());
+
+    // 3. init-config --template classification + run-single with --output-profile full.
+    let cls_single_path = tmp.path().join("cls_single.json");
+    let cls_single_out = tmp.path().join("cls_single_out");
+    let init_cls = Command::new(&bin)
+        .args([
+            "init-config",
+            "--template",
+            "classification",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--out-dir",
+            cls_single_out.to_str().unwrap(),
+            "--config",
+            cls_single_path.to_str().unwrap(),
+            "--dataset",
+            "ds_header",
+            "--split-seed",
+            "42",
+        ])
+        .output()
+        .expect("init-config classification");
+    assert!(init_cls.status.success());
+
+    let mut cls_cfg = SingleRunConfig::from_file(&cls_single_path).unwrap();
+    cls_cfg.pop_size = 10;
+    cls_cfg.n_iter = 3;
+    cls_cfg.save_to_file(&cls_single_path).unwrap();
+
+    let run_cls = Command::new(&bin)
+        .args([
+            "run-single",
+            "--config",
+            cls_single_path.to_str().unwrap(),
+            "--output-profile",
+            "full",
+        ])
+        .output()
+        .expect("run-single classification");
+    assert!(
+        run_cls.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_cls.stderr)
+    );
+    let run_cls_stdout = String::from_utf8_lossy(&run_cls.stdout);
+    assert!(run_cls_stdout.contains("task=binary_classification"));
+    assert!(run_cls_stdout.contains("status=COMPLETED"));
+
+    let cls_run_id = cls_cfg.to_run_key().unwrap().run_id().unwrap();
+    let cls_run_dir = cls_single_out
+        .join("runs")
+        .join("ds_header")
+        .join(&cls_run_id);
+    assert!(cls_run_dir.join("result.json").is_file());
+    assert!(cls_run_dir.join("predictions.csv").is_file());
+    assert!(cls_run_dir.join("per_gen.csv").is_file());
+    assert!(cls_run_dir.join("model.json").is_file());
+
+    // 4. init-config --template regression-sweep & classification-sweep + inspect + run + status.
+    let reg_sweep_path = tmp.path().join("reg_sweep.json");
+    let reg_sweep_out = tmp.path().join("reg_sweep_out");
+    let init_rsweep = Command::new(&bin)
+        .args([
+            "init-config",
+            "--template",
+            "regression-sweep",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--out-dir",
+            reg_sweep_out.to_str().unwrap(),
+            "--config",
+            reg_sweep_path.to_str().unwrap(),
+            "--dataset",
+            "reg_header",
+            "--split-seed",
+            "42",
+            "--workers",
+            "2",
+            "--mode",
+            "multiprocess",
+            "--output-profile",
+            "minimal",
+        ])
+        .output()
+        .expect("init-config regression-sweep");
+    assert!(
+        init_rsweep.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_rsweep.stderr)
+    );
+
+    let mut sweep_cfg = CampaignConfig::from_file(&reg_sweep_path).unwrap();
+    sweep_cfg.defaults.pop_size = 8;
+    sweep_cfg.defaults.n_iter = 3;
+    sweep_cfg.save_to_file(&reg_sweep_path).unwrap();
+
+    let inspect_sweep = Command::new(&bin)
+        .args(["inspect-config", "--config", reg_sweep_path.to_str().unwrap()])
+        .output()
+        .expect("inspect-config sweep");
+    assert!(inspect_sweep.status.success());
+    let inspect_sweep_out = String::from_utf8_lossy(&inspect_sweep.stdout);
+    assert!(inspect_sweep_out.contains("type: campaign"));
+    assert!(inspect_sweep_out.contains("task: regression"));
+    assert!(inspect_sweep_out.contains("unique=4"));
+
+    let run_sweep = Command::new(&bin)
+        .args(["run", "--config", reg_sweep_path.to_str().unwrap()])
+        .output()
+        .expect("cli run sweep");
+    assert!(
+        run_sweep.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_sweep.stderr)
+    );
+    let run_sweep_out = String::from_utf8_lossy(&run_sweep.stdout);
+    assert!(run_sweep_out.contains("completed=4"));
+    assert!(run_sweep_out.contains("results_csv:"));
+    assert!(reg_sweep_out.join("results.csv").is_file());
+    assert!(!reg_sweep_out.join("runs").exists());
+
+    let status_out = Command::new(&bin)
+        .args(["status", "--out-dir", reg_sweep_out.to_str().unwrap()])
+        .output()
+        .expect("cli status");
+    assert!(status_out.status.success());
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_stdout.contains("campaign_name: regression_sweep"));
+    assert!(status_stdout.contains("total_runs: 4, total_attempts: 4"));
+    assert!(status_stdout.contains("COMPLETED: 4"));
+
+    // 5. init-config --template classification-sweep also validates cleanly.
+    let cls_sweep_path = tmp.path().join("cls_sweep.json");
+    let init_csweep = Command::new(&bin)
+        .args([
+            "init-config",
+            "--template",
+            "classification-sweep",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.path().join("cls_sweep_out").to_str().unwrap(),
+            "--config",
+            cls_sweep_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("init-config classification-sweep");
+    assert!(init_csweep.status.success());
+
+    // 6. inspect-config rejects single-run config missing both data_dir and dataset_path.
+    let unresolvable_path = tmp.path().join("no_data_dir.json");
+    let mut bad_cfg = SingleRunConfig::regression_template(
+        "reg_header",
+        tmp.path(),
+        tmp.path().join("bad_out"),
+    );
+    bad_cfg.data_dir = None;
+    bad_cfg.dataset_path = None;
+    bad_cfg.algorithm = AlgorithmConfig::gp_default();
+    bad_cfg.save_to_file(&unresolvable_path).unwrap();
+
+    let inspect_bad = Command::new(&bin)
+        .args([
+            "inspect-config",
+            "--config",
+            unresolvable_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("inspect-config unresolvable");
+    assert!(!inspect_bad.status.success());
+    let stderr = String::from_utf8_lossy(&inspect_bad.stderr);
+    assert!(stderr.contains("dataset_path") || stderr.contains("data_dir"));
+
+    // 7. Unknown subcommand returns non-zero.
+    let bad_cmd = Command::new(&bin).arg("nonexistent").output().expect("bad cmd");
+    assert!(!bad_cmd.status.success());
+}

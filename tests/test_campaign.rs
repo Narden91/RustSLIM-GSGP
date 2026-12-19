@@ -985,6 +985,28 @@ fn library_config_ingestion_single_and_campaign_from_file_and_str() {
         ConfigRunOutput::Single(res) if res.task == TaskKind::BinaryClassification && res.status == AttemptStatus::Completed
     ));
 
+    // A random split whose test rows are all class 0 is rejected at setup, not after evolution.
+    // ds_header rows 0..10 are class 1, so pick a seed whose test indices are all >= 10.
+    let single_class_seed = (0..1000u64)
+        .find(|&s| {
+            slim_gsgp::classification::random_train_test_split("ds_header", 40, 0.1, s)
+                .unwrap()
+                .test_indices
+                .iter()
+                .all(|&i| i >= 10)
+        })
+        .expect("some seed gives a single-class test split");
+    let mut bad_cls = SingleRunConfig::classification_template(
+        "ds_header",
+        &data_dir,
+        tmp.path().join("single_cls_bad_out"),
+    );
+    bad_cls.split_strategy = Some(SplitStrategy::Random);
+    bad_cls.test_fraction = 0.1;
+    bad_cls.split_seed = single_class_seed;
+    let err = run_from_config_str(&serde_json::to_string(&bad_cls).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("y_test must contain at least one sample of each"), "{err}");
+
     // 3. Campaign JSON via `run_from_config_file_with_options` (multiprocess) and `run_from_config_str_with_options`.
     let camp_cfg_path = tmp.path().join("camp_reg.json");
     let mut camp =
@@ -1094,6 +1116,15 @@ fn resumability_mismatch_corrupt_result_and_stale_manifest_overlay() {
     assert_eq!(rep3.configuration_mismatch, 2);
     assert_eq!(rep3.completed, 0);
     assert_eq!(fs::read_to_string(&run0_res).unwrap(), orig_run0_bytes);
+    // Mismatch rows keep the on-disk hashes and metrics; repeating the resume adds no ledger lines.
+    let man3: CampaignManifest =
+        serde_json::from_str(&fs::read_to_string(&rep3.manifest_path).unwrap()).unwrap();
+    assert_eq!(man3.rows[0].config_hash, man.rows[0].config_hash);
+    assert!(man3.rows.iter().all(|r| r.summary.is_some()));
+    let n_ledger = read_attempt_records(&rep3.attempts_path).len();
+    let rep3b = run_campaign_with_options(&cfg_10, &opts).expect("repeated mismatch");
+    assert_eq!(rep3b.configuration_mismatch, 2);
+    assert_eq!(read_attempt_records(&rep3b.attempts_path).len(), n_ledger);
 
     // 4. Corrupt result.json on run 1 and resume with n_iter = 5:
     //    run 0 skips cleanly; run 1 is flagged ConfigurationMismatch and corrupt bytes preserved!
@@ -1113,6 +1144,26 @@ fn resumability_mismatch_corrupt_result_and_stale_manifest_overlay() {
     cfg_ov.execution.worker_timeout_secs = None;
     let rep_ov = run_campaign_with_options(&cfg_ov, &CampaignRunnerOptions::default()).unwrap();
     assert_eq!(rep_ov.completed, 2);
+
+    // Minimal profile (no result.json): a mismatch must stay refused on every later resume,
+    // and reverting the config must skip the old completed runs instead of re-running them.
+    let mut cfg_min = make_cfg(3);
+    cfg_min.output_dir = tmp.path().join("out_minimal");
+    cfg_min.execution.mode = ExecutionMode::Threads;
+    cfg_min.execution.worker_timeout_secs = None;
+    cfg_min.output = OutputConfig::with_profile(OutputProfile::Minimal);
+    let mut cfg_min_changed = cfg_min.clone();
+    cfg_min_changed.defaults.n_iter = 4;
+    let threads = CampaignRunnerOptions::default();
+    assert_eq!(run_campaign_with_options(&cfg_min, &threads).unwrap().completed, 2);
+    for _ in 0..2 {
+        let rep = run_campaign_with_options(&cfg_min_changed, &threads).unwrap();
+        assert_eq!((rep.configuration_mismatch, rep.completed), (2, 0));
+    }
+    let rep_back = run_campaign_with_options(&cfg_min, &threads).unwrap();
+    assert_eq!((rep_back.completed, rep_back.skipped_existing), (2, 2));
+    let status_back = load_campaign_status(&cfg_min.output_dir).unwrap();
+    assert_eq!(status_back.status_counts.get("COMPLETED").copied(), Some(2));
 
     let mut stale: CampaignManifest =
         serde_json::from_str(&fs::read_to_string(&rep_ov.manifest_path).unwrap()).unwrap();
@@ -1639,6 +1690,17 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
     assert_eq!(e2_primary.len(), 1);
     assert_eq!(e2_primary[0].key.variant, Some(SlimVersion::MulSig2));
 
+    // primary_experiment_only without an experiment filter would silently select everything.
+    for datasets in [vec![], vec!["reg_header".to_string()]] {
+        assert!(cfg
+            .expand_runs_filtered(&slim_gsgp::RunFilter {
+                experiments: vec![],
+                datasets,
+                primary_experiment_only: true,
+            })
+            .is_err());
+    }
+
     // Unknown experiment or dataset fails loudly.
     assert!(cfg
         .expand_runs_filtered(&slim_gsgp::RunFilter {
@@ -1699,4 +1761,35 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
         serde_json::from_slice(&fs::read(out_e2.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(m1.rows[0].split_hash, m2.rows[0].split_hash);
     assert_ne!(m1.rows[0].run_id, m2.rows[0].run_id);
+
+    // Two slices run into the SAME output dir: the second merges into the manifest of the first.
+    let out_both = tmp.path().join("out_both");
+    for exp in ["E1", "E2"] {
+        let out = Command::new(&bin)
+            .args([
+                "run",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--experiment",
+                exp,
+                "--dataset",
+                "reg_header",
+                "--primary-experiment-only",
+                "--out-dir",
+                out_both.to_str().unwrap(),
+                "--workers",
+                "1",
+            ])
+            .output()
+            .expect("cli slice into shared dir");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let merged: CampaignManifest =
+        serde_json::from_slice(&fs::read(out_both.join("manifest.json")).unwrap()).unwrap();
+    let mut ids: Vec<&str> = merged.rows.iter().map(|r| r.run_id.as_str()).collect();
+    ids.sort_unstable();
+    let mut want = vec![m1.rows[0].run_id.as_str(), m2.rows[0].run_id.as_str()];
+    want.sort_unstable();
+    assert_eq!(ids, want);
+    assert!(merged.rows.iter().all(|r| r.status == AttemptStatus::Completed));
 }

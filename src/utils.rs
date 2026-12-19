@@ -237,6 +237,12 @@ pub(crate) fn validate_fitness_direction(metric: &FitnessMetric, minimization: b
         FitnessMetric::Builtin(FitnessKind::R2) if minimization => Err(SlimError::InvalidConfig(
             "R2 is a maximization metric; set minimization = false".into(),
         )),
+        FitnessMetric::Builtin(
+            kind @ (FitnessKind::Rmse | FitnessKind::Mse | FitnessKind::Mae | FitnessKind::MaeInt),
+        ) if !minimization => Err(SlimError::InvalidConfig(format!(
+            "{} is a minimization metric; set minimization = true",
+            kind.name()
+        ))),
         FitnessMetric::SigmoidRmse { sigma } | FitnessMetric::BalancedSigmoidRmse { sigma } => {
             if !sigma.is_finite() || *sigma <= 0.0 {
                 return Err(SlimError::InvalidConfig(format!(
@@ -423,9 +429,10 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
                 "n_elites must be at least 1 when elitism is enabled".into(),
             ));
         }
-        if v.n_elites > v.pop_size {
+        // n_elites == pop_size leaves no offspring slots, so evolution would never move.
+        if v.n_elites >= v.pop_size {
             return Err(SlimError::InvalidConfig(format!(
-                "n_elites ({}) cannot exceed pop_size ({})",
+                "n_elites ({}) must be smaller than pop_size ({})",
                 v.n_elites, v.pop_size
             )));
         }

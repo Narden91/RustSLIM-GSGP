@@ -36,7 +36,7 @@ use crate::run_config::{
 use crate::types::{Dataset, Matrix, Result, SlimError, SlimVersion};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as _};
@@ -1153,21 +1153,106 @@ fn verify_split_integrity(
     Ok(())
 }
 
-fn validate_safe_dataset_filename(dataset: &str) -> Result<()> {
-    if dataset.is_empty()
-        || dataset.trim() != dataset
-        || dataset == "."
-        || dataset == ".."
-        || dataset.contains("..")
-        || dataset.chars().any(|c| {
-            matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-        })
-    {
-        return Err(SlimError::InvalidConfig(format!(
-            "dataset name '{dataset}' is not safe for split filenames"
-        )));
+/// Per-run fields shared by every ledger record the coordinator writes itself.
+struct CoordinatorRecordContext<'a> {
+    run_id: &'a str,
+    coord_env: &'a EnvironmentInfo,
+    artifact_dir: &'a str,
+    summary_path: &'a str,
+    per_gen_log_path: &'a str,
+}
+
+/// Queues a ConfigurationMismatch ledger record at `attempt` and returns the attempt number the
+/// manifest row should show. A mismatch identical to the run's latest ledger record is not
+/// appended again, so repeated resumes with the same mismatching config do not grow the ledger.
+fn push_mismatch_record(
+    out: &mut Vec<AttemptRecord>,
+    latest: Option<&AttemptRecord>,
+    ctx: &CoordinatorRecordContext<'_>,
+    attempt: u32,
+    reason: String,
+) -> u32 {
+    if let Some(prev) = latest {
+        if prev.status == AttemptStatus::ConfigurationMismatch
+            && prev.failure_reason.as_deref() == Some(reason.as_str())
+        {
+            return prev.attempt;
+        }
     }
-    Ok(())
+    out.push(coordinator_record(
+        ctx,
+        attempt,
+        AttemptStatus::ConfigurationMismatch,
+        Some(reason),
+        None,
+    ));
+    attempt
+}
+
+/// Returns the attempt number a skipped completed run should show. When the run's latest
+/// ledger record is a ConfigurationMismatch (the settings were changed and then restored), a
+/// COMPLETED record is queued after it, so status reports stop showing the mismatch.
+fn confirm_completed_after_mismatch(
+    out: &mut Vec<AttemptRecord>,
+    latest: Option<&AttemptRecord>,
+    ctx: &CoordinatorRecordContext<'_>,
+    high_attempt: u32,
+    summary: Option<SummaryMetricsRow>,
+) -> u32 {
+    match latest {
+        Some(prev) if prev.status == AttemptStatus::ConfigurationMismatch => {
+            let attempt = high_attempt.max(prev.attempt).saturating_add(1);
+            out.push(coordinator_record(
+                ctx,
+                attempt,
+                AttemptStatus::Completed,
+                None,
+                summary,
+            ));
+            attempt
+        }
+        _ => high_attempt,
+    }
+}
+
+fn coordinator_record(
+    ctx: &CoordinatorRecordContext<'_>,
+    attempt: u32,
+    status: AttemptStatus,
+    failure_reason: Option<String>,
+    summary: Option<SummaryMetricsRow>,
+) -> AttemptRecord {
+    let now = now_unix_ms();
+    AttemptRecord {
+        run_id: ctx.run_id.to_string(),
+        attempt,
+        worker_id: "coordinator".to_string(),
+        pid: Some(ctx.coord_env.pid),
+        scheduler_job_id: ctx.coord_env.scheduler_job_id.clone(),
+        scheduler_task_id: ctx.coord_env.scheduler_task_id.clone(),
+        host: ctx.coord_env.host.clone(),
+        cpu_model: ctx.coord_env.cpu_model.clone(),
+        started_unix_ms: now,
+        ended_unix_ms: now,
+        wall_secs: 0.0,
+        status,
+        exit_code: None,
+        failure_reason,
+        last_completed_generation: None,
+        artifact_dir: ctx.artifact_dir.to_string(),
+        summary_path: ctx.summary_path.to_string(),
+        per_gen_log_path: ctx.per_gen_log_path.to_string(),
+        summary,
+    }
+}
+
+fn validate_safe_dataset_filename(dataset: &str) -> Result<()> {
+    match crate::fs_io::unsafe_filename_reason(dataset) {
+        Some(reason) => Err(SlimError::InvalidConfig(format!(
+            "dataset name '{dataset}' is not safe for split filenames: {reason}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Loads a cached train/test split JSON from `splits_dir` if present and valid, or generates and
@@ -1651,6 +1736,10 @@ fn execute_single_run_inner(
     let y_train_raw: Vec<f64> = split.train_indices.iter().map(|&i| prepared_y[i]).collect();
     let x_test_raw = raw_ds.x.select_rows(&split.test_indices)?;
     let y_test_raw: Vec<f64> = split.test_indices.iter().map(|&i| prepared_y[i]).collect();
+    // ROC-AUC needs both classes in y_test; fail here instead of after the whole evolution.
+    if effective_config.task == TaskKind::BinaryClassification {
+        crate::utils::validate_binary_labels("y_test", &y_test_raw, true)?;
+    }
 
     let (x_train_proc, x_test_proc) = if effective_config.preprocessing.scale_features {
         let scaler = StandardScaler::fit(&x_train_raw)?;
@@ -3319,7 +3408,15 @@ pub fn run_campaign_filtered(
     let campaign_start = Instant::now();
     config.validate()?;
     let resolved_output = config.output.resolved()?;
-    let (specs, summary) = config.expand_runs_filtered(filter)?;
+    let (specs, slice_summary) = config.expand_runs_filtered(filter)?;
+    // A filtered run is one slice of the campaign: the experiment map, the manifest summary and
+    // the manifest rows of other slices must still describe the whole campaign.
+    let is_slice = !filter.is_empty();
+    let (all_specs, summary) = if is_slice {
+        config.expand_runs()?
+    } else {
+        (Vec::new(), slice_summary)
+    };
 
     fs::create_dir_all(&config.output_dir)?;
     let splits_dir = config
@@ -3403,7 +3500,7 @@ pub fn run_campaign_filtered(
     let coord_env = EnvironmentInfo::collect(config.execution.workers);
     let mut manifest_rows = Vec::with_capacity(specs.len());
     let mut pending_jobs = VecDeque::new();
-    let mut mismatch_records = Vec::new();
+    let mut coordinator_records = Vec::new();
     let mut skipped_existing = 0usize;
 
     for (manifest_index, spec) in specs.iter().enumerate() {
@@ -3460,6 +3557,16 @@ pub fn run_campaign_filtered(
         let mut queue_run = true;
         let mut next_attempt = prev_attempt.saturating_add(1);
         let mut row_summary: Option<SummaryMetricsRow> = None;
+        // On a mismatch the row keeps the (config, execution, split) hashes of the results on
+        // disk, so the next resume still detects the mismatch instead of re-running.
+        let mut row_on_disk: Option<(String, String, String)> = None;
+        let record_ctx = CoordinatorRecordContext {
+            run_id: &spec.run_id,
+            coord_env: &coord_env,
+            artifact_dir: &rel_artifact_dir,
+            summary_path: &rel_summary_path,
+            per_gen_log_path: &rel_per_gen_path,
+        };
 
         if config.execution.resume {
             if resolved_output.save_result_json && result_path.is_file() {
@@ -3473,23 +3580,20 @@ pub fn run_campaign_filtered(
                         {
                             queue_run = false;
                             initial_status = AttemptStatus::ConfigurationMismatch;
-                            latest_attempt = high_attempt.saturating_add(1);
-                            let now = now_unix_ms();
-                            mismatch_records.push(AttemptRecord {
-                                run_id: spec.run_id.clone(),
-                                attempt: latest_attempt,
-                                worker_id: "coordinator".to_string(),
-                                pid: Some(coord_env.pid),
-                                scheduler_job_id: coord_env.scheduler_job_id.clone(),
-                                scheduler_task_id: coord_env.scheduler_task_id.clone(),
-                                host: coord_env.host.clone(),
-                                cpu_model: coord_env.cpu_model.clone(),
-                                started_unix_ms: now,
-                                ended_unix_ms: now,
-                                wall_secs: 0.0,
-                                status: AttemptStatus::ConfigurationMismatch,
-                                exit_code: None,
-                                failure_reason: Some(format!(
+                            row_on_disk = Some((
+                                existing.config_hash.clone(),
+                                existing.execution_params_hash.clone(),
+                                existing.split_hash.clone(),
+                            ));
+                            if existing.status == AttemptStatus::Completed {
+                                row_summary = Some(SummaryMetricsRow::from_run_result(&existing));
+                            }
+                            latest_attempt = push_mismatch_record(
+                                &mut coordinator_records,
+                                latest_attempt_by_run.get(spec.run_id.as_str()).copied(),
+                                &record_ctx,
+                                high_attempt.saturating_add(1),
+                                format!(
                                     "existing result.json mismatch: task (disk={}, expected={}), \
                                      config_hash (disk={}, expected={}), \
                                      split_hash (disk={}, expected={}), \
@@ -3502,13 +3606,8 @@ pub fn run_campaign_filtered(
                                     split_hash,
                                     existing.execution_params_hash,
                                     expected_exec_hash
-                                )),
-                                last_completed_generation: None,
-                                artifact_dir: rel_artifact_dir.clone(),
-                                summary_path: rel_summary_path.clone(),
-                                per_gen_log_path: rel_per_gen_path.clone(),
-                                summary: None,
-                            });
+                                ),
+                            );
                         } else if existing.status == AttemptStatus::Completed
                             && existing.validation.valid
                             && existing_run_artifacts_complete(
@@ -3519,8 +3618,14 @@ pub fn run_campaign_filtered(
                         {
                             queue_run = false;
                             initial_status = AttemptStatus::Completed;
-                            latest_attempt = high_attempt;
                             row_summary = Some(SummaryMetricsRow::from_run_result(&existing));
+                            latest_attempt = confirm_completed_after_mismatch(
+                                &mut coordinator_records,
+                                latest_attempt_by_run.get(spec.run_id.as_str()).copied(),
+                                &record_ctx,
+                                high_attempt,
+                                row_summary.clone(),
+                            );
                             skipped_existing += 1;
                         } else {
                             next_attempt = high_attempt.saturating_add(1);
@@ -3529,31 +3634,21 @@ pub fn run_campaign_filtered(
                     Err(err) => {
                         queue_run = false;
                         initial_status = AttemptStatus::ConfigurationMismatch;
-                        latest_attempt = prev_attempt.saturating_add(1);
-                        let now = now_unix_ms();
-                        mismatch_records.push(AttemptRecord {
-                            run_id: spec.run_id.clone(),
-                            attempt: latest_attempt,
-                            worker_id: "coordinator".to_string(),
-                            pid: Some(coord_env.pid),
-                            scheduler_job_id: coord_env.scheduler_job_id.clone(),
-                            scheduler_task_id: coord_env.scheduler_task_id.clone(),
-                            host: coord_env.host.clone(),
-                            cpu_model: coord_env.cpu_model.clone(),
-                            started_unix_ms: now,
-                            ended_unix_ms: now,
-                            wall_secs: 0.0,
-                            status: AttemptStatus::ConfigurationMismatch,
-                            exit_code: None,
-                            failure_reason: Some(format!(
-                                "existing result.json could not be parsed: {err}"
-                            )),
-                            last_completed_generation: None,
-                            artifact_dir: rel_artifact_dir.clone(),
-                            summary_path: rel_summary_path.clone(),
-                            per_gen_log_path: rel_per_gen_path.clone(),
-                            summary: None,
-                        });
+                        if let Some(prior) = prior_manifest_by_run.get(&spec.run_id) {
+                            row_on_disk = Some((
+                                prior.config_hash.clone(),
+                                prior.execution_params_hash.clone(),
+                                prior.split_hash.clone(),
+                            ));
+                            row_summary = prior.summary.clone();
+                        }
+                        latest_attempt = push_mismatch_record(
+                            &mut coordinator_records,
+                            latest_attempt_by_run.get(spec.run_id.as_str()).copied(),
+                            &record_ctx,
+                            prev_attempt.saturating_add(1),
+                            format!("existing result.json could not be parsed: {err}"),
+                        );
                     }
                 }
             } else if let Some(prior) = prior_manifest_by_run.get(&spec.run_id) {
@@ -3564,23 +3659,18 @@ pub fn run_campaign_filtered(
                 {
                     queue_run = false;
                     initial_status = AttemptStatus::ConfigurationMismatch;
-                    latest_attempt = high_attempt.saturating_add(1);
-                    let now = now_unix_ms();
-                    mismatch_records.push(AttemptRecord {
-                        run_id: spec.run_id.clone(),
-                        attempt: latest_attempt,
-                        worker_id: "coordinator".to_string(),
-                        pid: Some(coord_env.pid),
-                        scheduler_job_id: coord_env.scheduler_job_id.clone(),
-                        scheduler_task_id: coord_env.scheduler_task_id.clone(),
-                        host: coord_env.host.clone(),
-                        cpu_model: coord_env.cpu_model.clone(),
-                        started_unix_ms: now,
-                        ended_unix_ms: now,
-                        wall_secs: 0.0,
-                        status: AttemptStatus::ConfigurationMismatch,
-                        exit_code: None,
-                        failure_reason: Some(format!(
+                    row_on_disk = Some((
+                        prior.config_hash.clone(),
+                        prior.execution_params_hash.clone(),
+                        prior.split_hash.clone(),
+                    ));
+                    row_summary = prior.summary.clone();
+                    latest_attempt = push_mismatch_record(
+                        &mut coordinator_records,
+                        latest_attempt_by_run.get(spec.run_id.as_str()).copied(),
+                        &record_ctx,
+                        high_attempt.saturating_add(1),
+                        format!(
                             "existing manifest row mismatch: config_hash (disk={}, expected={}), \
                              split_hash (disk={}, expected={}), execution_params_hash (disk={}, expected={})",
                             prior.config_hash,
@@ -3589,15 +3679,12 @@ pub fn run_campaign_filtered(
                             split_hash,
                             prior.execution_params_hash,
                             expected_exec_hash
-                        )),
-                        last_completed_generation: None,
-                        artifact_dir: rel_artifact_dir.clone(),
-                        summary_path: rel_summary_path.clone(),
-                        per_gen_log_path: rel_per_gen_path.clone(),
-                        summary: None,
-                    });
+                        ),
+                    );
                 } else if !resolved_output.save_result_json
-                    && prior.status == AttemptStatus::Completed
+                    && (prior.status == AttemptStatus::Completed
+                        || (prior.status == AttemptStatus::ConfigurationMismatch
+                            && prior.summary.is_some()))
                     && existing_run_artifacts_complete(
                         &abs_artifact_dir,
                         &resolved_output,
@@ -3606,8 +3693,14 @@ pub fn run_campaign_filtered(
                 {
                     queue_run = false;
                     initial_status = AttemptStatus::Completed;
-                    latest_attempt = high_attempt;
                     row_summary = prior.summary.clone();
+                    latest_attempt = confirm_completed_after_mismatch(
+                        &mut coordinator_records,
+                        latest_attempt_by_run.get(spec.run_id.as_str()).copied(),
+                        &record_ctx,
+                        high_attempt,
+                        row_summary.clone(),
+                    );
                     skipped_existing += 1;
                 } else {
                     next_attempt = high_attempt.saturating_add(1);
@@ -3615,10 +3708,12 @@ pub fn run_campaign_filtered(
             }
         }
 
+        let (config_hash, execution_params_hash, split_hash) = row_on_disk
+            .unwrap_or_else(|| (spec.config_hash.clone(), expected_exec_hash, split_hash));
         manifest_rows.push(ManifestRow {
             run_id: spec.run_id.clone(),
-            config_hash: spec.config_hash.clone(),
-            execution_params_hash: expected_exec_hash,
+            config_hash,
+            execution_params_hash,
             split_hash,
             experiments: spec.experiments.clone(),
             key: spec.key.clone(),
@@ -3642,9 +3737,26 @@ pub fn run_campaign_filtered(
         }
     }
 
+    // Keep the rows of runs outside this slice. They are appended after the slice rows, so
+    // `manifest_index` of every queued job stays valid and the report can count the slice alone.
+    let n_slice_rows = manifest_rows.len();
+    if is_slice && manifest_path.is_file() {
+        let prior = load_json::<CampaignManifest>(&manifest_path)?;
+        if prior.campaign_name == config.campaign_name {
+            let in_slice: HashSet<&str> = specs.iter().map(|s| s.run_id.as_str()).collect();
+            let in_campaign: HashSet<&str> =
+                all_specs.iter().map(|s| s.run_id.as_str()).collect();
+            manifest_rows.extend(prior.rows.into_iter().filter(|row| {
+                !in_slice.contains(row.run_id.as_str())
+                    && in_campaign.contains(row.run_id.as_str())
+            }));
+        }
+    }
+
     // Atomically write initial campaign metadata before executing workers.
     save_json_atomic(&campaign_config_path, config)?;
-    let experiment_map = build_experiment_run_map(config, &specs);
+    let experiment_map =
+        build_experiment_run_map(config, if is_slice { &all_specs } else { &specs });
     save_json_atomic(&experiment_map_path, &experiment_map)?;
 
     let created_unix_ms = now_unix_ms();
@@ -3661,9 +3773,9 @@ pub fn run_campaign_filtered(
 
     let mut fatal_err_out: Option<SlimError> = None;
 
-    if !mismatch_records.is_empty() || !pending_jobs.is_empty() {
+    if !coordinator_records.is_empty() || !pending_jobs.is_empty() {
         let mut ledger = AttemptLedger::open(&attempts_path)?;
-        for rec in mismatch_records {
+        for rec in coordinator_records {
             ledger.append(&rec)?;
         }
 
@@ -3775,7 +3887,7 @@ pub fn run_campaign_filtered(
     let mut configuration_mismatch = 0usize;
     let mut timed_out = 0usize;
 
-    for row in &final_manifest.rows {
+    for row in &final_manifest.rows[..n_slice_rows] {
         match row.status {
             AttemptStatus::Completed => completed += 1,
             AttemptStatus::InvalidMetrics => invalid_metrics += 1,
@@ -3795,7 +3907,7 @@ pub fn run_campaign_filtered(
         attempts_path,
         experiment_map_path,
         results_csv_path,
-        total_runs: final_manifest.rows.len(),
+        total_runs: n_slice_rows,
         completed,
         skipped_existing,
         failed,

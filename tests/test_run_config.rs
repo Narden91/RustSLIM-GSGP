@@ -587,6 +587,12 @@ fn deny_unknown_fields_rejects_typos_and_cross_algorithm_fields() {
         .insert("extra_typo_field".to_string(), serde_json::json!(123));
     assert!(serde_json::from_value::<CampaignConfig>(bad_camp).is_err());
 
+    // Dataset names that differ only by case would share files on Windows and macOS.
+    let mut case_dup = campaign.clone();
+    let first = case_dup.experiments[0].datasets[0].clone();
+    case_dup.experiments[0].datasets.push(first.to_uppercase());
+    assert!(case_dup.validate().is_err());
+
     let mut bad_exp = serde_json::to_value(&campaign.experiments[0]).unwrap();
     bad_exp
         .as_object_mut()

@@ -298,6 +298,12 @@ fn sigmoid_rmse_and_evaluate_binary_classification_verify_all_fields() {
     let (_, diag_edge) = evaluate_binary_classification(&[0.0, 1.0], &[-10.0, -5.0], 1.0).unwrap();
     assert!(diag_edge.single_class);
     assert_eq!(diag_edge.sigmoid_saturation_share, 0.0);
+
+    // Zero sensitivity with mixed predictions (one FP, one TN, one FN) is not single_class.
+    let (m_mixed, diag_mixed) =
+        evaluate_binary_classification(&[0.0, 1.0, 0.0], &[5.0, -5.0, -5.0], 1.0).unwrap();
+    assert_eq!(m_mixed.sensitivity, 0.0);
+    assert!(!diag_mixed.single_class);
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +677,11 @@ fn stratified_split_preserves_ratio_is_deterministic_and_roundtrips_json() {
     let mut bad_oob = split_a.clone();
     bad_oob.test_indices[0] = bad_oob.n_samples;
     assert!(bad_oob.verify_split().is_err());
+
+    // A corrupt n_samples is rejected before it can size an allocation.
+    let mut bad_n = split_a.clone();
+    bad_n.n_samples = usize::MAX;
+    assert!(bad_n.verify_split().is_err());
 
     // Tampered split_hash or swapped indices with stale hash are rejected by verify_split & load_from_file.
     let mut bad_hash = split_a.clone();

@@ -23,7 +23,7 @@ The solver maximizes `r2` and minimizes the other objectives. `mae_int` rounds p
 | --- | --- | --- |
 | `pop_size`, `n_iter` | 100, 1000 | Individuals and generations |
 | `n_jobs` | 1 | Solver threads |
-| `elitism`, `n_elites` | true, 1 | Retain the best individuals |
+| `elitism`, `n_elites` | true, 1 | Retain the best individuals. `n_elites` must be smaller than `pop_size`. |
 | `tournament_size` | 2 | Candidates per tournament |
 | `initializer`, `init_depth` | `rhh`, 6 | Ramped half-and-half, `grow` or `full`. Depth range 2 to 20. |
 | `prob_const` | 0.2 | Probability of a constant terminal |

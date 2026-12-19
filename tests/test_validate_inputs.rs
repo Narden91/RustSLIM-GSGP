@@ -46,7 +46,7 @@ fn test_validate_common_inputs_valid_and_invalid_cases() {
         init_depth: 2,
         prob_const: 0.0,
         tournament_size: 2,
-        n_elites: 20,
+        n_elites: 19,
         ..base
     })
     .is_ok());
@@ -240,6 +240,11 @@ fn test_validate_common_inputs_valid_and_invalid_cases() {
         CommonValidation {
             elitism: true,
             n_elites: 21,
+            ..base
+        },
+        CommonValidation {
+            elitism: true,
+            n_elites: 20,
             ..base
         },
     ];
@@ -444,6 +449,11 @@ fn test_gp_validation_covers_common_and_gp_specific_rules() {
         GpConfig {
             elitism: true,
             n_elites: 9,
+            ..base.clone()
+        },
+        GpConfig {
+            elitism: true,
+            n_elites: 8,
             ..base.clone()
         },
         GpConfig {

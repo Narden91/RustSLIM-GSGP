@@ -588,10 +588,16 @@ pub struct BinaryMetrics {
     pub balanced_rmse: f64,
 }
 
+/// Returns `true` when all predictions fall in one class. Zero sensitivity alone does not
+/// imply this: a model can miss every positive while still predicting both labels.
+fn predicts_one_class(c: &ConfusionMatrix) -> bool {
+    c.tp + c.fp == 0 || c.tn + c.fn_ == 0
+}
+
 /// Diagnostic indicators accompanying [`BinaryMetrics`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClassificationDiagnostics {
-    /// `true` when predicted labels collapse to a single class (`sensitivity == 0.0 || specificity == 0.0`).
+    /// `true` when every predicted label is the same class (`tp + fp == 0 || tn + fn_ == 0`).
     pub single_class: bool,
     /// Fraction of instances whose scaled score saturates the sigmoid (`|sigma * score| > 10.0`).
     #[serde(with = "crate::fs_io::f64_serde")]
@@ -655,7 +661,7 @@ fn evaluate_binary_classification_finite(
     };
 
     let diagnostics = ClassificationDiagnostics {
-        single_class: sensitivity == 0.0 || specificity == 0.0,
+        single_class: predicts_one_class(&confusion),
         sigmoid_saturation_share: (saturated as f64) / (raw_scores.len() as f64),
     };
 
@@ -754,7 +760,7 @@ pub fn evaluate_binary_classification_allow_nonfinite(
     };
 
     let diagnostics = ClassificationDiagnostics {
-        single_class: sensitivity == 0.0 || specificity == 0.0,
+        single_class: predicts_one_class(&confusion),
         sigmoid_saturation_share: f64::NAN,
     };
 
@@ -1270,6 +1276,16 @@ impl StratifiedSplit {
             return Err(SlimError::InvalidInput(
                 "train_indices and test_indices must both be non-empty".into(),
             ));
+        }
+        // A partition of 0..n_samples has exactly n_samples indices. Checking this first keeps a
+        // corrupt `n_samples` from driving a huge allocation below.
+        if self.train_indices.len().checked_add(self.test_indices.len()) != Some(self.n_samples) {
+            return Err(SlimError::InvalidInput(format!(
+                "train ({}) and test ({}) index counts do not sum to n_samples={}",
+                self.train_indices.len(),
+                self.test_indices.len(),
+                self.n_samples
+            )));
         }
         let mut seen = vec![false; self.n_samples];
         for &idx in &self.train_indices {

@@ -110,6 +110,38 @@ pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(payload)?)
 }
 
+/// Returns why `name` cannot be used as a single file-name component, or `None` if it is safe.
+///
+/// Rejects names that are empty, padded with whitespace, path traversal (`..`), path or
+/// wildcard characters, control characters, a trailing `.` (Windows strips it), and the
+/// Windows reserved device names (`con`, `nul`, `com1`, ...) with or without an extension.
+pub(crate) fn unsafe_filename_reason(name: &str) -> Option<String> {
+    if name.is_empty() || name.trim() != name {
+        return Some("must be non-empty without leading or trailing whitespace".into());
+    }
+    if name == "." || name.contains("..") {
+        return Some("cannot contain path traversal segments".into());
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
+    {
+        return Some("contains path, wildcard or control characters".into());
+    }
+    if name.ends_with('.') {
+        return Some("cannot end with '.'".into());
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Some(format!("'{stem}' is a reserved device name on Windows"));
+    }
+    None
+}
+
 /// Appends `field` to `buf`, quoting it per RFC 4180 when it holds a comma, quote or line break.
 pub(crate) fn push_csv_escaped(buf: &mut String, field: &str) {
     if field.contains([',', '"', '\n', '\r']) {

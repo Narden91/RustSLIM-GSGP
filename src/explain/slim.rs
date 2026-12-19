@@ -1200,8 +1200,9 @@ fn rms_diff(a: &[f64], b: &[f64]) -> f64 {
 ///
 /// Returns [`SlimError::PredictionUnavailable`] if `ind.blocks` is `None`,
 /// [`SlimError::ShapeMismatch`] if `x.n_rows() != y.len()` or `ind.n_features` mismatches
-/// `x.n_cols()`, or [`SlimError::InvalidInput`] if `blocks` is empty or any expression tree
-/// references an out-of-bounds feature column.
+/// `x.n_cols()`, [`SlimError::InvalidInput`] if `blocks` is empty or any expression tree
+/// references an out-of-bounds feature column, or [`SlimError::InvalidConfig`] if
+/// `minimization` contradicts a built-in `metric` (for example RMSE with maximization).
 pub fn explain_slim_on_data(
     ind: &SlimIndividual,
     x: &Matrix,
@@ -1210,6 +1211,7 @@ pub fn explain_slim_on_data(
     minimization: bool,
     opts: &FormatOptions<'_>,
 ) -> Result<SlimExplanation> {
+    crate::utils::validate_fitness_direction(metric, minimization)?;
     let blocks = require_blocks(ind)?;
     check_matching_samples(x, y)?;
     check_n_features(ind.n_features, x)?;

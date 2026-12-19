@@ -616,6 +616,7 @@ mod tests {
             init_depth: 2,
             max_depth: Some(4),
             p_xo: 1.0,
+            elitism: false,
             ..GpConfig::default()
         };
         let elite = gp(&x, &y, None, None, &single_cfg).unwrap();
@@ -743,26 +744,7 @@ mod tests {
             "logged_calls={logged_calls}"
         );
 
-        // When all individuals survive via elitism, test fitness is evaluated exactly once.
-        let preserved_calls = Arc::new(AtomicUsize::new(0));
-        let preserved_counter = Arc::clone(&preserved_calls);
-        let cfg_preserved = GpConfig {
-            pop_size: 6,
-            n_iter: 5,
-            elitism: true,
-            n_elites: 6,
-            log_path: Some(dir.join("gp_preserved.csv")),
-            fitness_function: FitnessMetric::custom("counting_rmse", move |yt, yp| {
-                if yt.len() == test_len {
-                    preserved_counter.fetch_add(1, Ordering::Relaxed);
-                }
-                rmse(yt, yp)
-            }),
-            ..cfg_lazy
-        };
-        gp(&x, &y, Some(&x_test), Some(&y_test), &cfg_preserved).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(preserved_calls.load(Ordering::Relaxed), 1);
 
         assert_eq!(elite_lazy.expr, elite_logged.expr);
         assert_eq!(elite_lazy.n_features, elite_logged.n_features);

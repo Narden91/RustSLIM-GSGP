@@ -781,6 +781,18 @@ fn test_explain_slim_on_data_exact_loo_and_cumulative_parity() {
         &FormatOptions::default(),
     )
     .unwrap();
+    // A contradictory direction would silently flip every improvement sign.
+    for (metric, minimization) in [(FitnessKind::Rmse, false), (FitnessKind::R2, true)] {
+        assert!(explain_slim_on_data(
+            &ind_r2,
+            &x,
+            &y,
+            &FitnessMetric::from(metric),
+            minimization,
+            &FormatOptions::default(),
+        )
+        .is_err());
+    }
     let c0 = exp_r2.blocks[0].contribution.as_ref().unwrap();
     let c1 = exp_r2.blocks[1].contribution.as_ref().unwrap();
     assert_eq!(

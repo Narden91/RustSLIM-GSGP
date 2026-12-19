@@ -730,24 +730,12 @@ fn validate_test_fraction(test_fraction: f64) -> Result<()> {
 }
 
 fn validate_dataset_name(dataset: &str) -> Result<()> {
-    if dataset.is_empty() || dataset.trim() != dataset {
-        return Err(SlimError::InvalidConfig(
-            "dataset name must be non-empty without leading or trailing whitespace".into(),
-        ));
+    match crate::fs_io::unsafe_filename_reason(dataset) {
+        Some(reason) => Err(SlimError::InvalidConfig(format!(
+            "dataset name '{dataset}' {reason}"
+        ))),
+        None => Ok(()),
     }
-    if dataset == "." || dataset == ".." || dataset.contains("..") {
-        return Err(SlimError::InvalidConfig(format!(
-            "dataset name '{dataset}' cannot contain path traversal segments"
-        )));
-    }
-    if dataset.chars().any(|c| {
-        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-    }) {
-        return Err(SlimError::InvalidConfig(format!(
-            "dataset name '{dataset}' contains invalid path characters"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_init_depth(init_depth: usize) -> Result<()> {
@@ -861,9 +849,9 @@ fn validate_common_evolution_params(p: &CommonEvolutionParams<'_>) -> Result<()>
                 "n_elites must be at least 1 when elitism is enabled".into(),
             ));
         }
-        if p.n_elites > p.pop_size {
+        if p.n_elites >= p.pop_size {
             return Err(SlimError::InvalidConfig(format!(
-                "n_elites ({}) cannot exceed pop_size ({})",
+                "n_elites ({}) must be smaller than pop_size ({})",
                 p.n_elites, p.pop_size
             )));
         }
@@ -2651,9 +2639,9 @@ impl ExperimentGridSpec {
                     "experiment '{ctx}': pop_size_override must be at least 1"
                 )));
             }
-            if defaults.elitism && defaults.n_elites > pop_size {
+            if defaults.elitism && defaults.n_elites >= pop_size {
                 return Err(SlimError::InvalidConfig(format!(
-                    "experiment '{ctx}': defaults.n_elites ({}) cannot exceed pop_size_override ({pop_size})",
+                    "experiment '{ctx}': defaults.n_elites ({}) must be smaller than pop_size_override ({pop_size})",
                     defaults.n_elites
                 )));
             }
@@ -3442,6 +3430,9 @@ impl CampaignConfig {
             ));
         }
         let mut seen_ids = HashSet::with_capacity(self.experiments.len());
+        // Dataset names become file names; on case-insensitive file systems (Windows, macOS)
+        // `Iris` and `iris` would share split and artifact files.
+        let mut dataset_by_folded: HashMap<String, &str> = HashMap::new();
         let mut total_grid = 0usize;
         for exp in &self.experiments {
             exp.validate(self.task, &self.defaults)?;
@@ -3450,6 +3441,14 @@ impl CampaignConfig {
                     "duplicate experiment id '{}'",
                     exp.id
                 )));
+            }
+            for ds in &exp.datasets {
+                let first = *dataset_by_folded.entry(ds.to_lowercase()).or_insert(ds);
+                if first != ds {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "dataset names '{first}' and '{ds}' differ only by letter case"
+                    )));
+                }
             }
             let card = exp.grid_cardinality(self.task)?;
             total_grid = total_grid.checked_add(card).ok_or_else(|| {
@@ -3517,12 +3516,18 @@ impl CampaignConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SlimError::InvalidConfig`] if campaign validation fails or if `filter` names
-    /// an experiment ID or dataset absent from this campaign.
+    /// Returns [`SlimError::InvalidConfig`] if campaign validation fails, if `filter` names
+    /// an experiment ID or dataset absent from this campaign, or if
+    /// `primary_experiment_only` is set without any experiment filter.
     pub fn expand_runs_filtered(
         &self,
         filter: &RunFilter,
     ) -> Result<(Vec<RunSpec>, CampaignExpansionSummary)> {
+        if filter.primary_experiment_only && filter.experiments.is_empty() {
+            return Err(SlimError::InvalidConfig(
+                "primary_experiment_only requires at least one experiment filter".into(),
+            ));
+        }
         let (specs, full_summary) = self.expand_runs()?;
         if filter.is_empty() {
             return Ok((specs, full_summary));

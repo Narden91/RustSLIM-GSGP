@@ -576,10 +576,14 @@ pub(super) fn two_tree_mutation_size(
 
 /// Computes exact symbolic `(nodes, depth)` for one-tree geometric mutation offspring.
 ///
-/// - Standard (`product == false`): `parent + (ms * r1)` adds 3 nodes (`+`, `*`, `ms`)
-///   and depths `max(parent + 1, r1 + 2)`.
-/// - Product (`product == true`): `parent * (1 + (ms * r1))` adds 5 nodes
-///   (`*`, `+`, `1`, `*`, `ms`) and depths `max(parent + 1, r1 + 3)`.
+/// Counts every operator and constant of the evaluated formula, as
+/// [`two_tree_mutation_size`] does:
+/// - Standard (`product == false`): `parent + ms * (1 - 2 / (1 + |r1|))` adds 10 nodes
+///   (`+`, `*`, `ms`, `-`, `1`, `/`, `2`, `+`, `1`, `abs`) and depths
+///   `max(parent + 1, r1 + 6)`.
+/// - Product (`product == true`): `parent * (1 + ms * (1 - 2 / (1 + |r1|)))` adds 12 nodes
+///   (the standard 10 with the outer `+` replaced by `*`, plus `+` and `1`) and depths
+///   `max(parent + 1, r1 + 7)`.
 #[must_use]
 pub(super) fn one_tree_mutation_size(
     parent_nodes: usize,
@@ -588,7 +592,7 @@ pub(super) fn one_tree_mutation_size(
     r1_depth: usize,
     product: bool,
 ) -> (usize, usize) {
-    let (extra_nodes, r_depth_offset) = if product { (5, 3) } else { (3, 2) };
+    let (extra_nodes, r_depth_offset) = if product { (12, 7) } else { (10, 6) };
     let nodes = parent_nodes
         .saturating_add(r1_nodes)
         .saturating_add(extra_nodes);
@@ -785,11 +789,11 @@ mod tests {
             two_tree_mutation_size(10, 3, 4, 5, 2, 4, true),
             (10 + 4 + 2 + 8, 10)
         );
-        // StandardOneTree: +3 nodes, max(p+1, r1+2)
-        assert_eq!(one_tree_mutation_size(10, 3, 4, 5, false), (17, 7));
-        assert_eq!(one_tree_mutation_size(10, 9, 4, 2, false), (17, 10));
-        // ProductOneTree: +5 nodes, max(p+1, r1+3)
-        assert_eq!(one_tree_mutation_size(10, 3, 4, 5, true), (19, 8));
+        // StandardOneTree: +10 nodes, max(p+1, r1+6)
+        assert_eq!(one_tree_mutation_size(10, 3, 4, 5, false), (24, 11));
+        assert_eq!(one_tree_mutation_size(10, 9, 4, 2, false), (24, 10));
+        // ProductOneTree: +12 nodes, max(p+1, r1+7)
+        assert_eq!(one_tree_mutation_size(10, 3, 4, 5, true), (26, 12));
         // Saturation at usize::MAX
         assert_eq!(
             two_tree_mutation_size(usize::MAX, usize::MAX, 1, 1, 1, 1, true),

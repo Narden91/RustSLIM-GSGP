@@ -92,8 +92,11 @@ pub fn sigmoid(x: f64) -> f64 {
 /// Applies the logistic sigmoid `1 / (1 + exp(-x))` to every element of `vals` in place.
 ///
 /// Uses an AVX2+FMA 4-wide Cody-Waite + Estrin polynomial kernel on `x86_64` when supported
-/// at runtime (max absolute error `<= 2e-15`, deterministic across thread counts), falling
-/// back per lane to exact scalar [`sigmoid`] for extremes, subnormals, infinities, and `NaN`.
+/// at runtime (max absolute error `<= 2e-15`). Each lane whose input lies outside
+/// `(-708, 37)` or is `NaN` takes the scalar [`sigmoid`] instead. The result for an element
+/// depends only on its own value, not on its position or its neighbours, so it is the same for
+/// any slice length, tiling or thread count. It can differ by a few ulp between CPUs with and
+/// without AVX2+FMA, because the fallback is the scalar [`sigmoid`].
 #[inline]
 pub fn sigmoid_slice_in_place(vals: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
@@ -210,8 +213,15 @@ unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
     let c11 = _mm256_set1_pd(C11);
     let c12 = _mm256_set1_pd(C12);
 
-    let mut chunks = vals.chunks_exact_mut(4);
-    for chunk in &mut chunks {
+    // The tail is padded to a full group with in-range zeros, so every element takes the same
+    // code path whatever its index; padded lanes are computed and discarded.
+    let tail_len = vals.len() % 4;
+    let split = vals.len() - tail_len;
+    let (body, tail) = vals.split_at_mut(split);
+    let mut pad = [0.0_f64; 4];
+    pad[..tail_len].copy_from_slice(tail);
+    let pad_chunk = (tail_len > 0).then_some(&mut pad[..]);
+    for chunk in body.chunks_exact_mut(4).chain(pad_chunk) {
         let ptr = chunk.as_mut_ptr();
         // `chunk` has length 4, so unaligned 256-bit loads/stores are in-bounds.
         let x = _mm256_loadu_pd(ptr);
@@ -220,7 +230,8 @@ unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
             _mm256_cmp_pd::<_CMP_GT_OQ>(x, lo_bound),
             _mm256_cmp_pd::<_CMP_LT_OQ>(x, hi_bound),
         );
-        if _mm256_movemask_pd(in_range) == 0xF {
+        // Out-of-range and NaN lanes are evaluated too; their values are discarded below.
+        {
             let z = _mm256_sub_pd(zero, x);
             let k = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
                 _mm256_mul_pd(z, inv_ln2),
@@ -254,16 +265,23 @@ unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
 
             let exp_neg_x = _mm256_mul_pd(poly, pow2k);
             let sig = _mm256_div_pd(one, _mm256_add_pd(one, exp_neg_x));
-            _mm256_storeu_pd(ptr, sig);
-        } else {
-            for v in chunk.iter_mut() {
-                *v = sigmoid(*v);
+            let mask = _mm256_movemask_pd(in_range);
+            if mask == 0xF {
+                _mm256_storeu_pd(ptr, sig);
+            } else {
+                let mut fast = [0.0_f64; 4];
+                _mm256_storeu_pd(fast.as_mut_ptr(), sig);
+                for (lane, v) in chunk.iter_mut().enumerate() {
+                    *v = if (mask >> lane) & 1 == 1 {
+                        fast[lane]
+                    } else {
+                        sigmoid(*v)
+                    };
+                }
             }
         }
     }
-    for v in chunks.into_remainder() {
-        *v = sigmoid(*v);
-    }
+    tail.copy_from_slice(&pad[..tail_len]);
 }
 
 /// Elementwise arithmetic mean `(x1[i] + x2[i]) / 2.0`.
@@ -439,6 +457,21 @@ mod tests {
             assert_eq!(buf[pad + 4], 1.0);
             assert_eq!(buf[pad + 5], 1.0);
             assert!(buf[pad + 6].is_nan());
+        }
+
+        // Element-wise: an in-range value gives the same bits alone, in the tail, or next to an
+        // out-of-range neighbour in its 4-lane group.
+        for &x in &[0.123_456_789, -3.7, 12.5, -650.0] {
+            let mut alone = [x];
+            sigmoid_slice_in_place(&mut alone);
+            for neighbour in [0.5, 1e6, f64::NAN] {
+                for pos in 0..7 {
+                    let mut buf = vec![neighbour; 7];
+                    buf[pos] = x;
+                    sigmoid_slice_in_place(&mut buf);
+                    assert_eq!(buf[pos].to_bits(), alone[0].to_bits(), "x={x} pos={pos}");
+                }
+            }
         }
 
         // Vectorized fast path (all 4 lanes strictly inside (-708.0, 37.0)) gives exact 0.5 at 0.0.

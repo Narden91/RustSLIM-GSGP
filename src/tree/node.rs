@@ -1,10 +1,18 @@
 use crate::fitness::{PreparedMetric, TiledFitnessAcc};
-use crate::functions::{apply_op_scalar_clamped, is_safe_divisor, sigmoid, sigmoid_slice_in_place};
+use crate::functions::{apply_op_scalar_clamped, is_safe_divisor, sigmoid_slice_in_place};
 use crate::types::{FunctionOp, Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
 const TILE: usize = 256;
+
+/// Sigmoid of one value through the slice kernel, so a constant tree gives exactly the value a
+/// non-constant tree gives for the same input.
+fn kernel_sigmoid(x: f64) -> f64 {
+    let mut v = [x];
+    sigmoid_slice_in_place(&mut v);
+    v[0]
+}
 /// Recursion depth after which tree walkers switch to an explicit heap stack.
 pub(super) const RECURSIVE_DEPTH_LIMIT: usize = 32;
 
@@ -519,7 +527,7 @@ impl ExprNode {
             match fast {
                 FastEval::Const(c) => {
                     out.clear();
-                    out.resize(n, sigmoid(c));
+                    out.resize(n, kernel_sigmoid(c));
                 }
                 FastEval::Col(col) => {
                     out.clear();
@@ -546,7 +554,7 @@ impl ExprNode {
         match compile_program(self, x.n_cols(), scratch)? {
             CompiledPlan::Const(c) => {
                 out.clear();
-                out.resize(n, sigmoid(c));
+                out.resize(n, kernel_sigmoid(c));
             }
             CompiledPlan::Col(col) => {
                 out.clear();
@@ -1382,7 +1390,7 @@ fn format_constant(c: f64) -> String {
 mod tests {
     use super::*;
     use crate::fitness::{evaluate_fitness, PreparedMetric};
-    use crate::functions::{apply_op_scalar, bound_value};
+    use crate::functions::{apply_op_scalar, bound_value, sigmoid};
     use crate::tree::test_helpers::bin;
     use crate::types::{FitnessKind, FitnessMetric};
 

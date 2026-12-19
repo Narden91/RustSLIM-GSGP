@@ -652,20 +652,12 @@ fn write_trajectory(out: &mut impl std::io::Write, traj: &RunTrajectory) -> Resu
 }
 
 fn validate_artifact_name(name: &str) -> Result<()> {
-    if name.trim().is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains("..")
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains(':')
-        || name.chars().any(char::is_control)
-    {
-        return Err(SlimError::InvalidInput(format!(
-            "invalid artifact name '{name}': must be non-empty and must not contain path separators or traversal segments"
-        )));
+    match crate::fs_io::unsafe_filename_reason(name) {
+        Some(reason) => Err(SlimError::InvalidInput(format!(
+            "invalid artifact name '{name}': {reason}"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn write_csv_f64(out: &mut String, value: f64) {
@@ -690,6 +682,8 @@ mod tests {
     fn validate_artifact_name_accepts_clean_and_rejects_traversal() {
         assert!(validate_artifact_name("concrete_slim").is_ok());
         assert!(validate_artifact_name("heating-v1.2").is_ok());
+        assert!(validate_artifact_name("console").is_ok());
+        assert!(validate_artifact_name("com10").is_ok());
 
         for bad in [
             "",
@@ -700,6 +694,12 @@ mod tests {
             "a\\b",
             "foo..bar",
             "C:file",
+            " padded",
+            "trailing.",
+            "a*b",
+            "con",
+            "NUL.json",
+            "Lpt1",
         ] {
             assert!(
                 matches!(validate_artifact_name(bad), Err(SlimError::InvalidInput(_))),

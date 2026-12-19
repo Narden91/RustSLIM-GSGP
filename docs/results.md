@@ -37,3 +37,11 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 Each [sweep](sweeps.md) saves its settings in `campaign_config.json` and run memberships in `experiment_run_map.json`. The summary CSV has one row per run unless you disable `write_summary_csv`. See `manifest.json` for run status and `attempts.jsonl` for retry history.
 
 Both run types save split indices in `splits/` unless you set `splits_dir`.
+
+## Reproducibility
+
+The same seed, settings, program version and CPU give bit-identical results for any number of threads. Runs that use a sigmoid (the SIG variants, GSGP and classification) can differ by a few units in the last place between CPUs with and without AVX2+FMA.
+
+For the `+` SLIM variants, the stored training fitness can differ from `predict()` in the last bits. A deflate subtracts the removed block from the cached sum instead of adding the remaining blocks again. After 32 such deflates the sum is recomputed exactly.
+
+A new program version can change results. Start a fresh output directory after an upgrade, because resume does not compare program versions.

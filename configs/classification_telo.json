@@ -1,8 +1,8 @@
 {
   "task": "binary_classification",
   "dataset": "hill",
-  "data_dir": "./data/SLIM_ACM_TELO",
-  "output_dir": "./results/classification_telo",
+  "data_dir": "./data/classification",
+  "output_dir": "./results/classification_telo_txt",
   "objective": "balanced_sigmoid_rmse",
   "sigma": 1.0,
   "split_strategy": "stratified",

@@ -19,7 +19,12 @@ For classification, include both classes. Use labels 0 and 1 or enable [minority
 
 ## Run a local SLIM_ACM_TELO experiment
 
-Supply `data/SLIM_ACM_TELO/hill.csv` locally. Git ignores this directory. For a bundled dataset, use [breast_cancer](../configs/classification_slim.json).
+Place the cleaned `hill.txt` in `data/classification/`. Git ignores the local benchmark files.
+Use tab-separated numbers without a header and put the binary label last. Remove any same-name CSV because it takes precedence.
+For a bundled dataset, use [breast_cancer](../configs/classification_slim.json).
+
+The benchmark excludes incomplete rows, keeps one copy of each numeric row and excludes both labels when identical inputs have conflicting labels.
+These exclusions change class frequencies. Report results separately from runs on the original datasets.
 
 From the repository root, check the settings and run the [short classification example](../configs/classification_telo.json).
 
@@ -29,7 +34,8 @@ cargo run --release -- configs/classification_telo.json
 ```
 
 The example preserves labels 0 and 1 and reserves 30% of rows for a stratified test set.
-It uses seed 42 for both the split and the model. Find results under `results/classification_telo/`.
+It uses seed 42 for both the split and the model. Find results under `results/classification_telo_txt/`.
 
-To try another CSV, change `dataset` to its file stem. Check for repeated feature vectors first.
-The split assigns rows independently of duplicate groups, so identical inputs can appear in both sets.
+To try another TXT file, change `dataset` to its file stem. The example uses a random stratified split.
+For evaluation, keep Musk conformations from the same molecule together and respect time order for EEG and Ozone.
+Use the original Hill and SPECT partitions to compare against published splits.

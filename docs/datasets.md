@@ -16,3 +16,20 @@ The bike-sharing example omits the `dteday` index. Its `casual` and `registered`
 Paths start at the working directory. Use a new dataset name and output directory if the rows, labels or features change. Split files store row indices, so row order matters.
 
 For classification, include both classes. Use labels 0 and 1 or enable [minority encoding](configuration.md#preprocessing).
+
+## Run a local SLIM_ACM_TELO experiment
+
+Supply `data/SLIM_ACM_TELO/hill.csv` locally. Git ignores this directory. For a bundled dataset, use [breast_cancer](../configs/classification_slim.json).
+
+From the repository root, check the settings and run the [short classification example](../configs/classification_telo.json).
+
+```sh
+cargo run --release -- inspect-config --config configs/classification_telo.json
+cargo run --release -- configs/classification_telo.json
+```
+
+The example preserves labels 0 and 1 and reserves 30% of rows for a stratified test set.
+It uses seed 42 for both the split and the model. Find results under `results/classification_telo/`.
+
+To try another CSV, change `dataset` to its file stem. Check for repeated feature vectors first.
+The split assigns rows independently of duplicate groups, so identical inputs can appear in both sets.

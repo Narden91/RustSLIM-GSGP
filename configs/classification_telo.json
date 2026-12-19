@@ -1,0 +1,31 @@
+{
+  "task": "binary_classification",
+  "dataset": "hill",
+  "data_dir": "./data/SLIM_ACM_TELO",
+  "output_dir": "./results/classification_telo",
+  "objective": "balanced_sigmoid_rmse",
+  "sigma": 1.0,
+  "split_strategy": "stratified",
+  "test_fraction": 0.3,
+  "split_seed": 42,
+  "model_seed": 42,
+  "pop_size": 20,
+  "n_iter": 10,
+  "n_jobs": 1,
+  "tournament_size": 4,
+  "algorithm": {
+    "type": "slim",
+    "version": "SLIM+SIG2",
+    "max_depth": 10,
+    "allow_shallow_max_depth": true,
+    "p_inflate": 0.7
+  },
+  "preprocessing": {
+    "scale_features": true,
+    "encode_minority_as_one": false
+  },
+  "output": {
+    "profile": "standard",
+    "save_predictions": false
+  }
+}

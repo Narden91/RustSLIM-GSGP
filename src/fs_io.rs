@@ -122,10 +122,9 @@ pub(crate) fn unsafe_filename_reason(name: &str) -> Option<String> {
     if name == "." || name.contains("..") {
         return Some("cannot contain path traversal segments".into());
     }
-    if name
-        .chars()
-        .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
-    {
+    if name.chars().any(|c| {
+        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+    }) {
         return Some("contains path, wildcard or control characters".into());
     }
     if name.ends_with('.') {

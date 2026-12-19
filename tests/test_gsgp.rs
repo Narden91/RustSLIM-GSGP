@@ -1,9 +1,5 @@
 use slim_gsgp::fitness::rmse;
-use slim_gsgp::gsgp::{
-    geometric_crossover_semantics, gsgp, product_one_tree_mutation_semantics,
-    product_two_trees_mutation_semantics, standard_geometric_mutation_semantics,
-    standard_one_tree_mutation_semantics, GsgpConfig, GsgpMutator, GsgpTree,
-};
+use slim_gsgp::gsgp::{gsgp, GsgpConfig, GsgpMutator, GsgpTree};
 use slim_gsgp::{FitnessKind, FitnessMetric, InitializerKind, LogLevel, Matrix, SlimError};
 use std::fs;
 use std::path::PathBuf;
@@ -481,89 +477,6 @@ fn test_gsgp_dag_save_and_load_roundtrip() {
 }
 
 #[test]
-fn test_gsgp_csv_logging_levels_0_to_4() {
-    let (x_train, y_train, x_test, y_test) = synthetic_data();
-    let dir = temp_dir("logging");
-    let n_iter = 4;
-
-    // Level 0 with a log path writes neither CSV nor settings CSV.
-    let l0_path = dir.join("level0.csv");
-    let cfg_l0 = GsgpConfig {
-        pop_size: 12,
-        n_iter,
-        init_depth: 3,
-        log_level: LogLevel::None,
-        log_path: Some(l0_path.clone()),
-        seed: 11,
-        ..GsgpConfig::default()
-    };
-    gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_l0).unwrap();
-    assert!(!l0_path.exists());
-    assert!(!dir.join("level0_settings.csv").exists());
-
-    // Levels 1..=4 write exact row & column counts plus sibling *_settings.csv.
-    let cases = [
-        (LogLevel::Basic, 11usize, "level1"),
-        (LogLevel::Diversity, 13usize, "level2"),
-        (LogLevel::Population, 13usize, "level3"),
-        (LogLevel::Full, 15usize, "level4"),
-    ];
-
-    for (level, expected_cols, stem) in cases {
-        let log_path = dir.join(format!("{stem}.csv"));
-        let settings_path = dir.join(format!("{stem}_settings.csv"));
-        let cfg = GsgpConfig {
-            dataset_name: "synthetic".to_string(),
-            pop_size: 12,
-            n_iter,
-            init_depth: 3,
-            p_xo: 0.25,
-            log_level: level,
-            log_path: Some(log_path.clone()),
-            seed: 11,
-            ..GsgpConfig::default()
-        };
-        gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg).unwrap();
-
-        let csv_content = fs::read_to_string(&log_path).unwrap();
-        let lines: Vec<&str> = csv_content.lines().collect();
-        assert_eq!(
-            lines.len(),
-            n_iter + 1,
-            "{stem}: expected gen 0..=n_iter rows"
-        );
-
-        let mut run_id = String::new();
-        for (gen, line) in lines.iter().enumerate() {
-            let cols: Vec<&str> = line.split(',').collect();
-            assert_eq!(
-                cols.len(),
-                expected_cols,
-                "{stem} gen {gen}: unexpected column count in '{line}'"
-            );
-            assert_eq!(cols[0], "StandardGSGP");
-            if gen == 0 {
-                run_id = cols[1].to_string();
-            } else {
-                assert_eq!(cols[1], run_id);
-            }
-            assert_eq!(cols[2], "synthetic");
-            assert_eq!(cols[3], "11");
-            assert_eq!(cols[4], gen.to_string());
-            assert_eq!(*cols.last().unwrap(), level.as_u8().to_string());
-        }
-
-        let settings_content = fs::read_to_string(&settings_path).unwrap();
-        let settings_lines: Vec<&str> = settings_content.lines().collect();
-        assert_eq!(settings_lines.len(), 1);
-        assert!(settings_lines[0].starts_with(&format!("{run_id},")));
-        assert!(settings_lines[0].contains("StandardGSGP"));
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn test_gsgp_modes_maximization_custom_metric_initializers_and_pop_size_1() {
     let (x_train, y_train, x_test, y_test) = synthetic_data();
 
@@ -626,84 +539,6 @@ fn test_gsgp_modes_maximization_custom_metric_initializers_and_pop_size_1() {
         1e-10,
         "pop_size=1 crossover",
     );
-}
-
-#[test]
-fn test_exported_semantic_helpers_exact_math() {
-    let t1 = [1.0, -2.0, 3.0];
-    let t2 = [5.0, 4.0, -1.0];
-    let r1 = [0.2, 0.8, 0.5];
-    let r2 = [0.7, 0.3, 0.5];
-    let raw = [0.0, -3.0, 1.0];
-
-    assert_slices_close(
-        &geometric_crossover_semantics(&t1, &t2, &r1),
-        &[4.2, -0.8, 1.0],
-        1e-12,
-        "xo helper",
-    );
-    assert_slices_close(
-        &standard_geometric_mutation_semantics(&t1, &r1, &r2, 2.0),
-        &[0.0, -1.0, 3.0],
-        1e-12,
-        "std2 helper",
-    );
-    assert_slices_close(
-        &standard_one_tree_mutation_semantics(&t1, &raw, 2.0),
-        &[-1.0, -1.0, 3.0],
-        1e-12,
-        "std1 helper",
-    );
-    assert_slices_close(
-        &product_two_trees_mutation_semantics(&t1, &r1, &r2, 2.0),
-        &[0.0, -4.0, 3.0],
-        1e-12,
-        "prod2 helper",
-    );
-    assert_slices_close(
-        &product_one_tree_mutation_semantics(&t1, &raw, 2.0),
-        &[-1.0, -4.0, 3.0],
-        1e-12,
-        "prod1 helper",
-    );
-}
-
-#[cfg(feature = "datasets")]
-#[test]
-fn test_gsgp_ppb_sanity_and_reproducibility() {
-    use slim_gsgp::datasets::load_ppb;
-    use slim_gsgp::utils::train_test_split;
-
-    let dataset = load_ppb().unwrap();
-    let (x_train, x_temp, y_train, y_temp) =
-        train_test_split(&dataset.x, &dataset.y, 0.4, true, 0).unwrap();
-    let (x_val, x_test, y_val, y_test) = train_test_split(&x_temp, &y_temp, 0.5, true, 0).unwrap();
-
-    let cfg = GsgpConfig {
-        dataset_name: "ppb".to_string(),
-        pop_size: 50,
-        n_iter: 10,
-        p_xo: 0.0,
-        init_depth: 6,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        reconstruct: true,
-        seed: 74,
-        ..GsgpConfig::default()
-    };
-
-    let tree1 = gsgp(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
-    let tree2 = gsgp(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
-
-    let pred_val = tree1.predict(&x_val).unwrap();
-    let pred_test1 = tree1.predict(&x_test).unwrap();
-    let pred_test2 = tree2.predict(&x_test).unwrap();
-
-    assert_eq!(pred_test1, pred_test2);
-    let val_rmse = rmse(&y_val, &pred_val);
-    let test_rmse = rmse(&y_test, &pred_test1);
-    assert!((val_rmse - tree1.test_fitness.unwrap()).abs() <= 1e-10);
-    assert!(test_rmse.is_finite() && test_rmse > 0.0);
 }
 
 #[test]

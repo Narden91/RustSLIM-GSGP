@@ -12,6 +12,7 @@ use crate::utils::{check_matching_samples, std_dev};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -1279,7 +1280,12 @@ impl StratifiedSplit {
         }
         // A partition of 0..n_samples has exactly n_samples indices. Checking this first keeps a
         // corrupt `n_samples` from driving a huge allocation below.
-        if self.train_indices.len().checked_add(self.test_indices.len()) != Some(self.n_samples) {
+        if self
+            .train_indices
+            .len()
+            .checked_add(self.test_indices.len())
+            != Some(self.n_samples)
+        {
             return Err(SlimError::InvalidInput(format!(
                 "train ({}) and test ({}) index counts do not sum to n_samples={}",
                 self.train_indices.len(),
@@ -1712,29 +1718,34 @@ pub fn fit_resample_smote(
         .collect();
 
     let effective_k = cfg.k_neighbors.min(n_minority - 1).max(1);
-    let mut neighbors: Vec<Vec<usize>> = Vec::with_capacity(n_minority);
-    let mut dists: Vec<((u8, f64), usize)> = Vec::with_capacity(n_minority - 1);
-
-    for i in 0..n_minority {
-        dists.clear();
-        for j in 0..n_minority {
-            if j != i {
-                dists.push((euclidean_distance_key(&min_vecs[i], &min_vecs[j]), j));
-            }
-        }
-        let cmp = |a: &((u8, f64), usize), b: &((u8, f64), usize)| {
-            a.0 .0
-                .cmp(&b.0 .0)
-                .then_with(|| a.0 .1.total_cmp(&b.0 .1))
-                .then_with(|| a.1.cmp(&b.1))
-        };
-        if effective_k < dists.len() {
-            dists.select_nth_unstable_by(effective_k - 1, cmp);
-            dists.truncate(effective_k);
-        }
-        dists.sort_unstable_by(cmp);
-        neighbors.push(dists.iter().map(|&(_, j)| j).collect());
-    }
+    // Each row's neighbour list depends only on the data and the total order below (ties
+    // broken by index), so computing rows in parallel gives the same lists. No RNG is drawn here.
+    let neighbors: Vec<Vec<usize>> = (0..n_minority)
+        .into_par_iter()
+        .map_init(
+            || Vec::with_capacity(n_minority - 1),
+            |dists: &mut Vec<((u8, f64), usize)>, i| {
+                dists.clear();
+                for j in 0..n_minority {
+                    if j != i {
+                        dists.push((euclidean_distance_key(&min_vecs[i], &min_vecs[j]), j));
+                    }
+                }
+                let cmp = |a: &((u8, f64), usize), b: &((u8, f64), usize)| {
+                    a.0 .0
+                        .cmp(&b.0 .0)
+                        .then_with(|| a.0 .1.total_cmp(&b.0 .1))
+                        .then_with(|| a.1.cmp(&b.1))
+                };
+                if effective_k < dists.len() {
+                    dists.select_nth_unstable_by(effective_k - 1, cmp);
+                    dists.truncate(effective_k);
+                }
+                dists.sort_unstable_by(cmp);
+                dists.iter().map(|&(_, j)| j).collect()
+            },
+        )
+        .collect();
 
     let n_orig = x_train.n_rows();
     let n_out = n_orig

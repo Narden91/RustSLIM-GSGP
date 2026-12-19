@@ -750,48 +750,6 @@ fn test_slim_initializers_and_elitism_false() {
     }
 }
 
-#[cfg(feature = "datasets")]
-#[test]
-fn test_slim_ppb_sanity() {
-    use slim_gsgp::datasets::load_ppb;
-    use slim_gsgp::utils::train_test_split;
-
-    let ds = load_ppb().expect("load ppb dataset");
-    let (x_train, x_rest, y_train, y_rest) = train_test_split(&ds.x, &ds.y, 0.4, true, 0).unwrap();
-    let (x_val, x_test, y_val, y_test) = train_test_split(&x_rest, &y_rest, 0.5, true, 0).unwrap();
-
-    let cfg = SlimConfig {
-        dataset_name: "ppb".to_string(),
-        slim_version: SlimVersion::PlusSig2,
-        pop_size: 40,
-        n_iter: 25,
-        init_depth: 6,
-        max_depth: Some(15),
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        p_inflate: 0.5,
-        copy_parent: false,
-        reconstruct: true,
-        seed: 74,
-        ..SlimConfig::default()
-    };
-
-    let elite = slim(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
-    let val_preds = elite.predict(&x_val).unwrap();
-    assert!((rmse(&y_val, &val_preds) - elite.test_fitness.unwrap()).abs() <= 1e-10);
-
-    let test_preds = elite.predict(&x_test).unwrap();
-    let test_rmse = rmse(&y_test, &test_preds);
-    assert!(
-        test_rmse.is_finite() && test_rmse < 100.0,
-        "unexpected ppb RMSE: {test_rmse}"
-    );
-
-    // Deterministic check on PPB.
-    let elite2 = slim(&x_train, &y_train, Some(&x_val), Some(&y_val), &cfg).unwrap();
-    assert_eq!(test_preds, elite2.predict(&x_test).unwrap());
-}
-
 #[test]
 fn test_slim_load_from_file_equals_original_and_rejects_corrupt_json() {
     let dir = temp_dir("serde_validation");

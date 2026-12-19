@@ -630,7 +630,9 @@ mod tests {
     }
 
     #[test]
-    fn validate_common_inputs_accepts_valid_and_rejects_invalid() {
+    fn validate_tournament_cap_ms_bounds_and_fitness_direction() {
+        // The full validate_common_inputs case list lives in tests/test_validate_inputs.rs;
+        // this keeps only the private MAX_TOURNAMENT_SIZE cap it cannot reach.
         let x_tr = sample_matrix(4, 2);
         let y_tr = [1.0, 2.0, 3.0, 4.0];
         let x_te = sample_matrix(2, 2);
@@ -655,142 +657,12 @@ mod tests {
             tournament_size: 2,
         };
         assert!(validate_common_inputs(&base).is_ok());
-
-        // Without elitism, default n_elites = 1 or 0 is allowed
-        let mut no_elit = base;
-        no_elit.elitism = false;
-        no_elit.n_elites = 0;
-        assert!(validate_common_inputs(&no_elit).is_ok());
-
-        // Mismatched shapes
-        let mut bad = base;
-        bad.y_train = &[1.0, 2.0];
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::ShapeMismatch { .. })
-        ));
-
-        let x_bad_cols = sample_matrix(2, 3);
-        let mut bad = base;
-        bad.x_test = Some(&x_bad_cols);
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::ShapeMismatch { .. })
-        ));
-
-        let mut bad = base;
-        bad.y_test = Some(&[1.0]);
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::ShapeMismatch { .. })
-        ));
-
-        let mut bad = base;
-        bad.x_test = None;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        // Non-finite values in X/y train/test
-        let x_nan = Matrix::from_rows(&[
-            vec![1.0, f64::NAN],
-            vec![2.0, 3.0],
-            vec![4.0, 5.0],
-            vec![6.0, 7.0],
-        ])
-        .unwrap();
-        let mut bad = base;
-        bad.x_train = &x_nan;
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::InvalidInput(_))
-        ));
-
-        let y_inf = [1.0, f64::INFINITY, 3.0, 4.0];
-        let mut bad = base;
-        bad.y_train = &y_inf;
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::InvalidInput(_))
-        ));
-
-        let x_te_inf = Matrix::from_rows(&[vec![1.0, f64::NEG_INFINITY], vec![2.0, 3.0]]).unwrap();
-        let mut bad = base;
-        bad.x_test = Some(&x_te_inf);
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::InvalidInput(_))
-        ));
-
-        let y_te_nan = [1.0, f64::NAN];
-        let mut bad = base;
-        bad.y_test = Some(&y_te_nan);
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::InvalidInput(_))
-        ));
-
-        // Invalid hyperparameters
-        let mut bad = base;
-        bad.pop_size = 0;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.n_iter = 0;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.init_depth = 1;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.init_depth = MAX_INIT_DEPTH + 1;
-        assert!(matches!(
-            validate_common_inputs(&bad),
-            Err(SlimError::InvalidConfig(_))
-        ));
-
-        let mut bad = base;
-        bad.prob_const = 1.5;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.prob_const = f64::NAN;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.tree_functions = &[];
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.tree_constants = &[];
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let nan_consts = [1.0, f64::INFINITY];
-        let mut bad = base;
-        bad.tree_constants = &nan_consts;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.n_jobs = 0;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.tournament_size = 1;
-        assert!(validate_common_inputs(&bad).is_err());
-
         let mut bad = base;
         bad.tournament_size = MAX_TOURNAMENT_SIZE + 1;
         assert!(matches!(
             validate_common_inputs(&bad),
             Err(SlimError::InvalidConfig(_))
         ));
-
-        let mut bad = base;
-        bad.n_elites = 0;
-        assert!(validate_common_inputs(&bad).is_err());
-
-        let mut bad = base;
-        bad.n_elites = 11;
-        assert!(validate_common_inputs(&bad).is_err());
 
         assert!(validate_ms_bounds(0.0, 1.0).is_ok());
         assert!(validate_ms_bounds(0.5, 0.5).is_ok());

@@ -2867,6 +2867,20 @@ fn append_stderr_context(base: String, stderr: &str) -> String {
     }
 }
 
+/// Rough relative run cost, `pop_size * n_iter * training rows`, used only to order dispatch.
+fn estimated_run_cost(
+    job: &PendingJob,
+    splits: &HashMap<(String, u64, SplitStrategy), StratifiedSplit>,
+) -> u128 {
+    let key = (
+        job.spec.key.dataset.clone(),
+        job.spec.key.split_seed,
+        job.spec.config.effective_split_strategy(),
+    );
+    let n_train = splits.get(&key).map_or(0, |s| s.train_indices.len());
+    job.spec.config.pop_size as u128 * job.spec.config.n_iter as u128 * n_train as u128
+}
+
 #[derive(Clone)]
 struct PendingJob {
     manifest_index: usize,
@@ -3737,6 +3751,13 @@ pub fn run_campaign_filtered(
         }
     }
 
+    // Start the costliest runs first so a long run does not start last and leave the other
+    // workers idle. Only dispatch order changes: seeds come from the run spec and rows keep
+    // their manifest_index. The stable sort keeps spec order for equal estimates.
+    pending_jobs
+        .make_contiguous()
+        .sort_by_cached_key(|job| std::cmp::Reverse(estimated_run_cost(job, &splits_by_key)));
+
     // Keep the rows of runs outside this slice. They are appended after the slice rows, so
     // `manifest_index` of every queued job stays valid and the report can count the slice alone.
     let n_slice_rows = manifest_rows.len();
@@ -3744,11 +3765,9 @@ pub fn run_campaign_filtered(
         let prior = load_json::<CampaignManifest>(&manifest_path)?;
         if prior.campaign_name == config.campaign_name {
             let in_slice: HashSet<&str> = specs.iter().map(|s| s.run_id.as_str()).collect();
-            let in_campaign: HashSet<&str> =
-                all_specs.iter().map(|s| s.run_id.as_str()).collect();
+            let in_campaign: HashSet<&str> = all_specs.iter().map(|s| s.run_id.as_str()).collect();
             manifest_rows.extend(prior.rows.into_iter().filter(|row| {
-                !in_slice.contains(row.run_id.as_str())
-                    && in_campaign.contains(row.run_id.as_str())
+                !in_slice.contains(row.run_id.as_str()) && in_campaign.contains(row.run_id.as_str())
             }));
         }
     }

@@ -1005,7 +1005,11 @@ fn library_config_ingestion_single_and_campaign_from_file_and_str() {
     bad_cls.test_fraction = 0.1;
     bad_cls.split_seed = single_class_seed;
     let err = run_from_config_str(&serde_json::to_string(&bad_cls).unwrap()).unwrap_err();
-    assert!(err.to_string().contains("y_test must contain at least one sample of each"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("y_test must contain at least one sample of each"),
+        "{err}"
+    );
 
     // 3. Campaign JSON via `run_from_config_file_with_options` (multiprocess) and `run_from_config_str_with_options`.
     let camp_cfg_path = tmp.path().join("camp_reg.json");
@@ -1155,7 +1159,12 @@ fn resumability_mismatch_corrupt_result_and_stale_manifest_overlay() {
     let mut cfg_min_changed = cfg_min.clone();
     cfg_min_changed.defaults.n_iter = 4;
     let threads = CampaignRunnerOptions::default();
-    assert_eq!(run_campaign_with_options(&cfg_min, &threads).unwrap().completed, 2);
+    assert_eq!(
+        run_campaign_with_options(&cfg_min, &threads)
+            .unwrap()
+            .completed,
+        2
+    );
     for _ in 0..2 {
         let rep = run_campaign_with_options(&cfg_min_changed, &threads).unwrap();
         assert_eq!((rep.configuration_mismatch, rep.completed), (2, 0));
@@ -1782,7 +1791,11 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
             ])
             .output()
             .expect("cli slice into shared dir");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let merged: CampaignManifest =
         serde_json::from_slice(&fs::read(out_both.join("manifest.json")).unwrap()).unwrap();
@@ -1791,5 +1804,8 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
     let mut want = vec![m1.rows[0].run_id.as_str(), m2.rows[0].run_id.as_str()];
     want.sort_unstable();
     assert_eq!(ids, want);
-    assert!(merged.rows.iter().all(|r| r.status == AttemptStatus::Completed));
+    assert!(merged
+        .rows
+        .iter()
+        .all(|r| r.status == AttemptStatus::Completed));
 }

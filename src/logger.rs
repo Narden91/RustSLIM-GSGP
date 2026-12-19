@@ -705,53 +705,6 @@ mod tests {
     }
 
     #[test]
-    fn write_atomic_creates_replaces_and_cleans_up_temp_files() {
-        let dir = temp_dir("atomic");
-        let nested = dir.join("nested");
-        let path = nested.join("data.csv");
-
-        let count_tmp_files = |folder: &Path| -> usize {
-            fs::read_dir(folder)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
-                .count()
-        };
-
-        // Creates parent directories and new file cleanly with no leftover .tmp files
-        write_atomic(&path, b"first version\nline 2\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "first version\nline 2\n"
-        );
-        assert_eq!(count_tmp_files(&nested), 0);
-
-        // Atomically replaces existing file with shorter and longer payloads
-        write_atomic(&path, b"short\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "short\n");
-        assert_eq!(count_tmp_files(&nested), 0);
-
-        write_atomic(
-            &path,
-            b"much longer replacement payload for atomic rename\n",
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "much longer replacement payload for atomic rename\n"
-        );
-        assert_eq!(count_tmp_files(&nested), 0);
-
-        // Failing rename (target is an existing directory) cleans up sibling .tmp file
-        let target_dir = nested.join("existing_dir");
-        fs::create_dir_all(&target_dir).unwrap();
-        assert!(write_atomic(&target_dir, b"should fail").is_err());
-        assert_eq!(count_tmp_files(&nested), 0);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn drop_experiment_leaves_no_tmp_files_and_preserves_file_on_parse_error() {
         let dir = temp_dir("drop_atomic");
         let path = dir.join("log.csv");

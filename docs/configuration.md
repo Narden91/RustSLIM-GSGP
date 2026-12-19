@@ -23,7 +23,7 @@ The solver maximizes `r2` and minimizes the other objectives. `mae_int` rounds p
 | --- | --- | --- |
 | `pop_size`, `n_iter` | 100, 1000 | Individuals and generations |
 | `n_jobs` | 1 | Solver threads |
-| `elitism`, `n_elites` | true, 1 | Retain the best individuals. `n_elites` must be smaller than `pop_size`. |
+| `elitism`, `n_elites` | true, 1 | Retain the best individuals. When `elitism` is true, `n_elites` must be at least 1 and smaller than `pop_size`. |
 | `tournament_size` | 2 | Candidates per tournament |
 | `initializer`, `init_depth` | `rhh`, 6 | Ramped half-and-half, `grow` or `full`. Depth range 2 to 20. |
 | `prob_const` | 0.2 | Probability of a constant terminal |
@@ -38,7 +38,7 @@ Set `algorithm.type` to `slim`, `gsgp` or `gp`. Put method settings inside `algo
 - SLIM `max_depth` defaults to 15. Use `null` for no limit. A finite limit must reach `init_depth + 6` unless `allow_shallow_max_depth` is true. Then it must reach `init_depth`.
 - SLIM and GSGP share mutation step bounds `ms_lower` and `ms_upper` (0 and 1). Keep `reconstruct` true to export a model.
 - GSGP defaults to crossover probability `p_xo` of 0. Choose `mutator` from `standard_two_trees` (default), `product_two_trees`, `standard_one_tree` or `product_one_tree`.
-- GP defaults to `max_depth` of 17 and `p_xo` of 0.8.
+- GP defaults to `max_depth` of 17 and `p_xo` of 0.8. With a finite `max_depth`, crossover retries when a child exceeds the limit. If every retry fails, it copies the parents.
 
 ## Preprocessing
 

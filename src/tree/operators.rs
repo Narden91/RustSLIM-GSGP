@@ -279,6 +279,9 @@ pub(crate) fn depth_if_replaced(
 /// when `d1 <= max_depth`, and only clones `c2` when `d2 <= max_depth` and either `need_second`
 /// is `true` or `c1` exceeded `max_depth`. Returns `None` if all `max_retries` fail.
 ///
+/// If either parent is a leaf, no subtree swap is possible: it skips the retries and returns
+/// clones of the parents that fit `max_depth` (`None` if neither fits or `max_retries == 0`).
+///
 /// `n1` and `n2` are the callers' cached node counts, passed in to skip a full tree walk.
 #[must_use]
 #[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.

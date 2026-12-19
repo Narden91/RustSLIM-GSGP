@@ -21,6 +21,8 @@ Use `campaign_name`, an optional `description`, `task`, `data_dir` and `output_d
 
 Choose `slim`, `gsgp` or `gp`. Include only axes that apply to the method and task. Set `clamp_init_depth_to_max` to cap each initial depth at the corresponding maximum. SLIM depth limits still apply.
 
+`pop_size_override` and `n_iter_override` must be at least 1. When `elitism` is true, `n_elites` must stay smaller than `pop_size_override`. `reconstruct_override` cannot be false for `gp`. Two experiments that share a run must resolve to the same execution settings, or validation fails.
+
 The runner combines axis values and derives a model seed for each run. Shared runs execute once. With `--primary-experiment-only`, only the first experiment that lists a shared run can select it.
 
 ## Execution

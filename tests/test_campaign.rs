@@ -594,6 +594,7 @@ fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
         let pred_lines: Vec<&str> = pred_text.lines().collect();
         assert_eq!(pred_lines[0], "sample_id,y_true,raw_score,pred_class");
         assert_eq!(pred_lines.len(), test_metrics.confusion.total() + 1);
+        let mut counts = [[0usize; 2]; 2];
         for line in pred_lines.iter().skip(1) {
             let cols: Vec<&str> = line.split(',').collect();
             assert_eq!(cols.len(), 4);
@@ -601,6 +602,17 @@ fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
             let score: f64 = cols[2].parse().unwrap();
             let pred: u8 = cols[3].parse().unwrap();
             assert_eq!(pred, u8::from(score > 0.0));
+            counts[cols[1].parse::<usize>().unwrap()][usize::from(pred)] += 1;
+        }
+        let matrix = test_metrics.confusion;
+        assert_eq!(counts, [[matrix.tn, matrix.fp], [matrix.fn_, matrix.tp]]);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(run_dir.join("result.json")).unwrap()).unwrap();
+        for split in ["train", "test"] {
+            let cm = &saved["metrics"][split]["confusion"];
+            for key in ["tn", "fp", "fn_", "tp"] {
+                assert!(cm[key].is_u64(), "missing {split} confusion count {key}");
+            }
         }
 
         let model_file = run_dir.join("model.json");
@@ -841,7 +853,7 @@ fn output_profiles_minimal_standard_full_strided_and_flat_sharding() {
     assert_eq!(rep_min_mismatch.configuration_mismatch, 2);
     assert_eq!(rep_min_mismatch.completed, 0);
 
-    // 2. Standard profile: result.json + predictions.csv + results.csv, NO model.json or per_gen.csv.
+    // 2. Standard records initialization and every generation without a model.
     let out_std = tmp.path().join("out_standard");
     let cfg_std = make_campaign(
         out_std.clone(),
@@ -856,7 +868,13 @@ fn output_profiles_minimal_standard_full_strided_and_flat_sharding() {
         let rdir = out_std.join(&row.artifact_dir);
         assert!(rdir.join("result.json").is_file());
         assert!(rdir.join("predictions.csv").is_file());
-        assert!(!rdir.join("per_gen.csv").exists());
+        let history = fs::read_to_string(rdir.join("per_gen.csv")).unwrap();
+        let generations: Vec<usize> = history
+            .lines()
+            .skip(1)
+            .map(|line| line.split_once(',').unwrap().0.parse().unwrap())
+            .collect();
+        assert_eq!(generations, (0..=12).collect::<Vec<_>>());
         assert!(!rdir.join("model.json").exists());
     }
     let std_csv = fs::read_to_string(rep_std.results_csv_path.as_ref().unwrap()).unwrap();
@@ -875,6 +893,21 @@ fn output_profiles_minimal_standard_full_strided_and_flat_sharding() {
     // Resuming Standard skips all runs.
     let rep_std_resume = run_campaign_with_options(&cfg_std, &opts).expect("standard resume");
     assert_eq!(rep_std_resume.skipped_existing, 2);
+
+    // A previous stride can leave a valid file with gaps in the requested history.
+    let path = out_std
+        .join(&std_manifest.rows[0].artifact_dir)
+        .join("per_gen.csv");
+    let history = fs::read_to_string(&path).unwrap();
+    let sparse = history
+        .lines()
+        .filter(|line| !line.starts_with("1,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, sparse).unwrap();
+    let repaired = run_campaign_with_options(&cfg_std, &opts).unwrap();
+    assert_eq!(repaired.skipped_existing, 1);
+    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 14);
 
     // 3. Full profile with per_gen_stride = 5, n_iter = 12, and flat (unsharded) runs/{run_id}/.
     let out_full = tmp.path().join("out_full_stride");
@@ -1500,10 +1533,12 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
         .join(&reg_run_id);
     assert!(reg_run_dir.join("result.json").is_file());
     assert!(reg_run_dir.join("predictions.csv").is_file());
+    assert!(reg_run_dir.join("per_gen.csv").is_file());
     assert!(!reg_run_dir.join("model.json").exists());
 
     reg_cfg.output_dir = tmp.path().join("compact");
     reg_cfg.output.save_predictions = Some(false);
+    reg_cfg.output.save_per_gen = Some(false);
     reg_cfg.save_to_file(&reg_single_path).unwrap();
     let direct = Command::new(&bin).arg(&reg_single_path).output().unwrap();
     assert!(

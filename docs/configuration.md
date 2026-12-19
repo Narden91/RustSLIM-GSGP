@@ -48,15 +48,21 @@ Set these fields in `preprocessing`.
 - For binary classification, `encode_minority_as_one` defaults to false. Enable it to label the less frequent class 1 using the full dataset before the split.
 - `imbalance_treatment` defaults to `none`. For classification, `smote` adds minority samples to the training set only. `smote_k_neighbors` defaults to 5.
 
-See [output settings](results.md), [sweeps](sweeps.md) and the [Rust API](rust.md).
+## Output
+
+The default `standard` profile saves `result.json`, `predictions.csv` and `per_gen.csv`. The `full` profile also saves and checks the model when reconstruction is enabled. Choose `minimal` to skip per-run files by default.
+
+Set `output.per_gen_stride` to record fewer generations. Generation 0 and the final generation are always included when history is enabled. Set `output.save_per_gen` to `false` to skip history.
+
+For binary classification, find the training and test confusion matrices in `result.json`. See [result files and output settings](results.md).
 
 ## Commands
 
 Use the [CLI](cli.md) executable on your path or replace `slim_campaign` with `cargo run --release --`.
 
 ```sh
-# Write a starter config (regression | classification | regression-sweep | classification-sweep)
-slim_campaign init-config --template regression-sweep --data-dir ./data/regression --out-dir ./results/demo --config ./demo.json --output-profile minimal
+# Write a sweep config with generation history
+slim_campaign init-config --template regression-sweep --data-dir ./data/regression --out-dir ./results/demo --config ./demo.json
 
 # Validate a config and print expanded run counts
 slim_campaign inspect-config --config configs/regression_sweep.json

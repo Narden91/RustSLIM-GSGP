@@ -19,4 +19,6 @@ For repeated runs, build once with `cargo build --release --bin slim_campaign`. 
 
 Use `--out-dir`, `--splits-dir` or `--output-profile` with `run` to override the corresponding settings. Sweep runs also accept `--workers`, `--mode`, `--no-resume` and `--timeout-secs`.
 
+The `--output-profile` flag selects the base profile. Explicit `output` fields in the config still take precedence. With `standard` or `full`, look for `per_gen.csv` in each run directory. For binary classification, the confusion matrices are in `result.json`. See [results](results.md).
+
 To select a subset, repeat `--experiment` or `--dataset` on `inspect-config` and `run`. `--primary-experiment-only` needs at least one `--experiment`. With numbered runs, each subset updates `manifest.json` and `results.csv` under `<output_dir>/campaigns/<campaign_name>/`. Other rows stay in place. Pass that campaign directory to `status --out-dir`. See [examples](configuration.md#commands). Use `--help` after a command for its full syntax.

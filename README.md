@@ -56,7 +56,7 @@ cargo run --release -- config.json
 cargo run --release -- configs/classification_slim.json
 ```
 
-The [starter configuration](config.json) saves metrics and the final model in `results/slim/concrete_strength/run_001/`. Each new run gets the next number. See [results](docs/results.md) for the file layout and tree plots.
+The [starter configuration](config.json) saves metrics, generation history and the final model in `results/slim/concrete_strength/run_001/`. Each new run gets the next number. Open `per_gen.csv` to follow evolution. For binary classification, see the [confusion matrices](docs/results.md#binary-classification-confusion-matrices) in `result.json`.
 
 ### Repeat a fit on one split
 

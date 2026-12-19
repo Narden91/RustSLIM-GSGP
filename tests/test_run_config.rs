@@ -290,7 +290,12 @@ fn output_config_profiles_overrides_and_validation() {
     assert_eq!(std_res.profile, OutputProfile::Standard);
     assert!(std_res.save_result_json);
     assert!(std_res.save_predictions);
-    assert!(!std_res.save_per_gen);
+    assert!(std_res.save_per_gen);
+    let no_history = OutputConfig {
+        save_per_gen: Some(false),
+        ..OutputConfig::default()
+    };
+    assert!(!no_history.resolved().unwrap().save_per_gen);
     assert!(!std_res.save_model);
     assert!(!std_res.validate_reloaded_model);
     assert!(std_res.compact_json);

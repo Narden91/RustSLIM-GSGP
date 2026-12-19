@@ -9,7 +9,7 @@ use crate::types::{Result, SlimError, SlimVersion};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::Path;
 
 pub(super) const RESULT: &str = "result.json";
@@ -29,11 +29,57 @@ impl ResolvedOutputConfig {
     }
 
     // The coordinator validates result.json separately against the run and split hashes.
-    pub(super) fn has_companion_files(self, dir: &Path) -> bool {
-        (!self.save_predictions || dir.join(PREDICTIONS).is_file())
-            && (!self.save_per_gen || dir.join(PER_GEN).is_file())
+    pub(super) fn has_companion_files(
+        self,
+        dir: &Path,
+        task: TaskKind,
+        n_iter: usize,
+    ) -> Result<bool> {
+        Ok((!self.save_predictions || dir.join(PREDICTIONS).is_file())
             && (!self.save_model || dir.join(MODEL).is_file())
+            && (!self.save_per_gen || complete_history(dir, task, n_iter, self.per_gen_stride)?))
     }
+}
+
+pub(super) fn per_gen_header(task: TaskKind) -> &'static str {
+    match task {
+        TaskKind::BinaryClassification => {
+            "generation,elite_train_objective,elite_test_ordinary_rmse,elite_test_balanced_rmse,\
+             elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs"
+        }
+        TaskKind::Regression => {
+            "generation,elite_train_objective,elite_test_rmse,elite_test_r2,\
+             elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs"
+        }
+    }
+}
+
+// A completed fit may have used a different stride. Check the requested rows before skipping it.
+fn complete_history(dir: &Path, task: TaskKind, n_iter: usize, stride: usize) -> io::Result<bool> {
+    let file = match File::open(dir.join(PER_GEN)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let header = per_gen_header(task);
+    if line.trim_end() != header {
+        return Ok(false);
+    }
+    let columns = header.split(',').count();
+    for generation in (0..n_iter).step_by(stride).chain(std::iter::once(n_iter)) {
+        line.clear();
+        reader.read_line(&mut line)?;
+        let mut fields = line.trim_end().split(',');
+        if fields.next().and_then(|v| v.parse::<usize>().ok()) != Some(generation)
+            || fields.try_fold(1, |n, value| (!value.is_empty()).then_some(n + 1)) != Some(columns)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(reader.fill_buf()?.is_empty())
 }
 
 pub(super) fn relative_run_artifact_dir(

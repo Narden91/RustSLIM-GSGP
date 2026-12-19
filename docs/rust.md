@@ -26,4 +26,6 @@ fn main() -> Result<()> {
 
 Use `ConfigDocument::from_file` to parse a [configuration](configuration.md) without training. For an embedded [sweep](sweeps.md), choose `execution.mode` of `threads` to avoid a separate worker executable.
 
+The configuration runner saves `per_gen.csv` under the standard and full profiles by default. When you call a solver directly, use its `*_with_observer` function to receive generation data. For binary classification, `TaskMetrics::as_binary_classification` gives access to the train and test metrics, each with a `confusion` field. See [result files](results.md).
+
 Run `cargo doc --no-deps --open` for the local API reference.

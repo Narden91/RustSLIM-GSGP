@@ -43,4 +43,10 @@ Shared runs execute once. With `--primary-experiment-only`, only the first exper
 
 `execution.mode` defaults to `multiprocess` with `workers` set to 4. Set `worker_timeout_secs` only for this mode. Choose `threads` for one process. Each run uses one solver thread. `enforce_single_thread_workers` defaults to `true`.
 
-`max_retries` defaults to 0. With `resume` enabled by default, repeat the same command to skip matching completed runs. If the settings of a completed run change, resume does not run it again. The run gets the status `CONFIGURATION_MISMATCH` and keeps its old results. Restore the settings or use a fresh output directory. Use a fresh output directory after a data change. See [CLI filters](cli.md) and [result files](results.md).
+`max_retries` defaults to 0. With `resume` enabled by default, repeat the command to reuse matching completed runs with the required files. If an existing run ID has a different execution or split hash, the runner reports `CONFIGURATION_MISMATCH`. Restore the settings or use a fresh output directory. Use a fresh output directory after a data change. See [CLI filters](cli.md).
+
+## Run files
+
+Use the `artifact_dir` column in the numbered sweep's `results.csv` to locate each run. The path starts at `output_dir`. With the default `standard` profile, open `per_gen.csv` for the elite's progress and `result.json` for final metrics. Binary classification results include training and test confusion matrices.
+
+If a previous sweep lacks the history required by the current output settings, resume reruns those fits. See [generation history and output profiles](results.md#output-settings).

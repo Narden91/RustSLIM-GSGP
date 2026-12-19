@@ -442,7 +442,7 @@ impl FromStr for ExecutionMode {
 pub enum OutputProfile {
     /// Summary CSV and manifest only (lightest disk footprint).
     Minimal,
-    /// Per-run `result.json` and `predictions.csv` plus campaign summary CSV (default).
+    /// Per-run `result.json`, `predictions.csv` and `per_gen.csv` plus campaign summary CSV (default).
     #[default]
     Standard,
     /// Full audit trail: `result.json`, `predictions.csv`, `per_gen.csv`, `model.json`, and reload validation.
@@ -1151,10 +1151,10 @@ pub struct OutputConfig {
     /// Override whether per-run `predictions.csv` is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_predictions: Option<bool>,
-    /// Override whether per-generation `per_gen.csv` is written.
+    /// Override generation history in `per_gen.csv`. Standard and full enable it by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_per_gen: Option<bool>,
-    /// Record every `k`-th generation in `per_gen.csv` (`>= 1`, default: `1`).
+    /// Record generation 0, every `k`-th generation and the final generation (`k >= 1`, default `1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_gen_stride: Option<usize>,
     /// Decimal digits for `per_gen.csv` floating-point columns (`1..=17`, default: `Some(6)`).
@@ -1256,7 +1256,7 @@ impl OutputConfig {
 
         let (base_result, base_preds, base_per_gen, base_model, base_reload) = match self.profile {
             OutputProfile::Minimal => (false, false, false, false, false),
-            OutputProfile::Standard => (true, true, false, false, false),
+            OutputProfile::Standard => (true, true, true, false, false),
             OutputProfile::Full => (true, true, true, true, true),
         };
 

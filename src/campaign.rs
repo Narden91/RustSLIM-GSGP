@@ -1414,20 +1414,8 @@ impl PerGenCapture {
 
 fn format_per_gen_csv(rows: &[PerGenRow], task: TaskKind, precision: Option<usize>) -> String {
     let mut out = String::with_capacity(rows.len().saturating_mul(72).saturating_add(128));
-    match task {
-        TaskKind::BinaryClassification => {
-            out.push_str(
-                "generation,elite_train_objective,elite_test_ordinary_rmse,elite_test_balanced_rmse,\
-                 elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs\n",
-            );
-        }
-        TaskKind::Regression => {
-            out.push_str(
-                "generation,elite_train_objective,elite_test_rmse,elite_test_r2,\
-                 elite_nodes,elite_depth,mean_pop_nodes,elapsed_secs\n",
-            );
-        }
-    }
+    out.push_str(output::per_gen_header(task));
+    out.push('\n');
     for row in rows {
         let _ = write!(out, "{},", row.generation);
         push_csv_f64(&mut out, row.elite_train_objective, precision);
@@ -3449,7 +3437,11 @@ pub fn run_campaign_filtered(
                             );
                         } else if existing.status == AttemptStatus::Completed
                             && existing.validation.valid
-                            && resolved_output.has_companion_files(&abs_artifact_dir)
+                            && resolved_output.has_companion_files(
+                                &abs_artifact_dir,
+                                spec.config.task,
+                                spec.config.n_iter,
+                            )?
                         {
                             queue_run = false;
                             initial_status = AttemptStatus::Completed;
@@ -3520,7 +3512,11 @@ pub fn run_campaign_filtered(
                     && (prior.status == AttemptStatus::Completed
                         || (prior.status == AttemptStatus::ConfigurationMismatch
                             && prior.summary.is_some()))
-                    && resolved_output.has_companion_files(&abs_artifact_dir)
+                    && resolved_output.has_companion_files(
+                        &abs_artifact_dir,
+                        spec.config.task,
+                        spec.config.n_iter,
+                    )?
                 {
                     queue_run = false;
                     initial_status = AttemptStatus::Completed;

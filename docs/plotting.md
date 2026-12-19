@@ -2,6 +2,8 @@
 
 Browse the [nine figures and captions](figures/captions.md) or repeat the study below. The study uses its own [Rust example](../examples/experiment.rs) with settings independent of `config.json`.
 
+For a single run or a sweep, use the run's `per_gen.csv` to plot metrics by generation. Use the saved `model.json` to plot the final SLIM tree. See the [generation columns](results.md#generation-history) and [tree plotting command](results.md#plot-the-final-slim-tree).
+
 The concrete strength example fits one model with seed 74. The heating load example compares inflation probabilities of 0.2 and 0.7 with seeds 1 through 15. Both studies use a 70/30 split with split seed 0.
 
 ## Generate the study

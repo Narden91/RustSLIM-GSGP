@@ -15,14 +15,17 @@ results/
       index.csv
       run_001/
         result.json
+        per_gen.csv
         model.json
       run_002/
         result.json
+        per_gen.csv
         model.json
   gp/
     concrete_strength/
       run_001/
         result.json
+        per_gen.csv
   campaigns/
     repeat_slim/
       results.csv
@@ -43,6 +46,27 @@ For standalone runs, open `index.csv` in the dataset folder. It lists each stand
 | `model.json` | Model for reuse and optional reload checks |
 
 To repeat a standalone run, save the `config` object from `result.json` as a JSON file. A numbered standalone run always gets a new folder. Repeating the same settings keeps the same seeds. Use the same data, row order and working directory.
+
+## Binary classification confusion matrices
+
+Open `result.json` and read `metrics.train.confusion` for the training set or `metrics.test.confusion` for the held-out test set. Each object contains four counts.
+
+| Actual class | Predicted 0 | Predicted 1 |
+| --- | --- | --- |
+| 0 | `tn` (true negatives) | `fp` (false positives) |
+| 1 | `fn_` (false negatives) | `tp` (true positives) |
+
+The positive class is 1. A raw score above zero predicts 1. A score of zero predicts 0. Check `minority_encoding` for the original label mapping when you enable minority encoding. The training counts cover the original training rows before oversampling.
+
+## Generation history
+
+The standard and full profiles write `per_gen.csv` at the end of each run. The default stride of 1 records initialization (generation 0) and every generation through `n_iter`. A run with 100 generations has 101 data rows.
+
+Each row reports the elite's training objective, two test metrics, node count, depth, mean population size in nodes and elapsed time. Regression uses RMSE and R². Binary classification uses ordinary and class-balanced sigmoid RMSE.
+
+Test evaluation adds work each generation. Use a separate validation set for model selection. Choosing the best generation from test scores biases the final evaluation.
+
+On resume, the runner checks the generation sequence against the requested stride. Missing or incomplete histories cause the affected fits to run again. Set `output.save_per_gen` to `false` to skip history.
 
 ## Plot the final SLIM tree
 
@@ -67,7 +91,7 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 | Profile | Per-run files |
 | --- | --- |
 | `minimal` | None. A standalone run prints metrics without a result file. |
-| `standard` (default) | Result and predictions |
+| `standard` (default) | Result, predictions and generation history |
 | `full` | All four files with a model reload check |
 
 - Set `save_result_json`, `save_predictions`, `save_per_gen` or `save_model` individually. Model export requires reconstruction. `validate_reloaded_model` compares predictions after reload.

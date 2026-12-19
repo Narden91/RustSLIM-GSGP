@@ -22,7 +22,7 @@ static THREAD_POOL_CACHE: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>
 ///
 /// Uses `ChaCha8Rng::seed_from_u64(seed)` when `shuffle` is true, with
 /// `split = floor(p_test * n_samples)`, `test = indices[..split]`, and
-/// `train = indices[split..]`, matching Python `slim_gsgp.utils.utils.train_test_split`.
+/// `train = indices[split..]`.
 pub fn train_test_split_indices(
     n_samples: usize,
     p_test: f64,
@@ -128,7 +128,7 @@ pub fn sample_uniform<R: Rng>(lower: f64, upper: f64, rng: &mut R) -> f64 {
     }
 }
 
-/// Population standard deviation (`ddof = 0`), matching `numpy.std`.
+/// Population standard deviation (`ddof = 0`).
 ///
 /// Returns `0.0` for empty slices and exact `0.0` for finite constant slices.
 /// Falls back to overflow-safe rescaling when large magnitudes would overflow squared deviations.

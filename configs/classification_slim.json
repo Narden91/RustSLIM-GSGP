@@ -1,7 +1,7 @@
 {
   "task": "binary_classification",
   "dataset": "breast_cancer",
-  "data_dir": "./data",
+  "data_dir": "./data/classification",
   "output_dir": "./results/classification_slim",
   "objective": "balanced_sigmoid_rmse",
   "sigma": 1.0,
@@ -20,6 +20,7 @@
     "encode_minority_as_one": true
   },
   "output": {
-    "profile": "standard"
+    "profile": "standard",
+    "save_predictions": false
   }
 }

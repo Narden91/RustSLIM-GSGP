@@ -1,7 +1,7 @@
 {
   "task": "regression",
   "dataset": "concrete_strength",
-  "data_dir": "./data",
+  "data_dir": "./data/regression",
   "output_dir": "./results/regression_slim",
   "objective": "rmse",
   "algorithm": {
@@ -9,6 +9,7 @@
     "version": "SLIM+SIG2"
   },
   "output": {
-    "profile": "standard"
+    "profile": "standard",
+    "save_predictions": false
   }
 }

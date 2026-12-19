@@ -12,8 +12,7 @@ use crate::utils::{
 use serde::Serialize;
 use std::path::PathBuf;
 
-/// Configuration for [`slim`](super::slim), matching `slim_gsgp.config.slim_config` and
-/// `main_slim.py` defaults.
+/// Configuration for [`slim`](super::slim).
 #[derive(Debug, Clone)]
 pub struct SlimConfig {
     /// Human-readable dataset label written to CSV logs and verbose progress tables.

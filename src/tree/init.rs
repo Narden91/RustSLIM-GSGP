@@ -17,7 +17,7 @@ pub struct TreeSpec<'a> {
 
 /// Generates a random tree using the Grow method up to `depth`.
 ///
-/// Mirrors Python `create_grow_random_tree`: when `first_call` is `true`, the root is forced
+/// When `first_call` is `true`, the root is forced
 /// to be a function node (falling back to a leaf if `spec.functions` is empty); on recursive
 /// calls, a leaf is chosen whenever `depth <= 1` or with probability `p_terminal`.
 ///
@@ -69,7 +69,7 @@ fn create_grow_random_tree_inner<R: Rng>(
     }
 }
 
-/// Generates a full random tree of exact `depth` (matching Python `create_full_random_tree`).
+/// Generates a full random tree of exact `depth`.
 ///
 /// Falls back to a leaf when `depth <= 1` or `spec.functions` is empty.
 ///
@@ -91,10 +91,6 @@ pub fn create_full_random_tree<R: Rng>(depth: usize, spec: &TreeSpec<'_>, rng: &
 }
 
 /// Initializes a population of `pop_size` trees using `Grow`, `Full`, or Ramped Half-and-Half.
-///
-/// For `InitializerKind::Full`, this produces exactly `pop_size` trees, fixing the upstream
-/// Python `initializers.full` off-by-one bug (`range(2, init_pop_size + 1)` returning
-/// `pop_size - 1` trees).
 ///
 /// # Panics
 ///
@@ -193,7 +189,7 @@ mod tests {
         assert_eq!(full_leaf.depth(), 1);
         let grow_non_first = create_grow_random_tree(1, &spec, false, &mut rng);
         assert_eq!(grow_non_first.depth(), 1);
-        // first_call=true with depth=1 mirrors Python (forces binary root with leaf children).
+        // The first call forces a binary root even at depth 1.
         let grow_first = create_grow_random_tree(1, &spec, true, &mut rng);
         assert_eq!(grow_first.depth(), 2);
 
@@ -216,7 +212,6 @@ mod tests {
         assert_eq!(grow_pop.len(), 25);
         assert!(grow_pop.iter().all(|t| (2..=5).contains(&t.depth())));
 
-        // Full fixes Python's off-by-one bug and returns exact pop_size.
         let full_pop = initialize_trees(InitializerKind::Full, 25, 4, &spec, &mut rng);
         assert_eq!(full_pop.len(), 25);
         assert!(full_pop

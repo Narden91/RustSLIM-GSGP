@@ -17,9 +17,7 @@ const PARALLEL_UNIQUE_THRESHOLD: usize = 16;
 /// precision collapse when `min_val > 2^53`, and switches to an `O(len log len)` / `O(len)`
 /// memory path when `n_niches > node_counts.len()` so large `n_niches` cannot exhaust memory.
 ///
-/// Note: upstream Python `GP/gp.py` passes nested `ind.repr_` tuples to `len(ind) - 1`,
-/// whereas this function takes actual tree `node_counts` directly and returns `0.0` cleanly
-/// for empty populations, `n_niches <= 1`, or degenerate `min == max`.
+/// Returns `0.0` for empty populations, `n_niches <= 1`, or equal node counts.
 #[must_use]
 pub fn niche_entropy(node_counts: &[usize], n_niches: usize) -> f64 {
     if node_counts.is_empty() || n_niches <= 1 {
@@ -488,7 +486,7 @@ pub(crate) fn gsgp_pop_div_from_vectors_clamped_with_pool(
 }
 
 /// Semantic population diversity as average pairwise Euclidean distance:
-/// `sum_{i, j} ||v_i - v_j||_2 / N^2`, matching `slim_gsgp.utils.diversity.gsgp_pop_div_from_vectors`.
+/// `sum_{i, j} ||v_i - v_j||_2 / N^2`.
 ///
 /// Exploits symmetry of the distance matrix (`2 * sum_{i < j} d(i, j) / N^2`), handles
 /// overflow-safe Euclidean norms on large finite vectors, and returns `0.0` for empty or

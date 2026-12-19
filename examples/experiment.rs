@@ -342,10 +342,6 @@ mod app {
         );
         println!("Saved experiment bundle: {}", exp.root().display());
         println!("Manifest: {}", manifest_path.display());
-        println!(
-            "Generate plots: python scripts/plot_experiment.py {}",
-            exp.root().display()
-        );
         Ok(())
     }
 }

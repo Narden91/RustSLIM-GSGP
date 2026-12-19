@@ -244,8 +244,7 @@ impl Drop for GsgpNode {
 /// GSGP individual storing cached training/testing semantics and an optional shared DAG.
 ///
 /// Base and random expression trees are evaluated with `[CLAMP_MIN, CLAMP_MAX]` (`[-1e12, 1e12]`)
-/// clamping at every binary node, harmonizing upstream Python `GSGP/representations/tree_utils.py`
-/// (which had an asymmetric `1e13` upper bound typo).
+/// clamping at every binary node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GsgpTree {
     /// Optional shared expression DAG (`Some` when `reconstruct` was enabled).

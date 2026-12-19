@@ -273,7 +273,6 @@ fn test_validate_ms_bounds_and_enum_parsers() {
         ));
     }
 
-    // String / numeric enum parsers mirror Python's invalid string / level validation
     assert_eq!(
         SlimVersion::from_name("slim+sig2").unwrap(),
         SlimVersion::PlusSig2

@@ -11,13 +11,14 @@ categories = ["algorithms", "science", "mathematics"]
 exclude = [
     ".agents/",
     ".claude/",
+    "data/SLIM_ACM_TELO/",
+    "manuscript/",
     "docs/report/",
-    "figures/",
+    "/figures/",
     "graft/",
     "log/",
     "results/",
-    "scripts/",
-    "slim-main/",
+    "scripts/__pycache__/",
     "*.csv",
 ]
 

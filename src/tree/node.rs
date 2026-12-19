@@ -440,9 +440,7 @@ impl ExprNode {
     /// Evaluates the expression tree over feature matrix `x`.
     ///
     /// Terminal indices are validated against `x.n_cols()`. Every binary node output is
-    /// clamped to `[CLAMP_MIN, CLAMP_MAX]` (`±1e12`), matching Python `GP._execute_tree`
-    /// and harmonizing the asymmetric `1e13` upper-bound typo in Python
-    /// `GSGP/representations/tree_utils.py`.
+    /// clamped to `[CLAMP_MIN, CLAMP_MAX]` (`±1e12`).
     pub fn eval(&self, x: &Matrix) -> Result<Vec<f64>> {
         let mut scratch = EvalScratch::new();
         self.eval_with_scratch(x, &mut scratch)
@@ -674,7 +672,7 @@ impl ExprNode {
         }
     }
 
-    /// Formats the tree as Python's nested tuple representation, e.g. `('add', 'x0', 'constant_2')`.
+    /// Formats the tree as nested tuples, e.g. `('add', 'x0', 'constant_2')`.
     #[must_use]
     pub fn format_tuple(&self) -> String {
         self.to_string()

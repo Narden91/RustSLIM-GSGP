@@ -1,0 +1,40 @@
+{
+  "task": "regression",
+  "dataset": "concrete_strength",
+  "data_dir": "./data/regression",
+  "output_dir": "./results/slim",
+  "objective": "rmse",
+  "split_strategy": "random",
+  "test_fraction": 0.3,
+  "split_seed": 42,
+  "model_seed": null,
+  "pop_size": 100,
+  "n_iter": 1000,
+  "n_jobs": 1,
+  "elitism": true,
+  "n_elites": 1,
+  "tournament_size": 2,
+  "initializer": "rhh",
+  "init_depth": 6,
+  "prob_const": 0.2,
+  "tree_functions": ["add", "subtract", "multiply", "divide"],
+  "tree_constants": [2, 3, 4, 5, -1],
+  "algorithm": {
+    "type": "slim",
+    "version": "SLIM+SIG2",
+    "max_depth": 15,
+    "allow_shallow_max_depth": false,
+    "p_inflate": 0.2,
+    "ms_lower": 0.0,
+    "ms_upper": 1.0,
+    "copy_parent": true,
+    "reconstruct": true
+  },
+  "preprocessing": {
+    "scale_features": false
+  },
+  "output": {
+    "profile": "standard",
+    "save_predictions": false
+  }
+}

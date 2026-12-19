@@ -93,78 +93,82 @@ impl BenchmarkDataset {
         match self {
             Self::ResidBuildSalePrice => BenchmarkSpec::new(
                 "resid_build_sale_price",
-                include_str!("../../data/resid_build_sale_price.txt"),
+                include_str!("../../data/regression/resid_build_sale_price.txt"),
                 WHITESPACE_NO_HEADER,
             ),
             Self::Istanbul => BenchmarkSpec::new(
                 "istanbul",
-                include_str!("../../data/istanbul.txt"),
+                include_str!("../../data/regression/istanbul.txt"),
                 WHITESPACE_NO_HEADER,
             ),
             Self::Airfoil => BenchmarkSpec::new(
                 "airfoil",
-                include_str!("../../data/airfoil.txt"),
+                include_str!("../../data/regression/airfoil.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::BikeSharing => BenchmarkSpec::new(
                 "bike_sharing",
-                include_str!("../../data/bike_sharing_day.txt"),
+                include_str!("../../data/regression/bike_sharing_day.txt"),
                 CSV_WITH_HEADER_AND_INDEX,
             ),
             Self::Boston => BenchmarkSpec::new(
                 "boston",
-                include_str!("../../data/boston.txt"),
+                include_str!("../../data/regression/boston.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::BreastCancer => BenchmarkSpec::new(
                 "breast_cancer",
-                include_str!("../../data/breast_cancer.txt"),
+                include_str!("../../data/classification/breast_cancer.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::ConcreteSlump => BenchmarkSpec::new(
                 "concrete_slump",
-                include_str!("../../data/concrete_slump.txt"),
+                include_str!("../../data/regression/concrete_slump.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::ConcreteStrength => BenchmarkSpec::new(
                 "concrete_strength",
-                include_str!("../../data/concrete_strength.txt"),
+                include_str!("../../data/regression/concrete_strength.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::Diabetes => BenchmarkSpec::new(
                 "diabetes",
-                include_str!("../../data/diabetes.txt"),
+                include_str!("../../data/regression/diabetes.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::EfficiencyHeating => BenchmarkSpec::new(
                 "efficiency_heating",
-                include_str!("../../data/efficiency_heating.txt"),
+                include_str!("../../data/regression/efficiency_heating.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::EfficiencyCooling => BenchmarkSpec::new(
                 "efficiency_cooling",
-                include_str!("../../data/efficiency_cooling.txt"),
+                include_str!("../../data/regression/efficiency_cooling.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::ForestFires => BenchmarkSpec::new(
                 "forest_fires",
-                include_str!("../../data/forest_fires.txt"),
+                include_str!("../../data/regression/forest_fires.txt"),
                 CSV_WITH_HEADER,
             ),
             Self::ParkinsonUpdrs => BenchmarkSpec::new(
                 "parkinson_updrs",
-                include_str!("../../data/parkinson_total_UPDRS.txt"),
+                include_str!("../../data/regression/parkinson_total_UPDRS.txt"),
                 CSV_WITH_HEADER,
             ),
-            Self::Ld50 => {
-                BenchmarkSpec::new("ld50", include_str!("../../data/ld50.txt"), CSV_WITH_HEADER)
-            }
-            Self::Ppb => {
-                BenchmarkSpec::new("ppb", include_str!("../../data/ppb.txt"), CSV_WITH_HEADER)
-            }
+            Self::Ld50 => BenchmarkSpec::new(
+                "ld50",
+                include_str!("../../data/regression/ld50.txt"),
+                CSV_WITH_HEADER,
+            ),
+            Self::Ppb => BenchmarkSpec::new(
+                "ppb",
+                include_str!("../../data/regression/ppb.txt"),
+                CSV_WITH_HEADER,
+            ),
             Self::Bioav => BenchmarkSpec::new(
                 "bioav",
-                include_str!("../../data/bioavailability.txt"),
+                include_str!("../../data/regression/bioavailability.txt"),
                 CSV_WITH_HEADER,
             ),
         }

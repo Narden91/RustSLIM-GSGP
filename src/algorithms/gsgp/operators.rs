@@ -70,7 +70,7 @@ pub(super) fn geometric_crossover_semantics_into(
 }
 
 /// Geometric crossover semantics: `parent1 * r + (1 - r) * parent2`, where `r` is the
-/// sigmoid-transformed random-tree semantics (matching Python `geometric_crossover`).
+/// sigmoid-transformed random-tree semantics.
 ///
 /// Exact endpoints (`r == 0.0` returning `parent2`, `r == 1.0` returning `parent1`) avoid
 /// `Inf * 0.0 = NaN` when an unselected parent overflowed.
@@ -120,7 +120,7 @@ fn standard_geometric_mutation_semantics_into(
 }
 
 /// Standard two-tree geometric mutation semantics: `parent + ms * (r1 - r2)`, where `r1` and `r2`
-/// are sigmoid-transformed random-tree semantics (matching Python `standard_geometric_mutation`).
+/// are sigmoid-transformed random-tree semantics.
 ///
 /// # Panics
 ///
@@ -155,7 +155,7 @@ fn standard_one_tree_mutation_semantics_into(
 }
 
 /// Standard one-tree geometric mutation semantics: `parent + ms * (1 - 2 / (1 + |r1|))`
-/// using raw `r1` semantics (matching Python `standard_one_tree_geometric_mutation`).
+/// using raw `r1` semantics.
 ///
 /// # Panics
 ///
@@ -198,7 +198,7 @@ fn product_two_trees_mutation_semantics_into(
 }
 
 /// Product two-tree geometric mutation semantics: `parent * (1 + ms * (r1 - r2))`, where `r1`
-/// and `r2` are sigmoid-transformed semantics (matching Python `product_two_trees_geometric_mutation`).
+/// and `r2` are sigmoid-transformed semantics.
 ///
 /// # Panics
 ///
@@ -233,7 +233,7 @@ fn product_one_tree_mutation_semantics_into(
 }
 
 /// Product one-tree geometric mutation semantics: `parent * (1 + ms * (1 - 2 / (1 + |r1|)))`
-/// using raw `r1` semantics (matching Python `product_one_trees_geometric_mutation`).
+/// using raw `r1` semantics.
 ///
 /// # Panics
 ///
@@ -525,8 +525,7 @@ pub(super) fn apply_one_tree_and_eval(
     }
 }
 
-/// Computes symbolic `(nodes, depth)` for geometric crossover offspring, matching Python
-/// `nested_nodes_calculator` and `nested_depth_calculator`.
+/// Computes symbolic `(nodes, depth)` for geometric crossover offspring.
 #[must_use]
 pub(super) fn crossover_size(
     p1_nodes: usize,

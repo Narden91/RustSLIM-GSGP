@@ -226,7 +226,10 @@ fn enums_display_from_str_and_objective_fitness_conversion() {
     );
     assert!("verbose".parse::<OutputProfile>().is_err());
 
-    assert_eq!(GsgpMutatorKind::default(), GsgpMutatorKind::StandardTwoTrees);
+    assert_eq!(
+        GsgpMutatorKind::default(),
+        GsgpMutatorKind::StandardTwoTrees
+    );
     let mut_cases = [
         (
             GsgpMutatorKind::StandardTwoTrees,
@@ -768,6 +771,26 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
             .unwrap(),
         PathBuf::from("fallback").join("housing.csv")
     );
+    let root = TempDirGuard::new("task_paths");
+    for (task, folder) in [
+        (TaskKind::Regression, "regression"),
+        (TaskKind::BinaryClassification, "classification"),
+    ] {
+        let task_dir = root.path().join(folder);
+        fs::create_dir(&task_dir).unwrap();
+        no_dir.task = task;
+        no_dir.dataset = folder.into();
+        for parent in [task_dir.as_path(), root.path()] {
+            for ext in ["txt", "csv"] {
+                let expected = parent.join(format!("{folder}.{ext}"));
+                fs::write(&expected, "").unwrap();
+                assert_eq!(
+                    no_dir.resolve_dataset_path(Some(root.path())).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
     no_dir.dataset_path = Some(PathBuf::from("custom").join("my_data.csv"));
     assert_eq!(
         no_dir.resolve_dataset_path(None).unwrap(),
@@ -1136,7 +1159,10 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
     }"#;
     let parsed_camp = CampaignConfig::from_json_str(minimal_reg_camp_json).unwrap();
     assert_eq!(parsed_camp.task, TaskKind::Regression);
-    assert_eq!(parsed_camp.effective_split_strategy(), SplitStrategy::Random);
+    assert_eq!(
+        parsed_camp.effective_split_strategy(),
+        SplitStrategy::Random
+    );
     let (runs, summary) = parsed_camp.expand_runs().unwrap();
     // E_SLIM: 4 (all new); E_SLIM_OVERLAP: 4 (2 shared with E_SLIM, 2 new); E_GSGP: 1; E_GP: 1.
     assert_eq!(summary.grid_runs, 10);
@@ -1152,7 +1178,9 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
         .collect();
     assert_eq!(shared.len(), 2);
     assert!(shared.iter().all(|r| r.key.sigma.is_none()));
-    assert!(shared.iter().all(|r| r.config.output.profile == OutputProfile::Minimal));
+    assert!(shared
+        .iter()
+        .all(|r| r.config.output.profile == OutputProfile::Minimal));
 
     // 3. Clamped init_depth with allow_shallow_max_depth = true.
     let mut clamped = CampaignConfig::classification_sweep_template("data", "out");
@@ -1239,8 +1267,13 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
 
     // 5. Invalid experiment configurations rejected cleanly.
     let mut dup_id = base_conflict.clone();
-    dup_id.experiments.push(base_conflict.experiments[0].clone());
-    assert!(matches!(dup_id.validate(), Err(SlimError::InvalidConfig(_))));
+    dup_id
+        .experiments
+        .push(base_conflict.experiments[0].clone());
+    assert!(matches!(
+        dup_id.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
 
     let mut reg_with_sigmas = base_conflict.clone();
     reg_with_sigmas.experiments[0].sigmas = vec![1.0];

@@ -13,7 +13,7 @@ pub(crate) fn is_safe_divisor(x2: f64) -> bool {
     x2.abs() > PROTECTED_DIV_THRESHOLD
 }
 
-/// Protected scalar division matching Python `slim_gsgp.utils.utils.protected_div`.
+/// Protected scalar division.
 ///
 /// Returns `x1 / x2` when `|x2| > 0.001`, otherwise `1.0` (including when `x2` is `NaN`).
 #[inline]
@@ -266,7 +266,7 @@ unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
     }
 }
 
-/// Elementwise arithmetic mean `(x1[i] + x2[i]) / 2.0`, matching Python `mean_`.
+/// Elementwise arithmetic mean `(x1[i] + x2[i]) / 2.0`.
 ///
 /// Computes `a * 0.5 + b * 0.5` to avoid intermediate overflow when `|a + b| > f64::MAX`.
 ///

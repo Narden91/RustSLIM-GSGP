@@ -11,8 +11,7 @@ type TreeWithDepth = (ExprNode, usize);
 ///
 /// If either tree is a leaf, both trees are returned unchanged. Otherwise, one non-root
 /// subtree is selected uniformly by preorder index from each tree and swapped at those exact
-/// positions (intentionally fixing Python `random_subtree`'s right-subtree bias and
-/// `substitute_subtree`'s duplicate-subtree aliasing).
+/// positions.
 #[must_use]
 pub fn crossover_trees<R: Rng>(t1: &ExprNode, t2: &ExprNode, rng: &mut R) -> (ExprNode, ExprNode) {
     if !t1.is_compound() || !t2.is_compound() {
@@ -56,7 +55,7 @@ pub fn mutate_tree_subtree<R: Rng>(
     tree.replace_subtree_at(idx, new_subtree)
 }
 
-/// Arity-preserving node mutation matching Python `GP/operators/mutators.py`.
+/// Arity-preserving node mutation.
 ///
 /// Executed iteratively so arbitrarily deep trees never overflow the call stack.
 /// When `max_depth <= 1` or `tree` is a leaf, returns a random terminal or constant. For a
@@ -626,7 +625,7 @@ mod tests {
         }
         assert!(saw_root_op_change);
 
-        // max_depth <= 1 replaces any tree with a leaf (matching Python mutators.py:108).
+        // max_depth <= 1 replaces any tree with a leaf.
         assert!(!mutate_tree_node(&base, 1, &spec, &mut rng).is_compound());
         assert!(!mutate_tree_node(&base, 0, &spec, &mut rng).is_compound());
 

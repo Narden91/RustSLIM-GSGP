@@ -4,9 +4,7 @@ use slim_gsgp::campaign::{
     AttemptRecord, AttemptStatus, CampaignManifest, CampaignRunnerOptions, ExperimentRunMap,
 };
 use slim_gsgp::classification::StratifiedSplit;
-use slim_gsgp::run_config::{
-    EvolutionaryDefaults, ExperimentGridSpec, RUN_CONFIG_SCHEMA_VERSION,
-};
+use slim_gsgp::run_config::{EvolutionaryDefaults, ExperimentGridSpec, RUN_CONFIG_SCHEMA_VERSION};
 use slim_gsgp::{
     run_campaign, AlgorithmConfig, CampaignConfig, ConfigRunOutput, ExecutionConfig, ExecutionMode,
     ImbalanceTreatment, MethodKind, ObjectiveKind, OutputConfig, OutputProfile,
@@ -609,7 +607,10 @@ fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
             MethodKind::Slim => {
                 assert!(model_file.is_file());
                 assert!(!fs::read_to_string(&model_file).unwrap().contains('\n'));
-                assert_eq!(result.model_summary.model_path.as_deref(), Some("model.json"));
+                assert_eq!(
+                    result.model_summary.model_path.as_deref(),
+                    Some("model.json")
+                );
                 assert_eq!(result.model_summary.reloaded_match, Some(true));
                 assert!(result.model_summary.block_count.is_some());
                 assert_eq!(
@@ -986,10 +987,8 @@ fn library_config_ingestion_single_and_campaign_from_file_and_str() {
 
     // 3. Campaign JSON via `run_from_config_file_with_options` (multiprocess) and `run_from_config_str_with_options`.
     let camp_cfg_path = tmp.path().join("camp_reg.json");
-    let mut camp = CampaignConfig::regression_sweep_template(
-        &data_dir,
-        tmp.path().join("camp_file_out"),
-    );
+    let mut camp =
+        CampaignConfig::regression_sweep_template(&data_dir, tmp.path().join("camp_file_out"));
     camp.defaults.pop_size = 8;
     camp.defaults.n_iter = 3;
     camp.execution.workers = 2;
@@ -1142,35 +1141,74 @@ fn split_validation_and_worker_recursion_guard() {
     y.extend(std::iter::repeat(1.0).take(10));
 
     // Stratified split checks.
-    let split_30 =
-        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.3, 42, SplitStrategy::Stratified)
-            .expect("create 0.3 stratified split");
+    let split_30 = prepare_or_load_split(
+        &splits_dir,
+        "ds_frac",
+        &y,
+        0.3,
+        42,
+        SplitStrategy::Stratified,
+    )
+    .expect("create 0.3 stratified split");
     assert_eq!(split_30.test_indices.len(), 12);
     assert_eq!(
-        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.3, 42, SplitStrategy::Stratified)
-            .unwrap(),
+        prepare_or_load_split(
+            &splits_dir,
+            "ds_frac",
+            &y,
+            0.3,
+            42,
+            SplitStrategy::Stratified
+        )
+        .unwrap(),
         split_30
     );
-    let err_mismatch =
-        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.5, 42, SplitStrategy::Stratified)
-            .unwrap_err();
+    let err_mismatch = prepare_or_load_split(
+        &splits_dir,
+        "ds_frac",
+        &y,
+        0.5,
+        42,
+        SplitStrategy::Stratified,
+    )
+    .unwrap_err();
     assert!(matches!(
         err_mismatch,
         SlimError::InvalidInput(ref msg) if msg.contains("test_fraction")
     ));
     assert!(matches!(
-        prepare_or_load_split(&splits_dir, "ds_frac", &y, 0.0, 42, SplitStrategy::Stratified),
+        prepare_or_load_split(
+            &splits_dir,
+            "ds_frac",
+            &y,
+            0.0,
+            42,
+            SplitStrategy::Stratified
+        ),
         Err(SlimError::InvalidInput(_))
     ));
 
     // Random split checks (same dataset + seed does NOT collide with stratified file!).
     let y_reg: Vec<f64> = (0..40).map(|i| (i as f64) * 0.75 - 5.0).collect();
-    let rand_30 =
-        prepare_or_load_split(&splits_dir, "ds_frac", &y_reg, 0.3, 42, SplitStrategy::Random)
-            .expect("create 0.3 random split");
+    let rand_30 = prepare_or_load_split(
+        &splits_dir,
+        "ds_frac",
+        &y_reg,
+        0.3,
+        42,
+        SplitStrategy::Random,
+    )
+    .expect("create 0.3 random split");
     assert_eq!(rand_30.test_indices.len(), 12);
-    assert!(prepare_or_load_split(&splits_dir, "ds_frac", &y_reg, 0.5, 42, SplitStrategy::Random)
-        .is_err());
+    assert!(prepare_or_load_split(
+        &splits_dir,
+        "ds_frac",
+        &y_reg,
+        0.5,
+        42,
+        SplitStrategy::Random
+    )
+    .is_err());
 
     // Recursion guard & non-slim_campaign binary resolution.
     let data_dir = tmp.path().join("data");
@@ -1281,7 +1319,11 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
     reg_cfg.save_to_file(&reg_single_path).unwrap();
 
     let inspect_reg = Command::new(&bin)
-        .args(["inspect-config", "--config", reg_single_path.to_str().unwrap()])
+        .args([
+            "inspect-config",
+            "--config",
+            reg_single_path.to_str().unwrap(),
+        ])
         .output()
         .expect("inspect-config regression");
     assert!(inspect_reg.status.success());
@@ -1311,6 +1353,33 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
     assert!(reg_run_dir.join("result.json").is_file());
     assert!(reg_run_dir.join("predictions.csv").is_file());
     assert!(!reg_run_dir.join("model.json").exists());
+
+    reg_cfg.output_dir = tmp.path().join("compact");
+    reg_cfg.output.save_predictions = Some(false);
+    reg_cfg.save_to_file(&reg_single_path).unwrap();
+    let direct = Command::new(&bin).arg(&reg_single_path).output().unwrap();
+    assert!(
+        direct.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let dir = reg_cfg.output_dir.join("runs/reg_header").join(&reg_run_id);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("result.json")).unwrap()).unwrap();
+    let original: RunResult =
+        serde_json::from_slice(&fs::read(reg_run_dir.join("result.json")).unwrap()).unwrap();
+    let replay: SingleRunConfig = serde_json::from_value(saved["config"].clone()).unwrap();
+    assert_eq!(replay.model_seed, Some(original.key.model_seed));
+    assert_eq!(replay.split_strategy, Some(SplitStrategy::Random));
+    assert_eq!(
+        replay.execution_params_hash().unwrap(),
+        original.execution_params_hash
+    );
+    assert_eq!(
+        saved["metrics"],
+        serde_json::to_value(original.metrics).unwrap()
+    );
 
     // 3. init-config --template classification + run-single with --output-profile full.
     let cls_single_path = tmp.path().join("cls_single.json");
@@ -1408,7 +1477,11 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
     sweep_cfg.save_to_file(&reg_sweep_path).unwrap();
 
     let inspect_sweep = Command::new(&bin)
-        .args(["inspect-config", "--config", reg_sweep_path.to_str().unwrap()])
+        .args([
+            "inspect-config",
+            "--config",
+            reg_sweep_path.to_str().unwrap(),
+        ])
         .output()
         .expect("inspect-config sweep");
     assert!(inspect_sweep.status.success());
@@ -1462,11 +1535,8 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
 
     // 6. inspect-config rejects single-run config missing both data_dir and dataset_path.
     let unresolvable_path = tmp.path().join("no_data_dir.json");
-    let mut bad_cfg = SingleRunConfig::regression_template(
-        "reg_header",
-        tmp.path(),
-        tmp.path().join("bad_out"),
-    );
+    let mut bad_cfg =
+        SingleRunConfig::regression_template("reg_header", tmp.path(), tmp.path().join("bad_out"));
     bad_cfg.data_dir = None;
     bad_cfg.dataset_path = None;
     bad_cfg.algorithm = AlgorithmConfig::gp_default();
@@ -1485,7 +1555,10 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
     assert!(stderr.contains("dataset_path") || stderr.contains("data_dir"));
 
     // 7. Unknown subcommand returns non-zero.
-    let bad_cmd = Command::new(&bin).arg("nonexistent").output().expect("bad cmd");
+    let bad_cmd = Command::new(&bin)
+        .arg("nonexistent")
+        .output()
+        .expect("bad cmd");
     assert!(!bad_cmd.status.success());
 }
 
@@ -1500,7 +1573,8 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
     let cfg = CampaignConfig {
         schema_version: RUN_CONFIG_SCHEMA_VERSION,
         campaign_name: "overlap_slice".into(),
-        description: "Verify --experiment, --dataset, --primary-experiment-only, --splits-dir".into(),
+        description: "Verify --experiment, --dataset, --primary-experiment-only, --splits-dir"
+            .into(),
         task: TaskKind::Regression,
         data_dir: data_dir.clone(),
         output_dir: tmp.path().join("default_out"),
@@ -1616,7 +1690,9 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
     }
 
     // Both slices shared the exact same split file in shared_splits.
-    assert!(shared_splits.join("reg_header_random_seed42.json").is_file());
+    assert!(shared_splits
+        .join("reg_header_random_seed42.json")
+        .is_file());
     let m1: CampaignManifest =
         serde_json::from_slice(&fs::read(out_e1.join("manifest.json")).unwrap()).unwrap();
     let m2: CampaignManifest =

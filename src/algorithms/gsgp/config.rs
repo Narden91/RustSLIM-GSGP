@@ -17,17 +17,13 @@ pub(super) const ALGO_NAME: &str = "StandardGSGP";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum GsgpMutator {
     /// Additive two-tree mutation: `t + ms * (sigmoid(r1) - sigmoid(r2))`
-    /// (matches Python `standard_geometric_mutation`).
     #[default]
     StandardTwoTrees,
     /// Additive one-tree mutation: `t + ms * (1.0 - 2.0 / (1.0 + |r1|))` using raw `r1`
-    /// (matches Python `standard_one_tree_geometric_mutation`).
     StandardOneTree,
     /// Multiplicative two-tree mutation: `t * (1.0 + ms * (sigmoid(r1) - sigmoid(r2)))`
-    /// (matches Python `product_two_trees_geometric_mutation`).
     ProductTwoTrees,
     /// Multiplicative one-tree mutation: `t * (1.0 + ms * (1.0 - 2.0 / (1.0 + |r1|)))` using raw `r1`
-    /// (matches Python `product_one_trees_geometric_mutation`).
     ProductOneTree,
 }
 
@@ -56,7 +52,7 @@ impl fmt::Display for GsgpMutator {
     }
 }
 
-/// Configuration for Standard GSGP, with defaults matching `gsgp_config.py` and `main_gsgp.py`.
+/// Configuration for Standard GSGP.
 #[derive(Debug, Clone)]
 pub struct GsgpConfig {
     /// Dataset name recorded in CSV logs and verbose progress tables.

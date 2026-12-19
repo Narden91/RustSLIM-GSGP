@@ -1,0 +1,22 @@
+# Command line
+
+Run from the project directory.
+
+```sh
+cargo run --release -- config.json
+cargo run --release -- inspect-config --config configs/regression_sweep.json
+```
+
+For repeated runs, build once with `cargo build --release --bin slim_campaign`. Use `.\target\release\slim_campaign.exe` on Windows or `./target/release/slim_campaign` on Linux and macOS.
+
+| Command | Purpose |
+| --- | --- |
+| `init-config` | Write a template. Choose `regression`, `classification`, `regression-sweep` or `classification-sweep`. |
+| `inspect-config --config FILE` | Validate settings and count runs without training. |
+| `run --config FILE` | Run a [single experiment](configuration.md) or [sweep](sweeps.md). A positional JSON path also works. |
+| `run-single --config FILE` | Accept only a single experiment. |
+| `status --out-dir DIR` | Read sweep progress. |
+
+Use `--out-dir`, `--splits-dir` or `--output-profile` with `run` to override the corresponding settings. Sweep runs also accept `--workers`, `--mode`, `--no-resume` and `--timeout-secs`.
+
+To select a subset, repeat `--experiment` or `--dataset` on `inspect-config` and `run`. See [examples](configuration.md#commands). Use `--help` after a command for its full syntax.

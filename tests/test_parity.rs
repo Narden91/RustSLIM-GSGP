@@ -1,5 +1,4 @@
-//! Differential parity tests against golden outputs captured directly from the
-//! upstream Python/PyTorch `slim_gsgp` reference implementation (`slim-main`).
+//! Numerical checks against fixed double-precision results.
 
 use slim_gsgp::diversity::{gsgp_pop_div_from_vectors, niche_entropy};
 use slim_gsgp::fitness::{mae, mae_int, mse, r2_score, rmse, signed_errors};
@@ -55,8 +54,6 @@ fn gsgp_slim_matrix() -> Matrix {
 
 #[test]
 fn test_parity_gp_tree_eval_clamping_metadata_and_representation() {
-    // Golden outputs from slim_gsgp.algorithms.GP.representations.tree_utils._execute_tree
-    // and GP.representations.tree.Tree (float64 PyTorch).
     let x_gp = Matrix::from_rows(&[
         vec![3.5, 4.0, 2.0],
         vec![-2.0, 7.0, 0.0],
@@ -169,7 +166,6 @@ fn test_parity_gp_tree_eval_clamping_metadata_and_representation() {
 
 #[test]
 fn test_parity_all_six_fitness_metrics() {
-    // Golden outputs from slim_gsgp.evaluators.fitness_functions (float64 PyTorch).
     // Includes half-integer values (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5) verifying ties-to-even.
     let y_true = [-3.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
     let y_pred = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.25];
@@ -194,7 +190,6 @@ fn test_parity_all_six_fitness_metrics() {
 
 #[test]
 fn test_parity_diversity_metrics() {
-    // Golden output from slim_gsgp.utils.diversity.gsgp_pop_div_from_vectors (float64 PyTorch).
     let v0 = [1.0, -2.0, 3.5, 0.0];
     let v1 = [1.0, -2.0, 3.5, 0.0];
     let v2 = [-1.5, 4.0, 0.5, 2.25];
@@ -204,11 +199,6 @@ fn test_parity_diversity_metrics() {
     let div = gsgp_pop_div_from_vectors(&[&v0, &v1, &v2, &v3, &v4]);
     assert_close(div, 4.7003606696012, 1e-12, "gsgp_pop_div_from_vectors");
 
-    // Note on niche_entropy vs upstream Python diversity.py:
-    // Python computes `len(tuple) - 1` (always 2 for binary GP trees) and uses strict `<` on the
-    // final bin (`< i * stride + min_`), silently dropping max-size individuals and letting
-    // scipy.stats.entropy renormalize. Rust fixes both bugs by taking actual node counts and
-    // closing the final bin `[lo, max]`, matching exact Rosca Shannon entropy `-sum(p * ln(p))`.
     let counts = [1usize, 3, 5, 7, 9];
     // 4 bins over [1, 9] with stride 2: [1,3)->{1}, [3,5)->{3}, [5,7)->{5}, [7,9]->{7,9}
     // probabilities = [1/5, 1/5, 1/5, 2/5]
@@ -223,8 +213,6 @@ fn test_parity_diversity_metrics() {
 
 #[test]
 fn test_parity_gsgp_mutators_and_crossover() {
-    // Golden outputs from slim_gsgp.algorithms.GSGP.operators.{mutators,crossover_operators}
-    // (float64 PyTorch) with fixed ms = 0.37.
     let x = gsgp_slim_matrix();
     let ms = 0.37_f64;
 
@@ -269,7 +257,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         n_features: None,
     };
 
-    // 1. standard_geometric_mutation
+    // Additive two-tree mutation.
     let expected_std2 = [
         3.7805355728333154,
         -0.9019976250479833,
@@ -297,9 +285,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         "gsgp_std2_predict",
     );
 
-    // 2. standard_one_tree_geometric_mutation
-    // Rust GsgpTree::predict matches Python's training semantics (fixing Python Tree.predict's
-    // upstream bug that erroneously applied sigmoid to 1-tree mutators).
+    // Additive one-tree mutation uses raw tree values during training and prediction.
     let expected_std1 = [
         4.205555555555556,
         -0.7438461538461538,
@@ -326,7 +312,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         "gsgp_std1_predict",
     );
 
-    // 3. product_two_trees_geometric_mutation
+    // Multiplicative two-tree mutation.
     let expected_prod2 = [
         3.1221422913332626,
         -1.0980023749520167,
@@ -354,7 +340,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         "gsgp_prod2_predict",
     );
 
-    // 4. product_one_trees_geometric_mutation
+    // Multiplicative one-tree mutation.
     let expected_prod1 = [
         4.822222222222222,
         -1.2561538461538462,
@@ -381,7 +367,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         "gsgp_prod1_predict",
     );
 
-    // 5. geometric_crossover
+    // Geometric crossover.
     let expected_xo = [
         -3.765502153989149,
         -0.995931897352962,
@@ -410,8 +396,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
 
 #[test]
 fn test_parity_all_six_slim_variants() {
-    // Golden outputs from slim_gsgp.algorithms.SLIM_GSGP.representations.individual.Individual
-    // (base tree + 2 mutation blocks with ms1 = 0.37, ms2 = 0.85, float64 PyTorch).
+    // Base tree and two mutation blocks with steps 0.37 and 0.85.
     let x = gsgp_slim_matrix();
     let ms1 = 0.37_f64;
     let ms2 = 0.85_f64;
@@ -625,7 +610,6 @@ fn test_parity_all_six_slim_variants() {
 fn test_parity_all_16_benchmark_datasets() {
     use slim_gsgp::datasets::{load_benchmark, BenchmarkDataset};
 
-    // Golden values captured directly from slim_gsgp.datasets.data_loader (float64 DataFrames).
     struct DatasetGolden {
         variant: BenchmarkDataset,
         n_samples: usize,

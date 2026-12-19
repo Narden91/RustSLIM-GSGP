@@ -206,7 +206,7 @@ fn format_generation_line(
     let _ = writeln!(line, ",{}", level.as_u8());
 }
 
-/// Appends one headerless CSV row for a generation matching Python `logger.py` levels 1–4.
+/// Appends one headerless CSV row per generation for log levels 1–4.
 ///
 /// `LogLevel::None` is a no-op and does not create directories or files.
 pub fn log_generation(

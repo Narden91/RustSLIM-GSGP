@@ -515,8 +515,7 @@ pub fn mae(y_true: &[f64], y_pred: &[f64]) -> f64 {
     reduce4(acc, tail) / (y_true.len() as f64)
 }
 
-/// Mean Absolute Error after rounding predictions with round-half-to-even,
-/// matching PyTorch `torch.round`.
+/// Mean absolute error after rounding predictions to the nearest integer, ties to even.
 ///
 /// # Panics
 ///
@@ -551,8 +550,7 @@ pub fn signed_errors(y_true: &[f64], y_pred: &[f64]) -> Vec<f64> {
 /// Coefficient of determination (`R^2 = 1 - ss_res / ss_tot`).
 ///
 /// Returns `NaN` on empty slices. When all targets in `y_true` are finite and identical
-/// (zero variance), returns `1.0` for an exact prediction (`y_pred == y_true`, matching
-/// scikit-learn and preventing `-inf > NaN` selection inversion), `NaN` if any prediction
+/// (zero variance), returns `1.0` for an exact prediction, `NaN` if any prediction
 /// is `NaN`, and `-inf` otherwise. Falls back to overflow-safe rescaling when finite
 /// squared sums overflow `f64::MAX`.
 ///
@@ -1104,7 +1102,6 @@ mod tests {
         assert!(r2_score(&y_true, &[2.5, 2.5, 2.5, 2.5]).abs() < 1e-12);
         assert!(r2_score(&y_true, &[4.0, 3.0, 2.0, 1.0]) < 0.0);
 
-        // Exact constant target follows scikit-learn convention: 1.0 for perfect fit, -inf otherwise, NaN on NaN pred.
         let constant = [3.0, 3.0, 3.0];
         assert_eq!(r2_score(&constant, &constant), 1.0);
         assert_eq!(r2_score(&constant, &[3.0, 4.0, 3.0]), f64::NEG_INFINITY);

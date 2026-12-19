@@ -2,7 +2,7 @@
   "campaign_name": "classification_sweep",
   "description": "Light binary classification sweep writing results.csv, manifest.json, and attempts.jsonl",
   "task": "binary_classification",
-  "data_dir": "./data",
+  "data_dir": "./data/classification",
   "output_dir": "./results/classification_sweep",
   "preprocessing": {
     "scale_features": true,

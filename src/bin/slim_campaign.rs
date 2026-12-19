@@ -46,7 +46,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         }
         "init-config" => cmd_init_config(rest),
         "inspect-config" => cmd_inspect_config(rest),
-        "run" => cmd_run(rest),
+        "run" => cmd_run(rest, None),
+        path if !path.starts_with('-') && path.to_ascii_lowercase().ends_with(".json") => {
+            cmd_run(rest, Some(PathBuf::from(path)))
+        }
         "run-single" => cmd_run_single(rest),
         "status" => cmd_status(rest),
         "worker" => cmd_worker(rest),
@@ -62,6 +65,7 @@ fn print_global_help() {
 slim_campaign - RustSLIM-GSGP regression and classification campaign CLI
 
 USAGE:
+    slim_campaign <config.json> [OPTIONS]
     slim_campaign <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
@@ -324,7 +328,9 @@ USAGE:
             }
             "--primary-experiment-only" => {
                 if inline.is_some() {
-                    return Err("flag '--primary-experiment-only' does not take a value".to_string());
+                    return Err(
+                        "flag '--primary-experiment-only' does not take a value".to_string()
+                    );
                 }
                 filter.primary_experiment_only = true;
             }
@@ -420,8 +426,7 @@ USAGE:
     }
 }
 
-fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
-    let mut config_path: Option<PathBuf> = None;
+fn cmd_run(args: &[String], mut config_path: Option<PathBuf>) -> Result<ExitCode, String> {
     let mut workers: Option<usize> = None;
     let mut mode: Option<ExecutionMode> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -447,6 +452,9 @@ USAGE:
                 return Ok(ExitCode::SUCCESS);
             }
             "--config" => {
+                if config_path.is_some() {
+                    return Err("specify only one configuration file".into());
+                }
                 config_path = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
             }
             "--workers" => {
@@ -479,7 +487,9 @@ USAGE:
             }
             "--primary-experiment-only" => {
                 if inline.is_some() {
-                    return Err("flag '--primary-experiment-only' does not take a value".to_string());
+                    return Err(
+                        "flag '--primary-experiment-only' does not take a value".to_string()
+                    );
                 }
                 filter.primary_experiment_only = true;
             }
@@ -523,9 +533,8 @@ USAGE:
             }
             cfg.validate().map_err(|e| e.to_string())?;
 
-            let report =
-                run_campaign_filtered(&cfg, &filter, &CampaignRunnerOptions::default())
-                    .map_err(|e| e.to_string())?;
+            let report = run_campaign_filtered(&cfg, &filter, &CampaignRunnerOptions::default())
+                .map_err(|e| e.to_string())?;
             println!(
                 "campaign '{}' ({}) finished in {:.3}s: total={}, completed={} (skipped_existing={}), failed={}, invalid_metrics={}, config_mismatch={}, timed_out={}",
                 cfg.campaign_name,
@@ -580,6 +589,7 @@ USAGE:
             let result = execute_single_run(&cfg, &SingleRunExecutionOptions::default(), None)
                 .map_err(|e| e.to_string())?;
             print_single_run_summary(&result);
+            println!("output_dir: {}", cfg.output_dir.display());
             Ok(if result.status == AttemptStatus::Completed {
                 ExitCode::SUCCESS
             } else {
@@ -632,6 +642,7 @@ USAGE:
     let result = execute_single_run(&cfg, &SingleRunExecutionOptions::default(), None)
         .map_err(|e| e.to_string())?;
     print_single_run_summary(&result);
+    println!("output_dir: {}", cfg.output_dir.display());
 
     Ok(if result.status == AttemptStatus::Completed {
         ExitCode::SUCCESS

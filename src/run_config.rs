@@ -821,7 +821,10 @@ fn validate_task_objective(task: TaskKind, objective: ObjectiveKind) -> Result<(
     }
 }
 
-fn validate_task_split_strategy(task: TaskKind, split_strategy: Option<SplitStrategy>) -> Result<()> {
+fn validate_task_split_strategy(
+    task: TaskKind,
+    split_strategy: Option<SplitStrategy>,
+) -> Result<()> {
     if task == TaskKind::Regression && split_strategy == Some(SplitStrategy::Stratified) {
         return Err(SlimError::InvalidConfig(
             "split_strategy 'stratified' is only valid for binary_classification tasks".into(),
@@ -1826,8 +1829,8 @@ impl SingleRunConfig {
         Ok(())
     }
 
-    /// Resolves the input CSV path using `dataset_path` if set, otherwise
-    /// `data_dir/{dataset}.csv` or `fallback_data_dir/{dataset}.csv`.
+    /// Uses an explicit path first, then searches the data directory and its task subdirectory.
+    /// CSV takes precedence over TXT within each directory.
     ///
     /// # Errors
     ///
@@ -1850,15 +1853,19 @@ impl SingleRunConfig {
                     self.dataset
                 ))
             })?;
-        let csv_path = dir.join(format!("{}.csv", self.dataset));
-        if csv_path.is_file() {
-            return Ok(csv_path);
+        let folder = match self.task {
+            TaskKind::Regression => "regression",
+            TaskKind::BinaryClassification => "classification",
+        };
+        for parent in [dir, &dir.join(folder)] {
+            for ext in ["csv", "txt"] {
+                let path = parent.join(format!("{}.{ext}", self.dataset));
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
         }
-        let txt_path = dir.join(format!("{}.txt", self.dataset));
-        if txt_path.is_file() {
-            return Ok(txt_path);
-        }
-        Ok(csv_path)
+        Ok(dir.join(format!("{}.csv", self.dataset)))
     }
 
     /// Builds the canonical 12-field [`RunKey`], deriving `model_seed` via 31-bit SHA-256
@@ -2600,9 +2607,8 @@ impl ExperimentGridSpec {
             )));
         }
         for &obj in &self.objectives {
-            validate_task_objective(task, obj).map_err(|err| {
-                SlimError::InvalidConfig(format!("experiment '{ctx}': {err}"))
-            })?;
+            validate_task_objective(task, obj)
+                .map_err(|err| SlimError::InvalidConfig(format!("experiment '{ctx}': {err}")))?;
         }
         if self.split_seeds.is_empty() {
             return Err(SlimError::InvalidConfig(format!(
@@ -2611,9 +2617,9 @@ impl ExperimentGridSpec {
         }
 
         if let Some(preproc) = &self.preprocessing_override {
-            preproc.validate(task).map_err(|err| {
-                SlimError::InvalidConfig(format!("experiment '{ctx}': {err}"))
-            })?;
+            preproc
+                .validate(task)
+                .map_err(|err| SlimError::InvalidConfig(format!("experiment '{ctx}': {err}")))?;
         }
 
         match task {
@@ -3033,9 +3039,9 @@ impl<'a> CampaignExpandState<'a> {
                 None => {
                     let computed = self.runs[existing_idx].config.execution_params_hash()?;
                     self.exec_hashes[existing_idx] = Some(computed);
-                    self.exec_hashes[existing_idx]
-                        .as_deref()
-                        .ok_or_else(|| SlimError::InvalidConfig("missing cached execution hash".into()))?
+                    self.exec_hashes[existing_idx].as_deref().ok_or_else(|| {
+                        SlimError::InvalidConfig("missing cached execution hash".into())
+                    })?
                 }
             };
             if existing_hash != candidate_hash {

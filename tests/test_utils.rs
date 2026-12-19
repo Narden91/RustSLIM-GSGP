@@ -27,7 +27,6 @@ fn temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn test_get_best_max_30_shuffles() {
-    // Port of slim-main/tests/test_utils.py::test_get_best_max
     let mut fitnesses = vec![1.0, 2.0, 3.0, 4.0, 5.0];
     let mut rng = ChaCha8Rng::seed_from_u64(42);
 
@@ -45,7 +44,6 @@ fn test_get_best_max_30_shuffles() {
 
 #[test]
 fn test_get_best_min_30_shuffles() {
-    // Port of slim-main/tests/test_utils.py::test_get_best_min
     let mut fitnesses = vec![1.0, 2.0, 3.0, 4.0, 5.0];
     let mut rng = ChaCha8Rng::seed_from_u64(99);
 

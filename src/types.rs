@@ -468,7 +468,7 @@ impl FromStr for FunctionOp {
     }
 }
 
-/// Built-in scalar fitness metrics matching `slim_gsgp.evaluators.fitness_functions`.
+/// Built-in scalar fitness metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FitnessKind {
     /// Root mean squared error (lower is better).
@@ -924,7 +924,7 @@ impl TryFrom<u8> for LogLevel {
     }
 }
 
-/// Default GP/GSGP/SLIM constants matching Python `CONSTANTS`.
+/// Default GP, GSGP and SLIM constants.
 #[must_use]
 pub fn default_constants() -> Vec<f64> {
     vec![2.0, 3.0, 4.0, 5.0, -1.0]

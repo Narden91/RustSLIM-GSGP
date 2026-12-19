@@ -187,7 +187,7 @@ fn roc_auc_and_average_precision_match_analytical_values_including_ties() {
     assert!((roc_auc_score(&y_multi, &s_multi).unwrap() - (11.0 / 18.0)).abs() < 1e-12);
     assert!((average_precision_score(&y_multi, &s_multi).unwrap() - (17.0 / 30.0)).abs() < 1e-12);
 
-    // Imbalanced 20-sample heavily tied benchmark verified against scikit-learn.
+    // Imbalanced sample with many ties.
     let y_sk = [
         0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         0.0, 0.0,
@@ -1211,17 +1211,7 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
     let const_m = evaluate_regression_allow_nonfinite(&[2.0, 2.0, 2.0, 2.0], &y_pred).unwrap();
     assert!(const_m.r2.is_infinite());
     let const_rep = validate_regression_run_metrics(
-        &const_m,
-        None,
-        &y_pred,
-        None,
-        4,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &const_m, None, &y_pred, None, 4, None, None, None, None, None, None,
     );
     assert!(!const_rep.valid);
     assert!(const_rep.failures.iter().any(|f| f.contains("'r2'")));
@@ -1263,10 +1253,7 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
         .iter()
         .any(|f| f.contains("train_preds contains")));
     assert!(multi.failures.iter().any(|f| f.contains("reloaded_preds")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("last_generation")));
+    assert!(multi.failures.iter().any(|f| f.contains("last_generation")));
     assert!(multi
         .failures
         .iter()

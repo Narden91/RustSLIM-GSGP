@@ -23,7 +23,7 @@ use crate::classification::{
     BinaryMetrics, ClassificationDiagnostics, MinorityEncoding, RegressionMetrics,
     RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler, StratifiedSplit,
 };
-use crate::datasets::load_csv_file;
+use crate::datasets::{load_delimited_file, DelimitedOptions, Delimiter};
 use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
 use crate::fs_io::{
     ensure_parent_dir, load_json, push_csv_escaped, save_json_atomic, write_atomic,
@@ -177,8 +177,7 @@ impl EnvironmentInfo {
             thread_count: resolved_threads,
             pid: std::process::id(),
             peak_rss_bytes: detect_peak_rss_bytes(),
-            scheduler_job_id: non_empty_env("SLURM_JOB_ID")
-                .or_else(|| non_empty_env("PBS_JOBID")),
+            scheduler_job_id: non_empty_env("SLURM_JOB_ID").or_else(|| non_empty_env("PBS_JOBID")),
             scheduler_task_id: non_empty_env("SLURM_ARRAY_TASK_ID")
                 .or_else(|| non_empty_env("PBS_ARRAYID")),
             crate_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -737,7 +736,7 @@ fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Formats an `f64` for CSV export with optional Python-`g`-style significant-digit precision.
+/// Formats an `f64` for CSV export with optional significant-digit precision.
 ///
 /// - Non-finite values format deterministically as `"NaN"`, `"inf"`, or `"-inf"`.
 /// - `-0.0` normalizes to `"0"`.
@@ -847,8 +846,7 @@ fn push_csv_f64(out: &mut String, value: f64, precision: Option<usize>) {
 // 3. CSV Auto-Detection, DatasetCache, Target Prep, and Split Preparation
 // ---------------------------------------------------------------------------
 
-/// Peeks the first non-empty line of a CSV file and returns `true` if any comma-separated field
-/// fails to parse as `f64`.
+/// Returns whether the first non-empty row contains a non-numeric field.
 ///
 /// Strips an optional leading UTF-8 BOM (`\u{feff}`) before inspecting the first line.
 ///
@@ -856,6 +854,10 @@ fn push_csv_f64(out: &mut String, value: f64, precision: Option<usize>) {
 ///
 /// Returns [`SlimError::Io`] if the file cannot be opened or read.
 pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
+    Ok(table_options(path)?.has_header)
+}
+
+fn table_options(path: &Path) -> Result<DelimitedOptions> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
@@ -865,7 +867,7 @@ pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
         line.clear();
         let bytes = reader.read_line(&mut line)?;
         if bytes == 0 {
-            return Ok(false);
+            return Ok(DelimitedOptions::default());
         }
         let slice = if is_first_line {
             is_first_line = false;
@@ -877,23 +879,31 @@ pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
         if trimmed.is_empty() {
             continue;
         }
-        let has_header = trimmed
-            .split(',')
-            .map(str::trim)
-            .any(|field| field.parse::<f64>().is_err());
-        return Ok(has_header);
+        let non_numeric = |field: &str| field.trim().parse::<f64>().is_err();
+        if !trimmed.contains(',') {
+            return Ok(DelimitedOptions {
+                delimiter: Delimiter::Whitespace,
+                has_header: trimmed.split_whitespace().any(non_numeric),
+                drop_first_col: false,
+            });
+        }
+        return Ok(DelimitedOptions {
+            delimiter: Delimiter::Comma,
+            has_header: trimmed.split(',').any(non_numeric),
+            drop_first_col: path.ends_with("bike_sharing_day.txt")
+                && trimmed.starts_with("dteday,"),
+        });
     }
 }
 
-/// Loads a numeric CSV dataset with header auto-detection without modifying target values.
+/// Loads a comma- or whitespace-delimited table, omitting the bike-sharing example's date index.
 ///
 /// # Errors
 ///
 /// Returns [`SlimError::Io`], [`SlimError::Parse`], [`SlimError::ShapeMismatch`], or
 /// [`SlimError::InvalidInput`] if reading or parsing fails.
 pub fn load_dataset(path: &Path) -> Result<Dataset> {
-    let has_header = detect_csv_has_header(path)?;
-    load_csv_file(path, has_header)
+    load_delimited_file(path, table_options(path)?)
 }
 
 /// Loads a binary classification CSV file with header auto-detection and encodes the minority
@@ -1377,10 +1387,7 @@ fn format_regression_predictions_csv(
 ) -> String {
     let mut out = String::with_capacity(test_indices.len().saturating_mul(48).saturating_add(48));
     out.push_str("sample_id,y_true,y_pred\n");
-    for ((&sample_id, &y_true), &pred) in test_indices
-        .iter()
-        .zip(y_test.iter())
-        .zip(y_pred.iter())
+    for ((&sample_id, &y_true), &pred) in test_indices.iter().zip(y_test.iter()).zip(y_pred.iter())
     {
         let _ = write!(out, "{sample_id},");
         push_csv_f64(&mut out, y_true, precision);
@@ -1412,18 +1419,14 @@ fn abs_run_artifact_dir(
     }
 }
 
-fn extract_cached_train_prefix(
-    cached: &[f64],
-    n_train: usize,
-    method_label: &str,
-) -> Result<Vec<f64>> {
-    if cached.len() < n_train {
+fn check_cached_train_len(len: usize, n_train: usize, method_label: &str) -> Result<()> {
+    if len < n_train {
         return Err(SlimError::ShapeMismatch {
             expected: format!("at least {n_train} cached {method_label} training semantics"),
-            actual: format!("{} cached semantics", cached.len()),
+            actual: format!("{len} cached semantics"),
         });
     }
-    Ok(cached[..n_train].to_vec())
+    Ok(())
 }
 
 struct ExtractedPredictions {
@@ -1452,19 +1455,21 @@ fn extract_elite_predictions(
                 let counts = count_slim_features(ind, n_features)?;
                 (train, test, Some(counts))
             } else {
-                let cached_train = ind.aggregated_train_semantics().ok_or(
-                    SlimError::PredictionUnavailable(
-                        "cached SLIM training semantics unavailable when reconstruct is false",
-                    ),
-                )?;
-                let train = extract_cached_train_prefix(&cached_train, n_train, "SLIM")?;
+                let mut train =
+                    ind.aggregated_train_semantics()
+                        .ok_or(SlimError::PredictionUnavailable(
+                            "cached SLIM training semantics unavailable when reconstruct is false",
+                        ))?;
+                check_cached_train_len(train.len(), n_train, "SLIM")?;
+                train.truncate(n_train);
                 let test = match last_test_scores {
                     Some(scores) => scores,
-                    None => ind.aggregated_test_semantics().ok_or(
-                        SlimError::PredictionUnavailable(
-                            "cached SLIM test semantics unavailable when reconstruct is false",
-                        ),
-                    )?,
+                    None => {
+                        ind.aggregated_test_semantics()
+                            .ok_or(SlimError::PredictionUnavailable(
+                                "cached SLIM test semantics unavailable when reconstruct is false",
+                            ))?
+                    }
                 };
                 (train, test, None)
             };
@@ -1483,16 +1488,15 @@ fn extract_elite_predictions(
                 let test = tree.predict(x_test_proc)?;
                 (train, test)
             } else {
-                let train = extract_cached_train_prefix(&tree.train_semantics, n_train, "GSGP")?;
+                check_cached_train_len(tree.train_semantics.len(), n_train, "GSGP")?;
+                let train = tree.train_semantics[..n_train].to_vec();
                 let test = match last_test_scores {
                     Some(scores) => scores,
-                    None => tree
-                        .test_semantics
-                        .as_deref()
-                        .cloned()
-                        .ok_or(SlimError::PredictionUnavailable(
+                    None => tree.test_semantics.as_deref().cloned().ok_or(
+                        SlimError::PredictionUnavailable(
                             "cached GSGP test semantics unavailable when reconstruct is false",
-                        ))?,
+                        ),
+                    )?,
                 };
                 (train, test)
             };
@@ -1580,7 +1584,7 @@ fn execute_single_run_detailed(
     cache: Option<&mut DatasetCache>,
 ) -> (Result<RunResult>, Option<usize>) {
     let mut last_gen: Option<usize> = None;
-    let res = execute_single_run_inner(config, options, cache, &mut last_gen);
+    let res = execute_single_run_inner(config, options, cache, &mut last_gen, false);
     (res, last_gen)
 }
 
@@ -1589,6 +1593,7 @@ fn execute_single_run_inner(
     options: &SingleRunExecutionOptions,
     cache: Option<&mut DatasetCache>,
     last_completed_gen: &mut Option<usize>,
+    standalone: bool,
 ) -> Result<RunResult> {
     let t_total = Instant::now();
 
@@ -1649,7 +1654,10 @@ fn execute_single_run_inner(
 
     let (x_train_proc, x_test_proc) = if effective_config.preprocessing.scale_features {
         let scaler = StandardScaler::fit(&x_train_raw)?;
-        (scaler.transform(&x_train_raw)?, scaler.transform(&x_test_raw)?)
+        (
+            scaler.transform(&x_train_raw)?,
+            scaler.transform(&x_test_raw)?,
+        )
     } else {
         (x_train_raw, x_test_raw)
     };
@@ -1808,11 +1816,12 @@ fn execute_single_run_inner(
                 SlimError::InvalidConfig("missing sigma for binary classification run".into())
             })?;
             let test_preds = predict_binary_from_scores(&extracted.test_scores);
-            let (train_metrics, train_diagnostics) = evaluate_binary_classification_allow_nonfinite(
-                &y_train_raw,
-                &extracted.train_scores,
-                sigma,
-            )?;
+            let (train_metrics, train_diagnostics) =
+                evaluate_binary_classification_allow_nonfinite(
+                    &y_train_raw,
+                    &extracted.train_scores,
+                    sigma,
+                )?;
             let (test_metrics, test_diagnostics) = evaluate_binary_classification_allow_nonfinite(
                 &y_test_raw,
                 &extracted.test_scores,
@@ -1905,7 +1914,8 @@ fn execute_single_run_inner(
     } else {
         None
     };
-    let expected_rows = expected_per_gen_row_count(effective_config.n_iter, resolved_output.per_gen_stride);
+    let expected_rows =
+        expected_per_gen_row_count(effective_config.n_iter, resolved_output.per_gen_stride);
     let observed_last_gen = if resolved_output.save_per_gen {
         capture.rows.last().map(|r| r.generation)
     } else {
@@ -1915,9 +1925,7 @@ fn execute_single_run_inner(
     let validation = match &task_metrics {
         TaskMetrics::BinaryClassification { train, test, .. } => {
             let test_preds = binary_test_preds.as_deref().unwrap_or(&[]);
-            let reloaded_binary = reloaded_scores
-                .as_deref()
-                .map(predict_binary_from_scores);
+            let reloaded_binary = reloaded_scores.as_deref().map(predict_binary_from_scores);
             let val_input = RunValidationInput {
                 metrics: test,
                 raw_scores: &extracted.test_scores,
@@ -1927,11 +1935,12 @@ fn execute_single_run_inner(
                 last_generation: observed_last_gen,
                 expected_generations: Some(effective_config.n_iter),
             };
-            let pass_row_count = if resolved_output.save_per_gen && resolved_output.per_gen_stride == 1 {
-                Some(capture.rows.len())
-            } else {
-                None
-            };
+            let pass_row_count =
+                if resolved_output.save_per_gen && resolved_output.per_gen_stride == 1 {
+                    Some(capture.rows.len())
+                } else {
+                    None
+                };
             let mut report = validate_full_run_metrics(
                 &val_input,
                 Some(train),
@@ -2016,9 +2025,30 @@ fn execute_single_run_inner(
 
     // Write result.json last as the atomic commit marker for resumability.
     if resolved_output.save_result_json {
+        #[derive(Serialize)]
+        struct SavedResult<'a> {
+            #[serde(flatten)]
+            result: &'a RunResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            config: Option<SingleRunConfig>,
+        }
+
+        // Campaigns already store their configuration once in campaign_config.json.
+        let config = standalone.then(|| {
+            effective_config.model_seed = Some(result.key.model_seed);
+            effective_config.split_strategy = Some(split_strategy);
+            effective_config.sigma = effective_sigma;
+            effective_config.dataset_path = Some(dataset_path);
+            effective_config.output.save_model = Some(do_save_model);
+            effective_config.output.validate_reloaded_model = Some(do_validate_reload);
+            effective_config
+        });
         save_json_with_compact(
             &artifact_dir.join("result.json"),
-            &result,
+            &SavedResult {
+                result: &result,
+                config,
+            },
             resolved_output.compact_json,
         )?;
     }
@@ -2044,8 +2074,7 @@ pub fn execute_single_run(
     options: &SingleRunExecutionOptions,
     cache: Option<&mut DatasetCache>,
 ) -> Result<RunResult> {
-    let (result, _) = execute_single_run_detailed(config, options, cache);
-    result
+    execute_single_run_inner(config, options, cache, &mut None, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -2878,11 +2907,7 @@ impl SharedDispatchState<'_> {
     }
 }
 
-fn run_multiprocess_slot(
-    slot_idx: usize,
-    worker_exe: &Path,
-    state: &SharedDispatchState<'_>,
-) {
+fn run_multiprocess_slot(slot_idx: usize, worker_exe: &Path, state: &SharedDispatchState<'_>) {
     let worker_id = format!("mp-worker-{slot_idx}");
     let timeout = state
         .config
@@ -3713,7 +3738,10 @@ pub fn run_campaign_filtered(
             // Explicitly close ledger handle before returning so temp dirs can be removed on Windows.
             drop(ledger_mutex);
             fatal_err_out = lock_unpoisoned(&fatal_error).take();
-            manifest_rows = sync_mutex.into_inner().unwrap_or_else(|e| e.into_inner()).rows;
+            manifest_rows = sync_mutex
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows;
         }
     }
 
@@ -3860,7 +3888,10 @@ mod tests {
             (AttemptStatus::Failed, "\"FAILED\""),
             (AttemptStatus::Incomplete, "\"INCOMPLETE\""),
             (AttemptStatus::InvalidMetrics, "\"INVALID_METRICS\""),
-            (AttemptStatus::ConfigurationMismatch, "\"CONFIGURATION_MISMATCH\""),
+            (
+                AttemptStatus::ConfigurationMismatch,
+                "\"CONFIGURATION_MISMATCH\"",
+            ),
             (AttemptStatus::Completed, "\"COMPLETED\""),
         ];
         for (status, expected) in cases {
@@ -3896,9 +3927,30 @@ mod tests {
 
         let exact = 0.12345678901234568_f64;
         assert_eq!(
-            format_csv_f64(exact, None).parse::<f64>().unwrap().to_bits(),
+            format_csv_f64(exact, None)
+                .parse::<f64>()
+                .unwrap()
+                .to_bits(),
             exact.to_bits()
         );
+    }
+
+    #[cfg(feature = "datasets")]
+    #[test]
+    fn example_tables_match_embedded_benchmarks() {
+        use crate::datasets::{load_benchmark, BenchmarkDataset::*};
+        for (name, benchmark) in [
+            ("istanbul", Istanbul),
+            ("resid_build_sale_price", ResidBuildSalePrice),
+            ("bike_sharing_day", BikeSharing),
+            ("concrete_strength", ConcreteStrength),
+        ] {
+            let path = PathBuf::from(format!("data/regression/{name}.txt"));
+            assert_eq!(
+                load_dataset(&path).unwrap(),
+                load_benchmark(benchmark).unwrap()
+            );
+        }
     }
 
     #[test]

@@ -466,10 +466,8 @@ impl SlimIndividual {
         Ok(score)
     }
 
-    /// Formats the individual's block chain matching `individual.py` and `show_individual`.
-    ///
-    /// Kept for upstream Python `slim_gsgp` parity; [`crate::explain`] provides human-readable
-    /// mathematical and hierarchical tree explanations.
+    /// Formats the individual's block chain.
+    /// See [`crate::explain`] for mathematical and hierarchical tree explanations.
     pub fn get_tree_representation(&self) -> Result<String> {
         let Some(blocks) = &self.blocks else {
             return Err(SlimError::PredictionUnavailable(

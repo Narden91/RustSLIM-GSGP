@@ -13,7 +13,6 @@ fn main() -> slim_gsgp::Result<()> {
         train_test_split(&dataset.x, &dataset.y, 0.4, true, 0)?;
     let (x_val, x_test, y_val, y_test) = train_test_split(&x_temp, &y_temp, 0.5, true, 0)?;
 
-    // Apply the Standard GSGP algorithm (matching slim_gsgp/example_gsgp.py).
     let config = GsgpConfig {
         dataset_name: "ppb".to_string(),
         pop_size: 100,

@@ -56,8 +56,8 @@ pub fn tournament_select_index<R: Rng>(
 
 /// Selects two distinct parent indices using tournament selection.
 ///
-/// Redraws both `(p1, p2)` up to 16 times until `p1 != p2` (matching Python `GP`/`GSGP`
-/// symmetric parent sampling), and falls back to `(p1, (p1 + offset) % len)` when retries
+/// Redraws both parents up to 16 times until `p1 != p2`.
+/// Falls back to `(p1, (p1 + offset) % len)` when retries
 /// are exhausted. Returns `(0, 0)` when `fitnesses.len() == 1`.
 ///
 /// # Panics
@@ -92,8 +92,8 @@ pub fn select_distinct_parents<R: Rng>(
 
 /// Returns `(elite_indices, best_index)` ordered best-first using `NaN`-safe ordering.
 ///
-/// Matches Python `get_best_min` / `get_best_max`, additionally clamping `n_elites` to
-/// `fitnesses.len()` and returning `(vec![], best_index)` when `n_elites == 0`.
+/// Clamps `n_elites` to
+/// `fitnesses.len()` and returns `(vec![], best_index)` when `n_elites == 0`.
 ///
 /// # Panics
 ///

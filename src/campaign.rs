@@ -12,6 +12,8 @@
 //! `stderr` capture, timeouts, crash classification, and automatic respawn;
 //! [`ExecutionMode::Threads`] runs the same jobs in a Rayon pool with bit-exact results.
 
+mod output;
+
 use crate::algorithms::gp::{gp_with_observer, GpIndividual};
 use crate::algorithms::gsgp::{gsgp_with_observer, GsgpTree};
 use crate::algorithms::slim::{slim_with_observer, SlimIndividual};
@@ -25,15 +27,13 @@ use crate::classification::{
 };
 use crate::datasets::{load_delimited_file, DelimitedOptions, Delimiter};
 use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
-use crate::fs_io::{
-    ensure_parent_dir, load_json, push_csv_escaped, save_json_atomic, write_atomic,
-};
+use crate::fs_io::{ensure_parent_dir, load_json, save_json_atomic, write_atomic};
 use crate::run_config::{
     CampaignConfig, CampaignExpansionSummary, ConfigDocument, ExecutionMode, ImbalanceTreatment,
-    MethodKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy,
-    TaskKind,
+    MethodKind, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy, TaskKind,
 };
-use crate::types::{Dataset, Matrix, Result, SlimError, SlimVersion};
+use crate::types::{Dataset, Matrix, Result, SlimError};
+use output::{append_single_index, format_results_csv, relative_run_artifact_dir, RunFolders};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1486,121 +1486,6 @@ fn format_regression_predictions_csv(
     out
 }
 
-fn relative_run_artifact_dir(dataset: &str, run_id: &str, shard_by_dataset: bool) -> String {
-    if shard_by_dataset {
-        format!("runs/{dataset}/{run_id}")
-    } else {
-        format!("runs/{run_id}")
-    }
-}
-
-// Reserve folders before dispatch so worker completion order cannot change numbering.
-#[derive(Default)]
-struct RunFolders<'a> {
-    last: HashMap<String, u64>,
-    recorded: HashSet<&'a str>,
-}
-
-impl RunFolders<'_> {
-    fn reserve(&mut self, root: &Path, key: &RunKey, prior: Option<&str>) -> Result<String> {
-        let prefix = format!("{}/{}/run_", key.method.as_str(), key.dataset);
-        if let Some(path) = prior.filter(|p| !p.is_empty()) {
-            let suffix = path.strip_prefix(&prefix).unwrap_or_default();
-            if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(SlimError::InvalidConfig(format!(
-                    "invalid numbered run path '{path}'"
-                )));
-            }
-            return Ok(path.to_owned());
-        }
-
-        let last = match self.last.entry(prefix.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let parent = root.join(key.method.as_str()).join(&key.dataset);
-                fs::create_dir_all(&parent)?;
-                let mut max = 0;
-                for child in fs::read_dir(parent)? {
-                    let name = child?.file_name();
-                    if let Some(n) = name
-                        .to_string_lossy()
-                        .strip_prefix("run_")
-                        .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        max = max.max(n);
-                    }
-                }
-                entry.insert(max)
-            }
-        };
-        loop {
-            *last = last
-                .checked_add(1)
-                .ok_or_else(|| SlimError::InvalidConfig("run number overflow".into()))?;
-            let relative = format!("{prefix}{last:03}");
-            if self.recorded.contains(relative.as_str()) {
-                continue;
-            }
-            match fs::create_dir(root.join(&relative)) {
-                Ok(()) => return Ok(relative),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-}
-
-fn append_single_index(dir: &Path, result: &RunResult) -> Result<()> {
-    let path = dir.with_file_name("index.csv");
-    let mut file = match OpenOptions::new().create_new(true).append(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(b"folder,task,variant,objective,split_seed,model_seed,status,test_rmse,test_balanced_accuracy,nodes,run_id\n")?;
-            file
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let file = OpenOptions::new().append(true).open(&path)?;
-            // Another process may still be writing the first header.
-            for _ in 0..50 {
-                if file.metadata()?.len() > 0 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            if file.metadata()?.len() == 0 {
-                return Err(SlimError::InvalidInput(format!(
-                    "empty index at {}",
-                    path.display()
-                )));
-            }
-            file
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut row = String::new();
-    let key = &result.key;
-    let scores = match &result.metrics {
-        TaskMetrics::Regression { test, .. } => format!("{},", test.rmse),
-        TaskMetrics::BinaryClassification { test, .. } => format!(",{}", test.balanced_accuracy),
-    };
-    let _ = write!(
-        row,
-        "{},{},{},{},{},{},{},{},{},",
-        dir.file_name().unwrap_or_default().to_string_lossy(),
-        result.task,
-        key.variant.map_or("", SlimVersion::as_str),
-        key.objective.as_str(),
-        key.split_seed,
-        key.model_seed,
-        result.status,
-        scores,
-        result.model_summary.nodes_count
-    );
-    push_csv_escaped(&mut row, &result.run_id);
-    row.push('\n');
-    file.write_all(row.as_bytes())?;
-    Ok(())
-}
-
 fn check_cached_train_len(len: usize, n_train: usize, method_label: &str) -> Result<()> {
     if len < n_train {
         return Err(SlimError::ShapeMismatch {
@@ -1717,16 +1602,15 @@ fn scores_bit_exact(a: &[f64], b: &[f64]) -> bool {
 fn save_and_verify_model(
     elite: &TrainedElite,
     save_model: bool,
-    reconstruct: bool,
     compact_json: bool,
     artifact_dir: &Path,
     x_test_proc: &Matrix,
     validate_reloaded: bool,
 ) -> Result<(Option<String>, Option<Vec<f64>>)> {
-    if !save_model || !reconstruct {
+    if !save_model {
         return Ok((None, None));
     }
-    let model_filename = "model.json";
+    let model_filename = output::MODEL;
     let model_file = artifact_dir.join(model_filename);
     let reloaded_scores = match elite {
         TrainedElite::Slim(ind) => {
@@ -2019,16 +1903,12 @@ fn execute_single_run_inner(
 
     // Stage 5: Configurable artifact serialization, optional reload parity check, validation, commit.
     let t_ser = Instant::now();
-    let do_save_model = resolved_output.save_model && effective_reconstruct;
-    let do_validate_reload = do_save_model
+    let resolved_output = resolved_output.for_run(effective_reconstruct);
+    let do_validate_reload = resolved_output.save_model
         && options
             .validate_reloaded_model
             .unwrap_or(resolved_output.validate_reloaded_model);
-    let writes_any_per_run_file = resolved_output.save_result_json
-        || resolved_output.save_predictions
-        || resolved_output.save_per_gen
-        || do_save_model;
-
+    let writes_any_per_run_file = resolved_output.writes_run_files();
     let numbered = writes_any_per_run_file && config.output.numbered_runs == Some(true);
     let root = &effective_config.output_dir;
     let artifact_dir = match &options.artifact_dir {
@@ -2058,7 +1938,7 @@ fn execute_single_run_inner(
             effective_config.task,
             resolved_output.per_gen_precision,
         );
-        write_atomic(&artifact_dir.join("per_gen.csv"), per_gen_csv.as_bytes())?;
+        write_atomic(&artifact_dir.join(output::PER_GEN), per_gen_csv.as_bytes())?;
     }
 
     if resolved_output.save_predictions {
@@ -2081,7 +1961,7 @@ fn execute_single_run_inner(
             ),
         };
         write_atomic(
-            &artifact_dir.join("predictions.csv"),
+            &artifact_dir.join(output::PREDICTIONS),
             predictions_csv.as_bytes(),
         )?;
     }
@@ -2089,7 +1969,6 @@ fn execute_single_run_inner(
     let (model_path, reloaded_scores) = save_and_verify_model(
         &elite,
         resolved_output.save_model,
-        effective_reconstruct,
         resolved_output.compact_json,
         &artifact_dir,
         &x_test_proc,
@@ -2236,12 +2115,12 @@ fn execute_single_run_inner(
             effective_config.split_strategy = Some(split_strategy);
             effective_config.sigma = effective_sigma;
             effective_config.dataset_path = Some(dataset_path);
-            effective_config.output.save_model = Some(do_save_model);
+            effective_config.output.save_model = Some(resolved_output.save_model);
             effective_config.output.validate_reloaded_model = Some(do_validate_reload);
             effective_config
         });
         save_json_with_compact(
-            &artifact_dir.join("result.json"),
+            &artifact_dir.join(output::RESULT),
             &SavedResult {
                 result: &result,
                 config,
@@ -2498,199 +2377,7 @@ pub fn run_worker_stdio() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Flat Root Summary CSV (results.csv)
-// ---------------------------------------------------------------------------
-
-fn format_results_csv(task: TaskKind, rows: &[ManifestRow], numbered: bool) -> String {
-    let mut out = String::with_capacity(rows.len().saturating_mul(220).saturating_add(320));
-    match task {
-        TaskKind::BinaryClassification => {
-            out.push_str(
-                "run_id,experiments,dataset,method,variant,objective,imbalance,sigma,max_depth,\
-                 init_depth,p_inflate,ms_upper,split_seed,model_seed,status,\
-                 train_balanced_accuracy,test_balanced_accuracy,test_accuracy,test_roc_auc,\
-                 test_average_precision,test_f1,test_mcc,test_ordinary_rmse,test_balanced_rmse,\
-                 single_class,train_saturation_share,nodes_count,depth,train_secs,total_secs\n",
-            );
-            if numbered {
-                out.pop();
-                out.push_str(",artifact_dir\n");
-            }
-            for row in rows {
-                let k = &row.key;
-                push_csv_escaped(&mut out, &row.run_id);
-                out.push(',');
-                let exps = row.experiments.join(";");
-                push_csv_escaped(&mut out, &exps);
-                out.push(',');
-                push_csv_escaped(&mut out, &k.dataset);
-                out.push(',');
-                push_csv_escaped(&mut out, k.method.as_str());
-                out.push(',');
-                push_csv_escaped(&mut out, k.variant.map_or("", SlimVersion::as_str));
-                out.push(',');
-                push_csv_escaped(&mut out, k.objective.as_str());
-                out.push(',');
-                push_csv_escaped(&mut out, k.imbalance_treatment.as_str());
-                out.push(',');
-                if let Some(sigma) = k.sigma {
-                    push_csv_f64(&mut out, sigma, None);
-                }
-                out.push(',');
-                if let Some(max_d) = k.max_depth {
-                    let _ = write!(out, "{max_d}");
-                }
-                let _ = write!(out, ",{},", k.init_depth);
-                if let Some(p_inf) = k.p_inflate {
-                    push_csv_f64(&mut out, p_inf, None);
-                }
-                out.push(',');
-                if let Some(ms_u) = k.ms_upper {
-                    push_csv_f64(&mut out, ms_u, None);
-                }
-                let _ = write!(out, ",{},{},", k.split_seed, k.model_seed);
-                push_csv_escaped(&mut out, row.status.as_str());
-
-                match &row.summary {
-                    Some(SummaryMetricsRow {
-                        metrics:
-                            SummaryTaskMetrics::BinaryClassification {
-                                train_balanced_accuracy,
-                                test_balanced_accuracy,
-                                test_accuracy,
-                                test_roc_auc,
-                                test_average_precision,
-                                test_f1,
-                                test_mcc,
-                                test_ordinary_rmse,
-                                test_balanced_rmse,
-                                single_class,
-                                train_saturation_share,
-                            },
-                        nodes_count,
-                        depth,
-                        train_secs,
-                        total_secs,
-                    }) => {
-                        out.push(',');
-                        push_csv_f64(&mut out, *train_balanced_accuracy, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_balanced_accuracy, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_accuracy, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_roc_auc, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_average_precision, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_f1, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_mcc, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_ordinary_rmse, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_balanced_rmse, None);
-                        let _ = write!(out, ",{single_class},");
-                        push_csv_f64(&mut out, *train_saturation_share, None);
-                        let _ = write!(out, ",{nodes_count},{depth},");
-                        push_csv_f64(&mut out, *train_secs, Some(6));
-                        out.push(',');
-                        push_csv_f64(&mut out, *total_secs, Some(6));
-                    }
-                    _ => {
-                        out.push_str(",,,,,,,,,,,,,,,");
-                    }
-                }
-                if numbered {
-                    out.push(',');
-                    push_csv_escaped(&mut out, &row.artifact_dir);
-                }
-                out.push('\n');
-            }
-        }
-        TaskKind::Regression => {
-            out.push_str(
-                "run_id,experiments,dataset,method,variant,objective,max_depth,init_depth,\
-                 p_inflate,ms_upper,split_seed,model_seed,status,train_rmse,test_rmse,test_mae,\
-                 test_r2,nodes_count,depth,train_secs,total_secs\n",
-            );
-            if numbered {
-                out.pop();
-                out.push_str(",artifact_dir\n");
-            }
-            for row in rows {
-                let k = &row.key;
-                push_csv_escaped(&mut out, &row.run_id);
-                out.push(',');
-                let exps = row.experiments.join(";");
-                push_csv_escaped(&mut out, &exps);
-                out.push(',');
-                push_csv_escaped(&mut out, &k.dataset);
-                out.push(',');
-                push_csv_escaped(&mut out, k.method.as_str());
-                out.push(',');
-                push_csv_escaped(&mut out, k.variant.map_or("", SlimVersion::as_str));
-                out.push(',');
-                push_csv_escaped(&mut out, k.objective.as_str());
-                out.push(',');
-                if let Some(max_d) = k.max_depth {
-                    let _ = write!(out, "{max_d}");
-                }
-                let _ = write!(out, ",{},", k.init_depth);
-                if let Some(p_inf) = k.p_inflate {
-                    push_csv_f64(&mut out, p_inf, None);
-                }
-                out.push(',');
-                if let Some(ms_u) = k.ms_upper {
-                    push_csv_f64(&mut out, ms_u, None);
-                }
-                let _ = write!(out, ",{},{},", k.split_seed, k.model_seed);
-                push_csv_escaped(&mut out, row.status.as_str());
-
-                match &row.summary {
-                    Some(SummaryMetricsRow {
-                        metrics:
-                            SummaryTaskMetrics::Regression {
-                                train_rmse,
-                                test_rmse,
-                                test_mae,
-                                test_r2,
-                            },
-                        nodes_count,
-                        depth,
-                        train_secs,
-                        total_secs,
-                    }) => {
-                        out.push(',');
-                        push_csv_f64(&mut out, *train_rmse, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_rmse, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_mae, None);
-                        out.push(',');
-                        push_csv_f64(&mut out, *test_r2, None);
-                        let _ = write!(out, ",{nodes_count},{depth},");
-                        push_csv_f64(&mut out, *train_secs, Some(6));
-                        out.push(',');
-                        push_csv_f64(&mut out, *total_secs, Some(6));
-                    }
-                    _ => {
-                        out.push_str(",,,,,,,,");
-                    }
-                }
-                if numbered {
-                    out.push(',');
-                    push_csv_escaped(&mut out, &row.artifact_dir);
-                }
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// 8. Attempt Ledger, Child Process Management & Campaign Coordinator
+// 7. Attempt Ledger, Child Process Management & Campaign Coordinator
 // ---------------------------------------------------------------------------
 
 struct AttemptLedger {
@@ -3458,23 +3145,6 @@ fn run_threaded_slot(
     }
 }
 
-fn existing_run_artifacts_complete(
-    run_dir: &Path,
-    output: &ResolvedOutputConfig,
-    reconstruct: bool,
-) -> bool {
-    if output.save_predictions && !run_dir.join("predictions.csv").is_file() {
-        return false;
-    }
-    if output.save_per_gen && !run_dir.join("per_gen.csv").is_file() {
-        return false;
-    }
-    if output.save_model && reconstruct && !run_dir.join("model.json").is_file() {
-        return false;
-    }
-    true
-}
-
 fn build_experiment_run_map(config: &CampaignConfig, specs: &[RunSpec]) -> ExperimentRunMap {
     let mut experiments: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for exp in &config.experiments {
@@ -3658,14 +3328,12 @@ pub fn run_campaign_filtered(
     let mut folders = RunFolders::default();
     if numbered {
         // A missing folder can still belong to a run that will resume later.
-        folders.recorded.extend(
+        folders.remember(
             prior_manifest_by_run
                 .values()
                 .map(|r| r.artifact_dir.as_str()),
         );
-        folders
-            .recorded
-            .extend(existing_attempts.iter().map(|r| r.artifact_dir.as_str()));
+        folders.remember(existing_attempts.iter().map(|r| r.artifact_dir.as_str()));
     }
     for (manifest_index, spec) in specs.iter().enumerate() {
         let strategy = spec.config.effective_split_strategy();
@@ -3680,12 +3348,8 @@ pub fn run_campaign_filtered(
                 ))
             })?;
 
-        let reconstruct = spec.config.algorithm.reconstruct();
-        let writes_any_per_run_file = resolved_output.save_result_json
-            || resolved_output.save_predictions
-            || resolved_output.save_per_gen
-            || (resolved_output.save_model && reconstruct);
-
+        let resolved_output = resolved_output.for_run(spec.config.algorithm.reconstruct());
+        let writes_any_per_run_file = resolved_output.writes_run_files();
         let logical_rel_dir = if numbered && writes_any_per_run_file {
             let prior = if config.execution.resume {
                 prior_manifest_by_run
@@ -3713,17 +3377,17 @@ pub fn run_campaign_filtered(
             String::new()
         };
         let rel_summary_path = if resolved_output.save_result_json {
-            format!("{logical_rel_dir}/result.json")
+            format!("{logical_rel_dir}/{}", output::RESULT)
         } else {
             String::new()
         };
         let rel_per_gen_path = if resolved_output.save_per_gen {
-            format!("{logical_rel_dir}/per_gen.csv")
+            format!("{logical_rel_dir}/{}", output::PER_GEN)
         } else {
             String::new()
         };
         let abs_artifact_dir = config.output_dir.join(&logical_rel_dir);
-        let result_path = abs_artifact_dir.join("result.json");
+        let result_path = abs_artifact_dir.join(output::RESULT);
         let prev_attempt = max_attempt_by_run.get(&spec.run_id).copied().unwrap_or(0);
         let expected_exec_hash = spec.config.execution_params_hash()?;
 
@@ -3785,11 +3449,7 @@ pub fn run_campaign_filtered(
                             );
                         } else if existing.status == AttemptStatus::Completed
                             && existing.validation.valid
-                            && existing_run_artifacts_complete(
-                                &abs_artifact_dir,
-                                &resolved_output,
-                                reconstruct,
-                            )
+                            && resolved_output.has_companion_files(&abs_artifact_dir)
                         {
                             queue_run = false;
                             initial_status = AttemptStatus::Completed;
@@ -3860,11 +3520,7 @@ pub fn run_campaign_filtered(
                     && (prior.status == AttemptStatus::Completed
                         || (prior.status == AttemptStatus::ConfigurationMismatch
                             && prior.summary.is_some()))
-                    && existing_run_artifacts_complete(
-                        &abs_artifact_dir,
-                        &resolved_output,
-                        reconstruct,
-                    )
+                    && resolved_output.has_companion_files(&abs_artifact_dir)
                 {
                     queue_run = false;
                     initial_status = AttemptStatus::Completed;
@@ -4153,6 +3809,7 @@ pub fn load_campaign_status(output_dir: &Path) -> Result<CampaignStatusSummary> 
 mod tests {
     use super::*;
     use crate::run_config::ObjectiveKind;
+    use crate::types::SlimVersion;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -4436,6 +4093,22 @@ mod tests {
         assert_eq!(cls_cols, 30);
         assert_eq!(cls_lines[1].split(',').count(), cls_cols);
         assert_eq!(cls_lines[2].split(',').count(), cls_cols);
+
+        for (task, rows, plain) in [
+            (TaskKind::Regression, &reg_rows, reg_lines),
+            (TaskKind::BinaryClassification, &cls_rows, cls_lines),
+        ] {
+            let numbered = format_results_csv(task, rows, true);
+            let mut lines = numbered.lines();
+            assert_eq!(lines.next().unwrap(), format!("{},artifact_dir", plain[0]));
+            for (row, line) in rows.iter().zip(&plain[1..]) {
+                assert_eq!(
+                    lines.next().unwrap(),
+                    format!("{line},{}", row.artifact_dir)
+                );
+            }
+            assert!(lines.next().is_none());
+        }
     }
 
     #[test]

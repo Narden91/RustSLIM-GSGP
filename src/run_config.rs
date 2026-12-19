@@ -2490,6 +2490,14 @@ pub struct ExperimentGridSpec {
 }
 
 impl ExperimentGridSpec {
+    fn seed_pairs(&self) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
+        // An empty model axis requests one derived seed per split.
+        self.split_seeds.iter().flat_map(move |&split| {
+            (0..self.model_seeds.len().max(1))
+                .map(move |i| (split, self.model_seeds.get(i).copied()))
+        })
+    }
+
     fn resolved_max_depths(&self, defaults: &EvolutionaryDefaults) -> Vec<Option<usize>> {
         if !self.max_depths.is_empty() {
             return self.max_depths.clone();
@@ -2939,6 +2947,7 @@ impl<'a> CampaignExpandState<'a> {
         &self,
         dedupe_key: DedupeKey<'a>,
         params: &CellParams<'a>,
+        model_seed: Option<u64>,
     ) -> Result<SingleRunConfig> {
         let d = &self.campaign.defaults;
         let algorithm = match dedupe_key.method {
@@ -3002,7 +3011,7 @@ impl<'a> CampaignExpandState<'a> {
             split_strategy: self.campaign.split_strategy,
             test_fraction: d.test_fraction,
             split_seed: dedupe_key.split_seed,
-            model_seed: None,
+            model_seed,
             pop_size: params.pop_size,
             n_iter: params.n_iter,
             elitism: d.elitism,
@@ -3049,8 +3058,7 @@ impl<'a> CampaignExpandState<'a> {
             explicit_seed.unwrap_or_else(|| derive_model_seed_31bit(canonical_without_seed));
 
         if let Some(&existing_idx) = self.index_by_key.get(&(dedupe_key, model_seed)) {
-            let mut candidate_cfg = self.build_single_config(dedupe_key, params)?;
-            candidate_cfg.model_seed = explicit_seed;
+            let candidate_cfg = self.build_single_config(dedupe_key, params, explicit_seed)?;
             let candidate_hash = candidate_cfg.execution_params_hash()?;
             let existing_hash = match &self.exec_hashes[existing_idx] {
                 Some(h) => h.as_str(),
@@ -3100,19 +3108,8 @@ impl<'a> CampaignExpandState<'a> {
             split_seed: dedupe_key.split_seed,
             model_seed,
         };
-        let prefix = config_hash.get(..12).ok_or_else(|| {
-            SlimError::InvalidConfig("config hash shorter than 12 characters".into())
-        })?;
-        let run_id = format!(
-            "{}_{}_s{}_{}",
-            dedupe_key.dataset,
-            key.method_tag(),
-            key.split_seed,
-            prefix
-        );
-
-        let mut config = self.build_single_config(dedupe_key, params)?;
-        config.model_seed = explicit_seed;
+        let run_id = key.format_run_id(&config_hash)?;
+        let config = self.build_single_config(dedupe_key, params, explicit_seed)?;
         let idx = self.runs.len();
         self.runs.push(RunSpec {
             run_id,
@@ -3149,15 +3146,6 @@ impl<'a> CampaignExpandState<'a> {
         let p_inflates = exp.resolved_p_inflates(d)?;
         let ms_uppers = exp.resolved_ms_uppers(d)?;
 
-        let seeds: Vec<_> = if exp.model_seeds.is_empty() {
-            vec![None]
-        } else {
-            exp.model_seeds.iter().copied().map(Some).collect()
-        };
-        let seed_pairs = exp
-            .split_seeds
-            .iter()
-            .flat_map(|&split| seeds.iter().map(move |&model| (split, model)));
         let mut grid_runs = 0usize;
         let mut new_unique_runs = 0usize;
         let mut shared_runs = 0usize;
@@ -3188,7 +3176,7 @@ impl<'a> CampaignExpandState<'a> {
                                                 reconstruct: eff_reconstruct,
                                                 base_preprocessing,
                                             };
-                                            for (split_seed, model_seed) in seed_pairs.clone() {
+                                            for (split_seed, model_seed) in exp.seed_pairs() {
                                                 let dedupe_key = DedupeKey {
                                                     dataset: dataset.as_str(),
                                                     method: exp.method,

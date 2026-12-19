@@ -1,35 +1,38 @@
-//! **RustSlimGSGP** (`slim_gsgp`): pure-Rust Standard GP, Standard GSGP, and SLIM-GSGP
-//! (Semantic Learning algorithm based on Inflate and deflate Mutation) for regression and
-//! binary classification.
+//! Symbolic regression and binary classification with genetic programming (GP), geometric
+//! semantic genetic programming (GSGP), and SLIM-GSGP.
 //!
-//! # Quick Start
+//! # Fit a model in Rust
+//!
+//! [`slim()`] takes a [`Matrix`] with one row per sample and a target per row.
+//! Pass both validation arguments as `None` to train without a validation set.
+//! Use the same feature order for prediction. This example needs no dataset files.
 //!
 //! ```rust
-//! use slim_gsgp::{
-//!     fitness::rmse,
-//!     slim, Matrix, SlimConfig, SlimVersion,
-//! };
+//! use slim_gsgp::{slim, Matrix, SlimConfig};
 //!
-//! let x_train = Matrix::from_rows(&[
-//!     vec![1.0, 2.0],
-//!     vec![2.0, 1.0],
-//!     vec![3.0, 4.0],
-//!     vec![4.0, 3.0],
-//! ])?;
-//! let y_train = vec![3.0, 3.0, 7.0, 7.0];
+//! fn main() -> slim_gsgp::Result<()> {
+//!     let x = Matrix::from_rows(&[
+//!         vec![1.0, 2.0],
+//!         vec![2.0, 1.0],
+//!         vec![3.0, 4.0],
+//!         vec![4.0, 3.0],
+//!     ])?;
+//!     let y = [3.0, 3.0, 7.0, 7.0];
+//!     let config = SlimConfig {
+//!         seed: 42,
+//!         pop_size: 16,
+//!         n_iter: 10,
+//!         ..SlimConfig::default()
+//!     };
 //!
-//! let config = SlimConfig {
-//!     slim_version: SlimVersion::PlusSig2,
-//!     pop_size: 16,
-//!     n_iter: 10,
-//!     seed: 42,
-//!     ..SlimConfig::default()
-//! };
-//!
-//! let elite = slim(&x_train, &y_train, None, None, &config)?;
-//! let preds = elite.predict(&x_train)?;
-//! assert!(rmse(&y_train, &preds).is_finite());
-//! # Ok::<(), slim_gsgp::SlimError>(())
+//!     let model = slim(&x, &y, None, None, &config)?;
+//!     let new_rows = Matrix::from_rows(&[vec![2.0, 4.0]])?;
+//!     let predictions = model.predict(&new_rows)?;
+//!     assert_eq!(predictions.len(), 1);
+//!     assert!(predictions[0].is_finite());
+//!     println!("Prediction = {}", predictions[0]);
+//!     Ok(())
+//! }
 //! ```
 //!
 //! # Explainability and Genotype STN

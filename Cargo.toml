@@ -5,7 +5,8 @@ edition = "2021"
 rust-version = "1.80"
 license = "MIT"
 readme = "README.md"
-description = "Rust implementation of GP, Standard GSGP, and SLIM-GSGP (Semantic Learning algorithm based on Inflate and deflate Mutation)"
+documentation = "https://docs.rs/slim_gsgp"
+description = "Symbolic regression and binary classification with genetic programming, GSGP, and SLIM-GSGP"
 keywords = ["genetic-programming", "gsgp", "slim-gsgp", "evolutionary", "symbolic-regression"]
 categories = ["algorithms", "science", "mathematics"]
 exclude = [
@@ -25,6 +26,26 @@ exclude = [
 [features]
 default = ["datasets"]
 datasets = []
+
+[[example]]
+name = "slim"
+required-features = ["datasets"]
+
+[[example]]
+name = "gp"
+required-features = ["datasets"]
+
+[[example]]
+name = "gsgp"
+required-features = ["datasets"]
+
+[[example]]
+name = "experiment"
+required-features = ["datasets"]
+
+[[example]]
+name = "benchmark"
+required-features = ["datasets"]
 
 [dependencies]
 rand = "0.8"

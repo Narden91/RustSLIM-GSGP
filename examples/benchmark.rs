@@ -6,7 +6,6 @@
 //! Run a single case and emit JSON:
 //!     cargo run --release --example benchmark -- --case slim_sig2_parkinson_1t --json
 
-#[cfg(feature = "datasets")]
 mod runner {
     use serde::Serialize;
     use slim_gsgp::datasets::{load_benchmark, BenchmarkDataset};
@@ -643,12 +642,6 @@ mod runner {
     }
 }
 
-#[cfg(feature = "datasets")]
 fn main() -> slim_gsgp::Result<()> {
     runner::run()
-}
-
-#[cfg(not(feature = "datasets"))]
-fn main() {
-    eprintln!("Enable the `datasets` feature (default) to run the RustSlimGSGP benchmark suite.");
 }

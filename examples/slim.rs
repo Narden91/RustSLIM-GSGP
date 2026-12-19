@@ -1,4 +1,3 @@
-#[cfg(feature = "datasets")]
 fn main() -> slim_gsgp::Result<()> {
     use slim_gsgp::datasets::load_ppb;
     use slim_gsgp::fitness::rmse;
@@ -38,9 +37,4 @@ fn main() -> slim_gsgp::Result<()> {
     let predictions = final_tree.predict(&x_test)?;
     println!("Test RMSE: {}", rmse(&y_test, &predictions));
     Ok(())
-}
-
-#[cfg(not(feature = "datasets"))]
-fn main() {
-    eprintln!("Enable the `datasets` feature to run the PPB SLIM-GSGP example.");
 }

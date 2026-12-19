@@ -1,4 +1,3 @@
-#[cfg(feature = "datasets")]
 mod app {
     use serde_json::{json, Value};
     use slim_gsgp::datasets::{load_concrete_strength, load_efficiency_heating};
@@ -346,12 +345,6 @@ mod app {
     }
 }
 
-#[cfg(feature = "datasets")]
 fn main() -> slim_gsgp::Result<()> {
     app::run()
-}
-
-#[cfg(not(feature = "datasets"))]
-fn main() {
-    eprintln!("Enable the `datasets` feature to run the SLIM-GSGP experiment example.");
 }

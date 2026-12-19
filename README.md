@@ -1,16 +1,52 @@
 # RustSLIM-GSGP
 
-Fit symbolic models for regression and binary classification in Rust. Use the `slim_gsgp` crate in an application or run experiments with the `slim_campaign` command.
+Fit symbolic models for regression and binary classification with `slim_gsgp`. Train a model in Rust or run a JSON experiment with `slim_campaign`.
 
 [Install](docs/installation.md) · [Rust API](docs/rust.md) · [Command line](docs/cli.md) · [Example figures](docs/figures/captions.md) · [MIT license](LICENSE)
 
-SLIM-GSGP starts with an expression tree. Inflation adds a block to the model, and deflation removes one. You can [inspect each block](docs/figures/model_blocks.pdf) and measure how much it changes prediction error.
+## Fit a model in Rust
 
-The crate also implements [genetic programming](examples/gp.rs) (GP) and [geometric semantic genetic programming](examples/gsgp.rs) (GSGP).
+Use Rust 1.80 or later. For a project beside this checkout, add the crate from your application directory.
+
+```sh
+cargo add slim_gsgp --path ../RustSLIM-GSGP --no-default-features
+```
+
+Copy this example into `src/main.rs` and run `cargo run --release`. It uses four row sums as targets and prints a prediction for a new row. This small run demonstrates the API. Use a held-out test set to measure accuracy.
+
+```rust
+use slim_gsgp::{slim, Matrix, SlimConfig};
+
+fn main() -> slim_gsgp::Result<()> {
+    let x = Matrix::from_rows(&[
+        vec![1.0, 2.0],
+        vec![2.0, 1.0],
+        vec![3.0, 4.0],
+        vec![4.0, 3.0],
+    ])?;
+    let y = [3.0, 3.0, 7.0, 7.0];
+    let config = SlimConfig {
+        seed: 42,
+        pop_size: 16,
+        n_iter: 10,
+        ..SlimConfig::default()
+    };
+
+    let model = slim(&x, &y, None, None, &config)?;
+    let new_rows = Matrix::from_rows(&[vec![2.0, 4.0]])?;
+    let predictions = model.predict(&new_rows)?;
+    println!("Prediction = {}", predictions[0]);
+    Ok(())
+}
+```
+
+Each row needs one target. Keep the same feature order at prediction time. The two `None` arguments omit validation data.
+
+For a real dataset, enable the default `datasets` feature. The [SLIM example](examples/slim.rs) splits the data, prints the model and scores the held-out test set.
 
 ## Run an experiment
 
-Run either command from the repository root with Rust and Cargo installed.
+Run these commands from the repository root with the default features.
 
 ```sh
 # Predict concrete strength
@@ -22,37 +58,15 @@ cargo run --release -- configs/classification_slim.json
 
 The [starter configuration](config.json) writes `result.json` under `results/slim/runs/concrete_strength/<run_id>/`. See [results](docs/results.md) for metrics and saved models.
 
-## Fit a model in Rust
+## Choose an algorithm
 
-After you [add the local crate](docs/installation.md), put this example in your application's `src/main.rs`. It uses the [concrete study](docs/plotting.md) settings and reserves 30% of the rows for testing.
+| Algorithm | Model | Run from the repository root |
+| --- | --- | --- |
+| [Genetic programming (GP)](examples/gp.rs) | An expression tree | `cargo run --release --example gp` |
+| [Geometric semantic genetic programming (GSGP)](examples/gsgp.rs) | A combination of trees built by semantic operators | `cargo run --release --example gsgp` |
+| [SLIM-GSGP](examples/slim.rs) | A tree with blocks that mutation can add or remove | `cargo run --release --example slim` |
 
-```rust
-use slim_gsgp::datasets::load_concrete_strength;
-use slim_gsgp::fitness::rmse;
-use slim_gsgp::slim::{slim, SlimConfig};
-use slim_gsgp::utils::train_test_split;
-
-fn main() -> slim_gsgp::Result<()> {
-    let data = load_concrete_strength()?;
-    let (x_train, x_test, y_train, y_test) =
-        train_test_split(&data.x, &data.y, 0.3, true, 0)?;
-    let config = SlimConfig {
-        seed: 74,
-        pop_size: 100,
-        n_iter: 200,
-        init_depth: 4,
-        ms_upper: 15.0,
-        p_inflate: 0.5,
-        ..SlimConfig::default()
-    };
-    let model = slim(&x_train, &y_train, None, None, &config)?;
-    let predictions = model.predict(&x_test)?;
-    println!("Test RMSE: {:.2} MPa", rmse(&y_test, &predictions));
-    Ok(())
-}
-```
-
-The [SLIM example](examples/slim.rs) shows how to use a separate validation split and print the model's expression trees.
+SLIM-GSGP starts with an expression tree. Inflation adds a block to the model, and deflation removes one. You can [inspect each block](docs/figures/model_blocks.pdf) and measure how much it changes prediction error.
 
 ## How inflation affects error and model size
 

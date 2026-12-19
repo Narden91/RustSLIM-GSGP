@@ -2,13 +2,25 @@
 
 ## Add the crate to a Rust project
 
-The [manifest](../Cargo.toml) declares Rust 1.80 as the minimum version. For an application next to the repository, add this entry under `[dependencies]` in your application's `Cargo.toml`.
+Use Rust 1.80 or later. Run the following command from an application beside the repository. Adjust the path for your checkout.
 
-```toml
-slim_gsgp = { path = "../RustSLIM-GSGP" }
+```sh
+cargo add slim_gsgp --path ../RustSLIM-GSGP
 ```
 
-Adjust the path to match your checkout. The default `datasets` feature embeds the benchmark files. Run the [Rust example](../README.md#fit-a-model-in-rust) with `cargo run --release` in your application.
+The default `datasets` feature embeds the benchmark files. All five repository examples require it. If you supply your own data, you can omit those files. Use this entry under `[dependencies]` instead of the command above.
+
+```toml
+slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
+```
+
+Once version 0.1.0 is available on crates.io, you can install the library without a local checkout.
+
+```sh
+cargo add slim_gsgp@0.1.0
+```
+
+The [Rust quick start](../README.md#fit-a-model-in-rust) works with either feature setting. Run it with `cargo run --release` in your application.
 
 ## Run from source
 

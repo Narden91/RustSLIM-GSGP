@@ -544,10 +544,13 @@ where
         let nodes = best.nodes_count;
         (Vec::new(), Some(best), fit, test_fit, has_preds, nodes)
     } else {
-        let mut elites: Vec<SlimIndividual> = elite_indices
-            .iter()
-            .map(|&i| population.individuals[i].clone())
-            .collect();
+        // The next generation appends its children to this buffer.
+        let mut elites = Vec::with_capacity(ctx.config.pop_size);
+        elites.extend(
+            elite_indices
+                .into_iter()
+                .map(|i| population.individuals[i].clone()),
+        );
         let best_ref = elites.first().unwrap_or(&population.individuals[best_idx]);
         let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, best_ref, out)?;
         let fit = best_ref.fitness.unwrap_or(f64::NAN);
@@ -636,8 +639,7 @@ fn evolve_generation<R: Rng>(
     let start = Instant::now();
 
     // Phase 1 (sequential): preserve exact ChaCha8Rng draw order and resolve cache hits.
-    let elite_count = if cfg.elitism { elites.len() } else { 0 };
-    let n_offspring = cfg.pop_size.saturating_sub(elite_count);
+    let n_offspring = cfg.pop_size.saturating_sub(elites.len());
     let mut plans = Vec::with_capacity(n_offspring);
     for _ in 0..n_offspring {
         plans.push(plan_offspring(population, ctx, &evo.cache, rng));
@@ -729,10 +731,7 @@ fn evolve_generation<R: Rng>(
     };
 
     // Phase 3 (sequential): insert new cache entries in deterministic plan order and assemble.
-    let mut offs = Vec::with_capacity(cfg.pop_size);
-    if cfg.elitism {
-        offs.extend(elites);
-    }
+    let mut offs = elites;
     for (child, cache_update) in built {
         match cache_update {
             CacheUpdate::None => {}

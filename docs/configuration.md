@@ -70,7 +70,7 @@ slim_campaign inspect-config --config configs/regression_sweep.json --experiment
 slim_campaign run --config configs/regression_sweep.json --experiment slim_regression --dataset airfoil --primary-experiment-only --splits-dir ./results/splits --out-dir ./results/slim_airfoil
 
 # Check live progress from manifest.json and attempts.jsonl
-slim_campaign status --out-dir ./results/regression_sweep
+slim_campaign status --out-dir ./results/campaigns/regression_sweep
 ```
 
 Run `slim_campaign <subcommand> --help` for all flags.

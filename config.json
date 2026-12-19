@@ -2,7 +2,7 @@
   "task": "regression",
   "dataset": "concrete_strength",
   "data_dir": "./data/regression",
-  "output_dir": "./results/slim",
+  "output_dir": "./results",
   "objective": "rmse",
   "split_strategy": "random",
   "test_fraction": 0.3,
@@ -34,7 +34,10 @@
     "scale_features": false
   },
   "output": {
+    "numbered_runs": true,
     "profile": "standard",
-    "save_predictions": false
+    "save_predictions": false,
+    "save_model": true,
+    "validate_reloaded_model": true
   }
 }

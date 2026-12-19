@@ -3,7 +3,7 @@
   "description": "Light binary classification sweep writing results.csv, manifest.json, and attempts.jsonl",
   "task": "binary_classification",
   "data_dir": "./data/classification",
-  "output_dir": "./results/classification_sweep",
+  "output_dir": "./results",
   "preprocessing": {
     "scale_features": true,
     "encode_minority_as_one": true
@@ -22,7 +22,9 @@
     "allow_shallow_max_depth": true
   },
   "output": {
-    "profile": "minimal",
+    "numbered_runs": true,
+    "profile": "standard",
+    "save_predictions": false,
     "write_summary_csv": true
   },
   "experiments": [

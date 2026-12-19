@@ -56,7 +56,17 @@ cargo run --release -- config.json
 cargo run --release -- configs/classification_slim.json
 ```
 
-The [starter configuration](config.json) writes `result.json` under `results/slim/runs/concrete_strength/<run_id>/`. See [results](docs/results.md) for metrics and saved models.
+The [starter configuration](config.json) saves metrics and the final model in `results/slim/concrete_strength/run_001/`. Each new run gets the next number. See [results](docs/results.md) for the file layout and tree plots.
+
+### Repeat a fit on one split
+
+The [20-run example](configs/repeat_slim.json) uses 20 model seeds and the same test rows for every fit.
+
+```sh
+cargo run --release -- configs/repeat_slim.json
+```
+
+Open `results/campaigns/repeat_slim/results.csv` to compare runs. The `artifact_dir` column locates each model under `results/`. Run the command again to resume. See [sweeps](docs/sweeps.md) to vary the split too.
 
 ## Choose an algorithm
 

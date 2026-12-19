@@ -16,14 +16,28 @@ Use `campaign_name`, an optional `description`, `task`, `data_dir` and `output_d
 | `defaults` | `pop_size`, `n_iter`, `elitism`, `n_elites`, `tournament_size`, `test_fraction`, `prob_const`, `tree_functions`, `tree_constants`, `initializer` |
 | Method settings in `defaults` | `ms_lower`, `default_ms_upper`, `default_p_inflate`, `default_slim_max_depth`, `default_gp_max_depth`, `gp_p_xo`, `gsgp_p_xo`, `gsgp_mutator`, `copy_parent`, `reconstruct_slim`, `reconstruct_gsgp`, `allow_shallow_max_depth` |
 | Each entry in `experiments` | `id`, optional `description`, `method`, `datasets`, `objectives`, `split_seeds` |
-| Grid axes | `init_depths`, `max_depths`, `slim_variants`, `p_inflates`, `ms_uppers`, `sigmas`, `imbalance_treatments` |
+| Grid axes | `model_seeds`, `init_depths`, `max_depths`, `slim_variants`, `p_inflates`, `ms_uppers`, `sigmas`, `imbalance_treatments` |
 | Experiment overrides | `pop_size_override`, `n_iter_override`, `reconstruct_override`, `preprocessing_override` |
 
 Choose `slim`, `gsgp` or `gp`. Include only axes that apply to the method and task. Set `clamp_init_depth_to_max` to cap each initial depth at the corresponding maximum. SLIM depth limits still apply.
 
 `pop_size_override` and `n_iter_override` must be at least 1. When `elitism` is true, `n_elites` must stay smaller than `pop_size_override`. `reconstruct_override` cannot be false for `gp`. Two experiments that share a run must resolve to the same execution settings, or validation fails.
 
-The runner combines axis values and derives a model seed for each run. Shared runs execute once. With `--primary-experiment-only`, only the first experiment that lists a shared run can select it.
+## Repeat a model or change the split
+
+Run the [20-fit example](../configs/repeat_slim.json) with `cargo run --release -- configs/repeat_slim.json`. It sets `split_seeds` to `[42]` and `model_seeds` to the integers 1 through 20.
+
+| Question | Split seeds | Model seeds | Fits per setting |
+| --- | --- | --- | ---: |
+| How much does training vary on the same rows? | `[42]` | 1 through 20 | 20 |
+| How much does the split matter for one model seed? | `[42, 43, 44]` | `[1]` | 3 |
+| How do both vary? | `[42, 43, 44]` | 1 through 20 | 60 |
+
+List each seed explicitly in the JSON array. The runner pairs each split seed with every model seed. If `model_seeds` is empty or absent, the runner derives one model seed for each grid point. Check the count with `inspect-config` before a large sweep.
+
+Under `results/campaigns/repeat_slim/`, use `results.csv` to find each run by its two seeds and relative folder path. Folder numbers record allocation order. Use the seed columns to identify repeats.
+
+Shared runs execute once. With `--primary-experiment-only`, only the first experiment that lists a shared run can select it.
 
 ## Execution
 

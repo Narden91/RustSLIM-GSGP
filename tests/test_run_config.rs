@@ -1206,6 +1206,7 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
         p_inflates: Vec::new(),
         ms_uppers: Vec::new(),
         split_seeds: vec![42],
+        model_seeds: Vec::new(),
         pop_size_override: None,
         n_iter_override: None,
         reconstruct_override: None,

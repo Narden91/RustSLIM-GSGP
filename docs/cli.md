@@ -19,4 +19,4 @@ For repeated runs, build once with `cargo build --release --bin slim_campaign`. 
 
 Use `--out-dir`, `--splits-dir` or `--output-profile` with `run` to override the corresponding settings. Sweep runs also accept `--workers`, `--mode`, `--no-resume` and `--timeout-secs`.
 
-To select a subset, repeat `--experiment` or `--dataset` on `inspect-config` and `run`. `--primary-experiment-only` needs at least one `--experiment`. When a subset runs into an existing output directory, its rows join `manifest.json` and `results.csv`, and the rows of other runs stay. See [examples](configuration.md#commands). Use `--help` after a command for its full syntax.
+To select a subset, repeat `--experiment` or `--dataset` on `inspect-config` and `run`. `--primary-experiment-only` needs at least one `--experiment`. With numbered runs, each subset updates `manifest.json` and `results.csv` under `<output_dir>/campaigns/<campaign_name>/`. Other rows stay in place. Pass that campaign directory to `status --out-dir`. See [examples](configuration.md#commands). Use `--help` after a command for its full syntax.

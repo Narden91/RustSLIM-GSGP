@@ -3,7 +3,7 @@
   "description": "Compare SLIM-GSGP, GSGP, and Standard GP on bundled regression datasets",
   "task": "regression",
   "data_dir": "./data/regression",
-  "output_dir": "./results/regression_sweep",
+  "output_dir": "./results",
   "execution": {
     "mode": "multiprocess",
     "workers": 4,
@@ -15,10 +15,10 @@
     "tournament_size": 2
   },
   "output": {
+    "numbered_runs": true,
     "profile": "standard",
     "save_predictions": false,
-    "write_summary_csv": true,
-    "shard_by_dataset": true
+    "write_summary_csv": true
   },
   "experiments": [
     {

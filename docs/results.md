@@ -6,7 +6,34 @@ The [README comparison](../README.md#how-inflation-affects-error-and-model-size)
 
 ## Per-run files
 
-The default path is `<output_dir>/runs/<dataset>/<run_id>/`. The [starter](../config.json) saves only `result.json` there.
+The supplied configs set `output_dir` to `./results` and `output.numbered_runs` to `true`. Each algorithm and dataset pair has its own sequence. All SLIM variants share the `slim` folder.
+
+```text
+results/
+  slim/
+    concrete_strength/
+      index.csv
+      run_001/
+        result.json
+        model.json
+      run_002/
+        result.json
+        model.json
+  gp/
+    concrete_strength/
+      run_001/
+        result.json
+  campaigns/
+    repeat_slim/
+      results.csv
+      manifest.json
+      attempts.jsonl
+      campaign_config.json
+      experiment_run_map.json
+  splits/
+```
+
+For standalone runs, open `index.csv` in the dataset folder. It lists each standalone fit, its seeds, test score and folder. For sweeps, open `campaigns/<campaign_name>/results.csv`. Its `artifact_dir` paths start at `output_dir`. Both modes share the folder sequence. The output settings control which files appear.
 
 | File | Contents |
 | --- | --- |
@@ -15,7 +42,23 @@ The default path is `<output_dir>/runs/<dataset>/<run_id>/`. The [starter](../co
 | `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation |
 | `model.json` | Model for reuse and optional reload checks |
 
-To repeat a standalone run, save the `config` object from `result.json` as a JSON file. Change `output_dir` to keep the previous results. Use the same data, row order and working directory.
+To repeat a standalone run, save the `config` object from `result.json` as a JSON file. A numbered standalone run always gets a new folder. Repeating the same settings keeps the same seeds. Use the same data, row order and working directory.
+
+## Plot the final SLIM tree
+
+Run the [plot script](../scripts/plot_tree.py) from the repository root with Python 3.9 or later. Replace `run_001` with the folder you want to inspect.
+
+```sh
+python scripts/plot_tree.py "results/slim/concrete_strength/run_001"
+```
+
+Open `tree.svg` beside `model.json` in a browser. Zoom in to inspect each branch. Hover over a constant or mutation step to see its full value. The script also accepts a path to `model.json` or `result.json`. Use `-o figure.svg` to choose another output file.
+
+Block 1 contains the base expression. Each later block contains a mutation, its input trees in order and the step on the right. Variables start at `x0`. The footer uses the model's node count, which includes operations that the diagram groups into a single mutation symbol.
+
+For other SLIM runs, set `algorithm.reconstruct`, `output.save_model` and `output.validate_reloaded_model` to `true`. In `result.json`, check that `model_summary.model_path` points to `model.json` and `model_summary.reloaded_match` is `true`. This confirms that the saved model reproduced the test predictions.
+
+The script reads all six SLIM variants. It needs the ordered blocks in `model.json`. If an older run saved only metrics, repeat it with model export enabled.
 
 ## Output settings
 
@@ -30,7 +73,9 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 - Set `save_result_json`, `save_predictions`, `save_per_gen` or `save_model` individually. Model export requires reconstruction. `validate_reloaded_model` compares predictions after reload.
 - `per_gen_stride` defaults to 1. A stride of 10 keeps generation 0, every tenth generation and the final generation.
 - `per_gen_precision` defaults to 6 significant digits. `predictions_precision` defaults to `null` for full precision. Both accept integers from 1 to 17.
-- `compact_json`, `shard_by_dataset` and `write_summary_csv` default to `true`. Disable sharding to place run directories directly under `runs/`.
+- Set `write_summary_csv` to `false` to omit the CSV index. The default is `true`.
+- If you omit `numbered_runs` or set it to `false`, the runner keeps the original layout. It writes to `runs/<dataset>/<run_id>/` or `runs/<run_id>/` with `shard_by_dataset: false`. Campaign files stay at the output root. Use the original settings to resume these campaigns.
+- Numbered runs ignore `shard_by_dataset`. A run with all per-run files disabled creates no run folder.
 
 ## Sweep files
 

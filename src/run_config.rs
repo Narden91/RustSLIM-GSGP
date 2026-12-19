@@ -1172,6 +1172,9 @@ pub struct OutputConfig {
     /// Override whether compact (non-indented) JSON is used for large artifacts (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_json: Option<bool>,
+    /// Allocate `<method>/<dataset>/run_001` and subsequent numbers under the output root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numbered_runs: Option<bool>,
     /// Override whether run directories are sharded as `runs/{dataset}/{run_id}/` (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_by_dataset: Option<bool>,
@@ -2469,6 +2472,9 @@ pub struct ExperimentGridSpec {
     pub ms_uppers: Vec<f64>,
     /// Non-empty list of outer train/test split seeds.
     pub split_seeds: Vec<u64>,
+    /// Explicit training seeds crossed with each split. Empty derives one seed per grid point.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_seeds: Vec<u64>,
     /// Optional per-experiment override for [`EvolutionaryDefaults::pop_size`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pop_size_override: Option<usize>,
@@ -2781,6 +2787,7 @@ impl ExperimentGridSpec {
             p_inflate_count,
             ms_upper_count,
             self.split_seeds.len(),
+            self.model_seeds.len().max(1),
         ];
         factors.into_iter().try_fold(1usize, |acc, n| {
             acc.checked_mul(n).ok_or_else(|| {
@@ -2923,7 +2930,7 @@ struct CampaignExpandState<'a> {
     campaign: &'a CampaignConfig,
     runs: Vec<RunSpec>,
     exec_hashes: Vec<Option<String>>,
-    index_by_key: HashMap<DedupeKey<'a>, usize>,
+    index_by_key: HashMap<(DedupeKey<'a>, u64), usize>,
     json_buf: Vec<u8>,
 }
 
@@ -3018,9 +3025,32 @@ impl<'a> CampaignExpandState<'a> {
         exp: &'a ExperimentGridSpec,
         dedupe_key: DedupeKey<'a>,
         params: &CellParams<'a>,
+        explicit_seed: Option<u64>,
     ) -> Result<bool> {
-        if let Some(&existing_idx) = self.index_by_key.get(&dedupe_key) {
-            let candidate_cfg = self.build_single_config(dedupe_key, params)?;
+        self.json_buf.clear();
+        let payload = CanonicalRunKeyWithoutSeed {
+            dataset: dedupe_key.dataset,
+            method: dedupe_key.method.as_str(),
+            variant: dedupe_key.variant.map(SlimVersion::as_str),
+            objective: dedupe_key.objective.as_str(),
+            imbalance_treatment: dedupe_key.imbalance_treatment.as_str(),
+            sigma: params.sigma,
+            max_depth: dedupe_key.max_depth,
+            init_depth: dedupe_key.init_depth,
+            p_inflate: params.p_inflate,
+            ms_upper: params.ms_upper,
+            split_seed: dedupe_key.split_seed,
+        };
+        serde_json::to_writer(&mut self.json_buf, &payload)?;
+        let canonical_without_seed = std::str::from_utf8(&self.json_buf).map_err(|err| {
+            SlimError::Serialization(format!("non-UTF-8 canonical JSON output: {err}"))
+        })?;
+        let model_seed =
+            explicit_seed.unwrap_or_else(|| derive_model_seed_31bit(canonical_without_seed));
+
+        if let Some(&existing_idx) = self.index_by_key.get(&(dedupe_key, model_seed)) {
+            let mut candidate_cfg = self.build_single_config(dedupe_key, params)?;
+            candidate_cfg.model_seed = explicit_seed;
             let candidate_hash = candidate_cfg.execution_params_hash()?;
             let existing_hash = match &self.exec_hashes[existing_idx] {
                 Some(h) => h.as_str(),
@@ -3046,26 +3076,6 @@ impl<'a> CampaignExpandState<'a> {
             }
             return Ok(false);
         }
-
-        self.json_buf.clear();
-        let payload = CanonicalRunKeyWithoutSeed {
-            dataset: dedupe_key.dataset,
-            method: dedupe_key.method.as_str(),
-            variant: dedupe_key.variant.map(SlimVersion::as_str),
-            objective: dedupe_key.objective.as_str(),
-            imbalance_treatment: dedupe_key.imbalance_treatment.as_str(),
-            sigma: params.sigma,
-            max_depth: dedupe_key.max_depth,
-            init_depth: dedupe_key.init_depth,
-            p_inflate: params.p_inflate,
-            ms_upper: params.ms_upper,
-            split_seed: dedupe_key.split_seed,
-        };
-        serde_json::to_writer(&mut self.json_buf, &payload)?;
-        let canonical_without_seed = std::str::from_utf8(&self.json_buf).map_err(|err| {
-            SlimError::Serialization(format!("non-UTF-8 canonical JSON output: {err}"))
-        })?;
-        let model_seed = derive_model_seed_31bit(canonical_without_seed);
 
         // Append `,"model_seed":<seed>}` in place to match `CanonicalRunKeyFull` byte-for-byte.
         if self.json_buf.pop() != Some(b'}') {
@@ -3101,7 +3111,8 @@ impl<'a> CampaignExpandState<'a> {
             prefix
         );
 
-        let config = self.build_single_config(dedupe_key, params)?;
+        let mut config = self.build_single_config(dedupe_key, params)?;
+        config.model_seed = explicit_seed;
         let idx = self.runs.len();
         self.runs.push(RunSpec {
             run_id,
@@ -3111,7 +3122,7 @@ impl<'a> CampaignExpandState<'a> {
             config,
         });
         self.exec_hashes.push(None);
-        self.index_by_key.insert(dedupe_key, idx);
+        self.index_by_key.insert((dedupe_key, model_seed), idx);
         Ok(true)
     }
 
@@ -3138,6 +3149,15 @@ impl<'a> CampaignExpandState<'a> {
         let p_inflates = exp.resolved_p_inflates(d)?;
         let ms_uppers = exp.resolved_ms_uppers(d)?;
 
+        let seeds: Vec<_> = if exp.model_seeds.is_empty() {
+            vec![None]
+        } else {
+            exp.model_seeds.iter().copied().map(Some).collect()
+        };
+        let seed_pairs = exp
+            .split_seeds
+            .iter()
+            .flat_map(|&split| seeds.iter().map(move |&model| (split, model)));
         let mut grid_runs = 0usize;
         let mut new_unique_runs = 0usize;
         let mut shared_runs = 0usize;
@@ -3168,7 +3188,7 @@ impl<'a> CampaignExpandState<'a> {
                                                 reconstruct: eff_reconstruct,
                                                 base_preprocessing,
                                             };
-                                            for &split_seed in &exp.split_seeds {
+                                            for (split_seed, model_seed) in seed_pairs.clone() {
                                                 let dedupe_key = DedupeKey {
                                                     dataset: dataset.as_str(),
                                                     method: exp.method,
@@ -3183,7 +3203,9 @@ impl<'a> CampaignExpandState<'a> {
                                                     split_seed,
                                                 };
                                                 grid_runs += 1;
-                                                if self.register_cell(exp, dedupe_key, &params)? {
+                                                if self.register_cell(
+                                                    exp, dedupe_key, &params, model_seed,
+                                                )? {
                                                     new_unique_runs += 1;
                                                 } else {
                                                     shared_runs += 1;
@@ -3255,6 +3277,7 @@ impl CampaignConfig {
                     p_inflates: Vec::new(),
                     ms_uppers: Vec::new(),
                     split_seeds: split_seeds.clone(),
+                    model_seeds: Vec::new(),
                     pop_size_override: None,
                     n_iter_override: None,
                     reconstruct_override: None,
@@ -3275,6 +3298,7 @@ impl CampaignConfig {
                     p_inflates: Vec::new(),
                     ms_uppers: Vec::new(),
                     split_seeds: split_seeds.clone(),
+                    model_seeds: Vec::new(),
                     pop_size_override: None,
                     n_iter_override: None,
                     reconstruct_override: None,
@@ -3295,6 +3319,7 @@ impl CampaignConfig {
                     p_inflates: Vec::new(),
                     ms_uppers: Vec::new(),
                     split_seeds,
+                    model_seeds: Vec::new(),
                     pop_size_override: None,
                     n_iter_override: None,
                     reconstruct_override: None,
@@ -3345,6 +3370,7 @@ impl CampaignConfig {
                     p_inflates: Vec::new(),
                     ms_uppers: Vec::new(),
                     split_seeds: split_seeds.clone(),
+                    model_seeds: Vec::new(),
                     pop_size_override: None,
                     n_iter_override: None,
                     reconstruct_override: None,
@@ -3365,6 +3391,7 @@ impl CampaignConfig {
                     p_inflates: Vec::new(),
                     ms_uppers: Vec::new(),
                     split_seeds: split_seeds.clone(),
+                    model_seeds: Vec::new(),
                     pop_size_override: None,
                     n_iter_override: None,
                     reconstruct_override: None,
@@ -3385,6 +3412,7 @@ impl CampaignConfig {
                     p_inflates: Vec::new(),
                     ms_uppers: Vec::new(),
                     split_seeds,
+                    model_seeds: Vec::new(),
                     pop_size_override: None,
                     n_iter_override: None,
                     reconstruct_override: None,
@@ -3407,6 +3435,14 @@ impl CampaignConfig {
                 "unsupported campaign config schema_version {}; expected {RUN_CONFIG_SCHEMA_VERSION}",
                 self.schema_version
             )));
+        }
+        if self.output.numbered_runs == Some(true) {
+            if let Some(reason) = crate::fs_io::unsafe_filename_reason(&self.campaign_name) {
+                return Err(SlimError::InvalidConfig(format!(
+                    "campaign name '{}' {reason}",
+                    self.campaign_name
+                )));
+            }
         }
         if self.campaign_name.is_empty() || self.campaign_name.trim() != self.campaign_name {
             return Err(SlimError::InvalidConfig(

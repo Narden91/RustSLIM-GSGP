@@ -1,0 +1,35 @@
+{
+  "campaign_name": "repeat_slim",
+  "description": "Compare 20 SLIM models on one fixed train/test split",
+  "task": "regression",
+  "data_dir": "./data/regression",
+  "output_dir": "./results",
+  "execution": {
+    "mode": "multiprocess",
+    "workers": 4,
+    "resume": true
+  },
+  "defaults": {
+    "pop_size": 100,
+    "n_iter": 100,
+    "tournament_size": 2
+  },
+  "output": {
+    "numbered_runs": true,
+    "profile": "standard",
+    "save_predictions": false,
+    "save_model": true,
+    "validate_reloaded_model": true
+  },
+  "experiments": [
+    {
+      "id": "concrete_strength",
+      "datasets": ["concrete_strength"],
+      "method": "slim",
+      "slim_variants": ["SLIM+SIG2"],
+      "objectives": ["rmse"],
+      "split_seeds": [42],
+      "model_seeds": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    }
+  ]
+}

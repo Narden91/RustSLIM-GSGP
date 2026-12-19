@@ -118,6 +118,7 @@ fn empty_grid(id: &str, method: MethodKind) -> ExperimentGridSpec {
         p_inflates: Vec::new(),
         ms_uppers: Vec::new(),
         split_seeds: Vec::new(),
+        model_seeds: Vec::new(),
         pop_size_override: None,
         n_iter_override: None,
         reconstruct_override: None,
@@ -667,6 +668,93 @@ fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
     assert!(saw_slim_smote);
     assert!(saw_slim_depth2);
     assert!(saw_gp);
+}
+
+#[test]
+fn numbered_sweep_crosses_seeds_and_resumes_by_identity() {
+    let tmp = TempDir::new("numbered_sweep");
+    let data = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data);
+    let mut cfg = build_regression_campaign(
+        &data,
+        tmp.path(),
+        ExecutionMode::Threads,
+        OutputConfig {
+            numbered_runs: Some(true),
+            save_model: Some(true),
+            ..OutputConfig::default()
+        },
+    );
+    cfg.experiments.truncate(1);
+    let grid = &mut cfg.experiments[0];
+    grid.datasets.truncate(1);
+    grid.split_seeds = vec![42, 43];
+    grid.model_seeds = (1..=10).collect();
+    let (runs, summary) = cfg.expand_runs().unwrap();
+    assert_eq!((summary.grid_runs, runs.len()), (20, 20));
+    let report = run_campaign(&cfg).unwrap();
+    assert_eq!(report.completed, 20);
+    let csv = fs::read_to_string(report.results_csv_path.unwrap()).unwrap();
+    assert!(csv.lines().next().unwrap().ends_with(",artifact_dir"));
+    for (i, spec) in runs.iter().enumerate() {
+        let path = format!("slim/reg_header/run_{:03}", i + 1);
+        assert!(csv.lines().nth(i + 1).unwrap().ends_with(&path));
+        let folder = tmp.path().join(&path);
+        assert!(folder.join("model.json").is_file());
+        let result: RunResult =
+            serde_json::from_slice(&fs::read(folder.join("result.json")).unwrap()).unwrap();
+        assert_eq!(result.key.split_seed, 42 + (i / 10) as u64);
+        assert_eq!(result.key.model_seed, 1 + (i % 10) as u64);
+        assert_eq!(result.run_id, spec.run_id);
+    }
+    cfg.experiments[0].model_seeds.reverse();
+    cfg.experiments[0].model_seeds.push(1);
+    assert_eq!(run_campaign(&cfg).unwrap().skipped_existing, 20);
+    assert!(!tmp.path().join("slim/reg_header/run_021").exists());
+    // Expand the grid before a missing run so the new seed cannot take its number.
+    fs::remove_dir_all(tmp.path().join("slim/reg_header/run_020")).unwrap();
+    cfg.experiments[0].model_seeds.insert(0, 11);
+    let expanded = run_campaign(&cfg).unwrap();
+    assert_eq!(expanded.completed, 22);
+    assert_eq!(expanded.skipped_existing, 19);
+    assert!(tmp
+        .path()
+        .join("slim/reg_header/run_022/result.json")
+        .is_file());
+}
+
+#[test]
+fn numbered_single_runs_preserve_existing_folders_and_separate_methods() {
+    let tmp = TempDir::new("numbered_single");
+    let data = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data);
+    let cfg = build_regression_campaign(
+        &data,
+        tmp.path(),
+        ExecutionMode::Threads,
+        OutputConfig {
+            numbered_runs: Some(true),
+            ..OutputConfig::default()
+        },
+    );
+    let (runs, _) = cfg.expand_runs().unwrap();
+    let run = |method| {
+        let spec = runs
+            .iter()
+            .find(|r| r.key.method == method && r.key.dataset == "reg_header")
+            .unwrap();
+        let json = serde_json::to_string(&spec.config).unwrap();
+        let ConfigRunOutput::Single(result) = run_from_config_str(&json).unwrap() else {
+            panic!("expected single result")
+        };
+        result.artifact_dir.unwrap()
+    };
+    fs::create_dir_all(tmp.path().join("slim/reg_header/run_009")).unwrap();
+    assert_eq!(run(MethodKind::Slim), "slim/reg_header/run_010");
+    assert_eq!(run(MethodKind::Slim), "slim/reg_header/run_011");
+    assert_eq!(run(MethodKind::Gsgp), "gsgp/reg_header/run_001");
+    let index = fs::read_to_string(tmp.path().join("slim/reg_header/index.csv")).unwrap();
+    assert_eq!(index.lines().count(), 3);
 }
 
 #[test]

@@ -2,7 +2,7 @@
   "task": "regression",
   "dataset": "liver",
   "data_dir": "./data/regression",
-  "output_dir": "./results/regression_liver",
+  "output_dir": "./results",
   "objective": "rmse",
   "split_strategy": "random",
   "test_fraction": 0.3,
@@ -19,6 +19,7 @@
     "scale_features": true
   },
   "output": {
+    "numbered_runs": true,
     "profile": "standard",
     "save_predictions": true
   }

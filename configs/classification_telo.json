@@ -2,7 +2,7 @@
   "task": "binary_classification",
   "dataset": "hill",
   "data_dir": "./data/classification",
-  "output_dir": "./results/classification_telo_txt",
+  "output_dir": "./results",
   "objective": "balanced_sigmoid_rmse",
   "sigma": 1.0,
   "split_strategy": "stratified",
@@ -25,6 +25,7 @@
     "encode_minority_as_one": false
   },
   "output": {
+    "numbered_runs": true,
     "profile": "standard",
     "save_predictions": false
   }

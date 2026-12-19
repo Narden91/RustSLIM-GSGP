@@ -119,6 +119,9 @@ fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
 }
 
 fn print_single_run_summary(result: &RunResult) {
+    if let Some(dir) = &result.artifact_dir {
+        println!("artifact_dir: {dir}");
+    }
     match &result.metrics {
         TaskMetrics::Regression { test, .. } => {
             println!(

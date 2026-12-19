@@ -426,6 +426,9 @@ pub struct RunResult {
     pub schema_version: u32,
     /// Stable filesystem-safe run identifier.
     pub run_id: String,
+    /// Numbered run directory relative to the output root, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
     /// Supervised learning task executed by this run.
     pub task: TaskKind,
     /// 64-character SHA-256 hex digest of the canonical 12-field [`RunKey`].
@@ -1491,17 +1494,111 @@ fn relative_run_artifact_dir(dataset: &str, run_id: &str, shard_by_dataset: bool
     }
 }
 
-fn abs_run_artifact_dir(
-    output_dir: &Path,
-    dataset: &str,
-    run_id: &str,
-    shard_by_dataset: bool,
-) -> PathBuf {
-    if shard_by_dataset {
-        output_dir.join("runs").join(dataset).join(run_id)
-    } else {
-        output_dir.join("runs").join(run_id)
+// Reserve folders before dispatch so worker completion order cannot change numbering.
+#[derive(Default)]
+struct RunFolders<'a> {
+    last: HashMap<String, u64>,
+    recorded: HashSet<&'a str>,
+}
+
+impl RunFolders<'_> {
+    fn reserve(&mut self, root: &Path, key: &RunKey, prior: Option<&str>) -> Result<String> {
+        let prefix = format!("{}/{}/run_", key.method.as_str(), key.dataset);
+        if let Some(path) = prior.filter(|p| !p.is_empty()) {
+            let suffix = path.strip_prefix(&prefix).unwrap_or_default();
+            if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(SlimError::InvalidConfig(format!(
+                    "invalid numbered run path '{path}'"
+                )));
+            }
+            return Ok(path.to_owned());
+        }
+
+        let last = match self.last.entry(prefix.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let parent = root.join(key.method.as_str()).join(&key.dataset);
+                fs::create_dir_all(&parent)?;
+                let mut max = 0;
+                for child in fs::read_dir(parent)? {
+                    let name = child?.file_name();
+                    if let Some(n) = name
+                        .to_string_lossy()
+                        .strip_prefix("run_")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        max = max.max(n);
+                    }
+                }
+                entry.insert(max)
+            }
+        };
+        loop {
+            *last = last
+                .checked_add(1)
+                .ok_or_else(|| SlimError::InvalidConfig("run number overflow".into()))?;
+            let relative = format!("{prefix}{last:03}");
+            if self.recorded.contains(relative.as_str()) {
+                continue;
+            }
+            match fs::create_dir(root.join(&relative)) {
+                Ok(()) => return Ok(relative),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
+}
+
+fn append_single_index(dir: &Path, result: &RunResult) -> Result<()> {
+    let path = dir.with_file_name("index.csv");
+    let mut file = match OpenOptions::new().create_new(true).append(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(b"folder,task,variant,objective,split_seed,model_seed,status,test_rmse,test_balanced_accuracy,nodes,run_id\n")?;
+            file
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new().append(true).open(&path)?;
+            // Another process may still be writing the first header.
+            for _ in 0..50 {
+                if file.metadata()?.len() > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if file.metadata()?.len() == 0 {
+                return Err(SlimError::InvalidInput(format!(
+                    "empty index at {}",
+                    path.display()
+                )));
+            }
+            file
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut row = String::new();
+    let key = &result.key;
+    let scores = match &result.metrics {
+        TaskMetrics::Regression { test, .. } => format!("{},", test.rmse),
+        TaskMetrics::BinaryClassification { test, .. } => format!(",{}", test.balanced_accuracy),
+    };
+    let _ = write!(
+        row,
+        "{},{},{},{},{},{},{},{},{},",
+        dir.file_name().unwrap_or_default().to_string_lossy(),
+        result.task,
+        key.variant.map_or("", SlimVersion::as_str),
+        key.objective.as_str(),
+        key.split_seed,
+        key.model_seed,
+        result.status,
+        scores,
+        result.model_summary.nodes_count
+    );
+    push_csv_escaped(&mut row, &result.run_id);
+    row.push('\n');
+    file.write_all(row.as_bytes())?;
+    Ok(())
 }
 
 fn check_cached_train_len(len: usize, n_train: usize, method_label: &str) -> Result<()> {
@@ -1699,15 +1796,6 @@ fn execute_single_run_inner(
         .splits_dir
         .clone()
         .unwrap_or_else(|| effective_config.output_dir.join("splits"));
-    let artifact_dir = options.artifact_dir.clone().unwrap_or_else(|| {
-        abs_run_artifact_dir(
-            &effective_config.output_dir,
-            &effective_config.dataset,
-            &run_id,
-            resolved_output.shard_by_dataset,
-        )
-    });
-
     // Stage 1: Load raw dataset (via persistent cache if provided), prepare targets, and load split.
     let t_load = Instant::now();
     let raw_ds = match cache {
@@ -1941,6 +2029,25 @@ fn execute_single_run_inner(
         || resolved_output.save_per_gen
         || do_save_model;
 
+    let numbered = writes_any_per_run_file && config.output.numbered_runs == Some(true);
+    let root = &effective_config.output_dir;
+    let artifact_dir = match &options.artifact_dir {
+        Some(dir) => dir.clone(),
+        None if numbered => root.join(RunFolders::default().reserve(root, &key, None)?),
+        None => root.join(relative_run_artifact_dir(
+            &key.dataset,
+            &run_id,
+            resolved_output.shard_by_dataset,
+        )),
+    };
+    let relative_dir = if numbered {
+        artifact_dir
+            .strip_prefix(root)
+            .ok()
+            .map(|dir| dir.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    };
     if writes_any_per_run_file {
         fs::create_dir_all(&artifact_dir)?;
     }
@@ -2081,6 +2188,7 @@ fn execute_single_run_inner(
     let result = RunResult {
         schema_version: CAMPAIGN_SCHEMA_VERSION,
         run_id,
+        artifact_dir: relative_dir,
         task: effective_config.task,
         config_hash,
         execution_params_hash,
@@ -2140,6 +2248,9 @@ fn execute_single_run_inner(
             },
             resolved_output.compact_json,
         )?;
+    }
+    if numbered && options.artifact_dir.is_none() && resolved_output.write_summary_csv {
+        append_single_index(&artifact_dir, &result)?;
     }
     Ok(result)
 }
@@ -2390,7 +2501,7 @@ pub fn run_worker_stdio() -> Result<()> {
 // 7. Flat Root Summary CSV (results.csv)
 // ---------------------------------------------------------------------------
 
-fn format_results_csv(task: TaskKind, rows: &[ManifestRow]) -> String {
+fn format_results_csv(task: TaskKind, rows: &[ManifestRow], numbered: bool) -> String {
     let mut out = String::with_capacity(rows.len().saturating_mul(220).saturating_add(320));
     match task {
         TaskKind::BinaryClassification => {
@@ -2401,6 +2512,10 @@ fn format_results_csv(task: TaskKind, rows: &[ManifestRow]) -> String {
                  test_average_precision,test_f1,test_mcc,test_ordinary_rmse,test_balanced_rmse,\
                  single_class,train_saturation_share,nodes_count,depth,train_secs,total_secs\n",
             );
+            if numbered {
+                out.pop();
+                out.push_str(",artifact_dir\n");
+            }
             for row in rows {
                 let k = &row.key;
                 push_csv_escaped(&mut out, &row.run_id);
@@ -2486,6 +2601,10 @@ fn format_results_csv(task: TaskKind, rows: &[ManifestRow]) -> String {
                         out.push_str(",,,,,,,,,,,,,,,");
                     }
                 }
+                if numbered {
+                    out.push(',');
+                    push_csv_escaped(&mut out, &row.artifact_dir);
+                }
                 out.push('\n');
             }
         }
@@ -2495,6 +2614,10 @@ fn format_results_csv(task: TaskKind, rows: &[ManifestRow]) -> String {
                  p_inflate,ms_upper,split_seed,model_seed,status,train_rmse,test_rmse,test_mae,\
                  test_r2,nodes_count,depth,train_secs,total_secs\n",
             );
+            if numbered {
+                out.pop();
+                out.push_str(",artifact_dir\n");
+            }
             for row in rows {
                 let k = &row.key;
                 push_csv_escaped(&mut out, &row.run_id);
@@ -2554,6 +2677,10 @@ fn format_results_csv(task: TaskKind, rows: &[ManifestRow]) -> String {
                     _ => {
                         out.push_str(",,,,,,,,");
                     }
+                }
+                if numbered {
+                    out.push(',');
+                    push_csv_escaped(&mut out, &row.artifact_dir);
                 }
                 out.push('\n');
             }
@@ -3466,13 +3593,24 @@ pub fn run_campaign_filtered(
         splits_by_key.insert(split_key, split);
     }
 
-    let manifest_path = config.output_dir.join("manifest.json");
-    let attempts_path = config.output_dir.join("attempts.jsonl");
-    let experiment_map_path = config.output_dir.join("experiment_run_map.json");
-    let campaign_config_path = config.output_dir.join("campaign_config.json");
+    let numbered = config.output.numbered_runs == Some(true);
+    let campaign_dir = if numbered {
+        let dir = config
+            .output_dir
+            .join("campaigns")
+            .join(&config.campaign_name);
+        fs::create_dir_all(&dir)?;
+        dir
+    } else {
+        config.output_dir.clone()
+    };
+    let manifest_path = campaign_dir.join("manifest.json");
+    let attempts_path = campaign_dir.join("attempts.jsonl");
+    let experiment_map_path = campaign_dir.join("experiment_run_map.json");
+    let campaign_config_path = campaign_dir.join("campaign_config.json");
     let results_csv_path = resolved_output
         .write_summary_csv
-        .then(|| config.output_dir.join("results.csv"));
+        .then(|| campaign_dir.join("results.csv"));
 
     let existing_attempts = load_attempts_ledger(&attempts_path)?;
     let mut max_attempt_by_run: HashMap<String, u32> = HashMap::new();
@@ -3517,6 +3655,18 @@ pub fn run_campaign_filtered(
     let mut coordinator_records = Vec::new();
     let mut skipped_existing = 0usize;
 
+    let mut folders = RunFolders::default();
+    if numbered {
+        // A missing folder can still belong to a run that will resume later.
+        folders.recorded.extend(
+            prior_manifest_by_run
+                .values()
+                .map(|r| r.artifact_dir.as_str()),
+        );
+        folders
+            .recorded
+            .extend(existing_attempts.iter().map(|r| r.artifact_dir.as_str()));
+    }
     for (manifest_index, spec) in specs.iter().enumerate() {
         let strategy = spec.config.effective_split_strategy();
         let split_key = (spec.key.dataset.clone(), spec.key.split_seed, strategy);
@@ -3536,11 +3686,27 @@ pub fn run_campaign_filtered(
             || resolved_output.save_per_gen
             || (resolved_output.save_model && reconstruct);
 
-        let logical_rel_dir = relative_run_artifact_dir(
-            &spec.key.dataset,
-            &spec.run_id,
-            resolved_output.shard_by_dataset,
-        );
+        let logical_rel_dir = if numbered && writes_any_per_run_file {
+            let prior = if config.execution.resume {
+                prior_manifest_by_run
+                    .get(&spec.run_id)
+                    .map(|row| row.artifact_dir.as_str())
+                    .or_else(|| {
+                        latest_attempt_by_run
+                            .get(spec.run_id.as_str())
+                            .map(|r| r.artifact_dir.as_str())
+                    })
+            } else {
+                None
+            };
+            folders.reserve(&config.output_dir, &spec.key, prior)?
+        } else {
+            relative_run_artifact_dir(
+                &spec.key.dataset,
+                &spec.run_id,
+                resolved_output.shard_by_dataset,
+            )
+        };
         let rel_artifact_dir = if writes_any_per_run_file {
             logical_rel_dir.clone()
         } else {
@@ -3556,12 +3722,7 @@ pub fn run_campaign_filtered(
         } else {
             String::new()
         };
-        let abs_artifact_dir = abs_run_artifact_dir(
-            &config.output_dir,
-            &spec.key.dataset,
-            &spec.run_id,
-            resolved_output.shard_by_dataset,
-        );
+        let abs_artifact_dir = config.output_dir.join(&logical_rel_dir);
         let result_path = abs_artifact_dir.join("result.json");
         let prev_attempt = max_attempt_by_run.get(&spec.run_id).copied().unwrap_or(0);
         let expected_exec_hash = spec.config.execution_params_hash()?;
@@ -3889,14 +4050,14 @@ pub fn run_campaign_filtered(
         // Persist latest manifest and summary CSV progress before surfacing coordinator error.
         let _ = save_manifest_atomic(&manifest_path, &final_manifest);
         if let Some(ref csv_path) = results_csv_path {
-            let csv_text = format_results_csv(config.task, &final_manifest.rows);
+            let csv_text = format_results_csv(config.task, &final_manifest.rows, numbered);
             let _ = write_atomic(csv_path, csv_text.as_bytes());
         }
         return Err(err);
     }
     save_manifest_atomic(&manifest_path, &final_manifest)?;
     if let Some(ref csv_path) = results_csv_path {
-        let csv_text = format_results_csv(config.task, &final_manifest.rows);
+        let csv_text = format_results_csv(config.task, &final_manifest.rows, numbered);
         write_atomic(csv_path, csv_text.as_bytes())?;
     }
 
@@ -4202,7 +4363,7 @@ mod tests {
                 summary: None,
             },
         ];
-        let reg_csv = format_results_csv(TaskKind::Regression, &reg_rows);
+        let reg_csv = format_results_csv(TaskKind::Regression, &reg_rows, false);
         let reg_lines: Vec<&str> = reg_csv.lines().collect();
         assert_eq!(reg_lines.len(), 3);
         let reg_cols = reg_lines[0].split(',').count();
@@ -4268,7 +4429,7 @@ mod tests {
                 summary: None,
             },
         ];
-        let cls_csv = format_results_csv(TaskKind::BinaryClassification, &cls_rows);
+        let cls_csv = format_results_csv(TaskKind::BinaryClassification, &cls_rows, false);
         let cls_lines: Vec<&str> = cls_csv.lines().collect();
         assert_eq!(cls_lines.len(), 3);
         let cls_cols = cls_lines[0].split(',').count();

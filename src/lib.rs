@@ -118,7 +118,10 @@ pub mod types;
 /// Input validation, train/test splitting, sampling, and thread-pool utilities.
 pub mod utils;
 
-pub use algorithms::{gp, gsgp, slim};
+pub use algorithms::{
+    estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, gp, gsgp, slim,
+    GenerationStats, MemoryBreakdown, RunStats,
+};
 
 pub use campaign::{
     execute_single_run, run_campaign, run_campaign_filtered, run_from_config_file,
@@ -136,10 +139,13 @@ pub use fitness::{
     balanced_sigmoid_rmse, evaluate_fitness, mae, mae_int, mse, r2_score, rmse, sigmoid_rmse,
     signed_errors,
 };
-pub use gp::{gp, gp_with_observer, GpConfig, GpGenerationSnapshot, GpIndividual, GpPopulation};
+pub use gp::{
+    gp, gp_with_observer, gp_with_observer_and_stats, gp_with_stats, GpConfig,
+    GpGenerationSnapshot, GpIndividual, GpPopulation,
+};
 pub use gsgp::{
-    gsgp, gsgp_with_observer, GsgpConfig, GsgpGenerationSnapshot, GsgpMutator, GsgpNode,
-    GsgpStructure, GsgpTree,
+    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats, GsgpConfig,
+    GsgpGenerationSnapshot, GsgpMutator, GsgpNode, GsgpStructure, GsgpTree,
 };
 pub use run_config::{
     AlgorithmConfig, CampaignConfig, ConfigDocument, ExecutionConfig, ExecutionMode,
@@ -147,8 +153,8 @@ pub use run_config::{
     PreprocessingConfig, RunFilter, SingleRunConfig, SplitStrategy, TaskKind,
 };
 pub use slim::{
-    slim, slim_with_observer, SlimBlock, SlimConfig, SlimGenerationSnapshot, SlimIndividual,
-    SlimPopulation,
+    slim, slim_with_observer, slim_with_observer_and_stats, slim_with_stats, SlimBlock, SlimConfig,
+    SlimGenerationSnapshot, SlimIndividual, SlimPopulation,
 };
 pub use stn::{
     slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder, StnGraph, StnMetrics,

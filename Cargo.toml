@@ -13,6 +13,7 @@ exclude = [
     ".agents/",
     ".claude/",
     "data/SLIM_ACM_TELO/",
+    "development/",
     "manuscript/",
     "docs/report/",
     "/figures/",
@@ -41,6 +42,10 @@ required-features = ["datasets"]
 
 [[example]]
 name = "experiment"
+required-features = ["datasets"]
+
+[[example]]
+name = "real_fitness"
 required-features = ["datasets"]
 
 [[example]]

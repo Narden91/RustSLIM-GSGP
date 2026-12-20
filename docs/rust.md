@@ -28,4 +28,14 @@ Use `ConfigDocument::from_file` to parse a [configuration](configuration.md) wit
 
 The configuration runner saves `per_gen.csv` under the standard and full profiles by default. When you call a solver directly, use its `*_with_observer` function to receive generation data. For binary classification, `TaskMetrics::as_binary_classification` gives access to the train and test metrics, each with a `confusion` field. See [result files](results.md).
 
+## Telemetry and memory estimates
+
+Use `gp_with_stats`, `gsgp_with_stats`, or `slim_with_stats` to return `(Elite, RunStats)` without altering search results or existing `gp`/`gsgp`/`slim` signatures. For checkpoint capture or early stopping on evaluation or wall-clock budgets, call `gp_with_observer_and_stats`, `gsgp_with_observer_and_stats`, or `slim_with_observer_and_stats` with a closure returning `std::ops::ControlFlow<()>`. Returning `ControlFlow::Break(())` stops after the current generation, evaluates `test_fitness` if enabled, and returns `(Elite, RunStats)` over `0..=stopped_gen`.
+
+- `GenerationStats`: reports `nominal_slots`, `generated_candidates`, `evaluations`, `sample_cases`, `cache_hits`, `duplicate_candidates`, `copies`, `retries`, `fallbacks`, `unique_graph_nodes`, `expanded_nodes`, `pop_nodes`, `cache_entries`, `cache_bytes`, `cache_saturated`, and `elapsed_secs`.
+- `RunStats`: provides `generations` plus cumulative totals (`total_evaluations()`, `total_cache_hits()`, `total_duplicates()`, `total_copies()`, `total_retries()`, `total_fallbacks()`, and `total_nominal_slots()`).
+- `MemoryBreakdown`: `estimate_gp_memory`, `estimate_gsgp_memory`, and `estimate_slim_memory` take a validated config, `n_train`, `n_test`, and size estimates (`avg_nodes`, plus `avg_blocks` for SLIM) to compute `baseline_8pn_bytes` alongside `shared_blocks_bytes`, `parents_bytes`, `offspring_bytes`, `pending_caches_bytes`, `scratch_bytes`, and `total_estimated_bytes`.
+
+See [the budget and memory tests](../tests/test_budgets_and_memory.rs) for exact counter and estimator invariants.
+
 Run `cargo doc --no-deps --open` for the local API reference.

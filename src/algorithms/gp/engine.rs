@@ -1,22 +1,24 @@
 use super::config::{settings_record, GpConfig, ALGO_NAME};
 use super::individual::GpIndividual;
-use super::population::{GpEvalScratch, GpPopulation};
+use super::population::{gp_min_cache_entry_bytes, GpEvalCounts, GpEvalScratch, GpPopulation};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, GenerationReport, ReportConfig, ScratchPool,
+    write_settings_if_logged, BoundedExprCache, GenerationReport, GenerationStats, ReportConfig,
+    RunStats, ScratchPool,
 };
 use crate::diversity::niche_entropy;
 use crate::fitness::PreparedMetric;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
 use crate::tree::{
-    crossover_trees, crossover_trees_bounded, initialize_trees, mutate_tree_subtree,
-    mutate_tree_subtree_bounded, EvalScratch, ExprKey, TreeSpec,
+    crossover_trees, crossover_trees_bounded_counted, initialize_trees, mutate_tree_subtree,
+    mutate_tree_subtree_bounded_counted, EvalScratch, ExprKey, TreeSpec,
 };
 use crate::types::{Matrix, Result};
 use crate::utils::{cached_thread_pool, new_run_id};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -136,7 +138,7 @@ pub fn gp_pedigree(
     y: &[f64],
     config: &GpConfig,
     penalty: f64,
-    observer: impl FnMut(GpGenerationSnapshot<'_>),
+    mut observer: impl FnMut(GpGenerationSnapshot<'_>),
 ) -> Result<Pedigree> {
     if !penalty.is_finite() || penalty < 0.0 || !config.minimization {
         return Err(crate::SlimError::InvalidConfig(
@@ -151,10 +153,54 @@ pub fn gp_pedigree(
         None,
         config,
         false,
-        observer,
+        false,
+        |snap, _| {
+            observer(snap);
+            ControlFlow::Continue(())
+        },
         Some((penalty, &mut trace)),
     )?;
     Ok(trace)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GpBreedStats {
+    retries: usize,
+    fallbacks: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gp_generation_stats(
+    generation: usize,
+    nominal_slots: usize,
+    copies: usize,
+    breed_stats: GpBreedStats,
+    eval_counts: GpEvalCounts,
+    n_train: usize,
+    elite_nodes: usize,
+    pop_nodes: usize,
+    fit_cache: &BoundedExprCache<f64>,
+    elapsed_secs: f64,
+) -> GenerationStats {
+    GenerationStats {
+        generation,
+        nominal_slots,
+        generated_candidates: nominal_slots,
+        evaluations: eval_counts.evaluations,
+        sample_cases: eval_counts.evaluations.saturating_mul(n_train),
+        cache_hits: eval_counts.cache_hits,
+        duplicate_candidates: eval_counts.duplicate_candidates,
+        copies,
+        retries: breed_stats.retries,
+        fallbacks: breed_stats.fallbacks,
+        unique_graph_nodes: elite_nodes,
+        expanded_nodes: elite_nodes,
+        pop_nodes,
+        cache_entries: fit_cache.len(),
+        cache_bytes: fit_cache.bytes(),
+        cache_saturated: fit_cache.is_saturated(gp_min_cache_entry_bytes()),
+        elapsed_secs,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,11 +211,12 @@ fn gp_inner<F>(
     y_test: Option<&[f64]>,
     config: &GpConfig,
     record_test: bool,
+    collect_stats: bool,
     mut observer: F,
     mut study: Option<(f64, &mut Pedigree)>,
-) -> Result<GpIndividual>
+) -> Result<(GpIndividual, RunStats)>
 where
-    F: FnMut(GpGenerationSnapshot<'_>),
+    F: FnMut(GpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
 {
     config.validate(x_train, y_train, x_test, y_test)?;
 
@@ -191,8 +238,10 @@ where
         Some(path) => GenerationLogWriter::open(path, config.log_level)?,
         None => None,
     };
+    let mut run_stats = RunStats::default();
+    let empty_stats = GenerationStats::default();
 
-    let (mut population, init_elapsed) =
+    let (mut population, init_elapsed, gen0_eval_counts) =
         initialize_population(&ctx, &mut fit_cache, &mut eval_scratch, &mut rng)?;
     let (mut elite_indices, mut best_idx, has_test_preds) = select_elites(
         &mut population,
@@ -209,7 +258,25 @@ where
         &ctx,
         log_writer.as_mut(),
     )?;
-    observer(GpGenerationSnapshot {
+    let gen0_stats = if collect_stats {
+        let stats = build_gp_generation_stats(
+            0,
+            config.pop_size,
+            0,
+            GpBreedStats::default(),
+            gen0_eval_counts,
+            x_train.n_rows(),
+            population.individuals[best_idx].node_count,
+            population.nodes_count,
+            &fit_cache,
+            init_elapsed,
+        );
+        run_stats.generations.push(stats.clone());
+        Some(stats)
+    } else {
+        None
+    };
+    let gen0_snap = GpGenerationSnapshot {
         generation: 0,
         elite: &population.individuals[best_idx],
         elite_test_fitness: population.individuals[best_idx].test_fitness,
@@ -217,73 +284,100 @@ where
         pop_nodes: population.nodes_count,
         pop_size: population.individuals.len(),
         elapsed_secs: init_elapsed,
-    });
+    };
+    let flow = observer(gen0_snap, gen0_stats.as_ref().unwrap_or(&empty_stats));
 
     if let Some((_, trace)) = &mut study {
         trace.best.push(best_idx);
         trace.parents.push(Vec::new());
     }
-    for generation in 1..=config.n_iter {
-        if let Some((penalty, trace)) = &mut study {
-            // Only tournaments read this vector before the old population is discarded.
-            for (score, ind) in population.fit.iter_mut().zip(&population.individuals) {
-                *score += *penalty * ind.node_count as f64;
+    if flow.is_continue() {
+        for generation in 1..=config.n_iter {
+            if let Some((penalty, trace)) = &mut study {
+                // Only tournaments read this vector before the old population is discarded.
+                for (score, ind) in population.fit.iter_mut().zip(&population.individuals) {
+                    *score += *penalty * ind.node_count as f64;
+                }
+                trace.parents.push(if config.elitism {
+                    elite_indices.iter().map(|&i| [i, i]).collect()
+                } else {
+                    Vec::new()
+                });
             }
-            trace.parents.push(if config.elitism {
-                elite_indices.iter().map(|&i| [i, i]).collect()
+            let elites = if config.elitism {
+                elite_indices
+                    .iter()
+                    .map(|&idx| population.individuals[idx].clone())
+                    .collect()
             } else {
                 Vec::new()
-            });
+            };
+            let n_elites_copied = elites.len();
+            let (next_pop, gen_elapsed, gen_eval_counts, breed_stats) = evolve_generation(
+                &population,
+                elites,
+                &ctx,
+                &mut fit_cache,
+                &mut eval_scratch,
+                &mut rng,
+                study
+                    .as_mut()
+                    .and_then(|(_, trace)| trace.parents.last_mut()),
+            )?;
+            population = next_pop;
+            let (next_elites, next_best, gen_has_test_preds) = select_elites(
+                &mut population,
+                &ctx,
+                &mut test_scratch,
+                &mut test_pred_buf,
+                &mut last_test_expr,
+            )?;
+            elite_indices = next_elites;
+            best_idx = next_best;
+            if let Some((_, trace)) = &mut study {
+                trace.best.push(best_idx);
+            }
+            emit_generation_report(
+                generation,
+                &population.individuals[best_idx],
+                &population,
+                gen_elapsed,
+                &ctx,
+                log_writer.as_mut(),
+            )?;
+            let gen_stats = if collect_stats {
+                let nominal_slots = config.pop_size.saturating_sub(n_elites_copied);
+                let copies = n_elites_copied.saturating_add(breed_stats.fallbacks);
+                let stats = build_gp_generation_stats(
+                    generation,
+                    nominal_slots,
+                    copies,
+                    breed_stats,
+                    gen_eval_counts,
+                    x_train.n_rows(),
+                    population.individuals[best_idx].node_count,
+                    population.nodes_count,
+                    &fit_cache,
+                    gen_elapsed,
+                );
+                run_stats.generations.push(stats.clone());
+                Some(stats)
+            } else {
+                None
+            };
+            let snap = GpGenerationSnapshot {
+                generation,
+                elite: &population.individuals[best_idx],
+                elite_test_fitness: population.individuals[best_idx].test_fitness,
+                elite_test_predictions: gen_has_test_preds.then_some(test_pred_buf.as_slice()),
+                pop_nodes: population.nodes_count,
+                pop_size: population.individuals.len(),
+                elapsed_secs: gen_elapsed,
+            };
+            if observer(snap, gen_stats.as_ref().unwrap_or(&empty_stats)).is_break() {
+                break;
+            }
         }
-        let elites = if config.elitism {
-            elite_indices
-                .iter()
-                .map(|&idx| population.individuals[idx].clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (next_pop, gen_elapsed) = evolve_generation(
-            &population,
-            elites,
-            &ctx,
-            &mut fit_cache,
-            &mut eval_scratch,
-            &mut rng,
-            study
-                .as_mut()
-                .and_then(|(_, trace)| trace.parents.last_mut()),
-        )?;
-        population = next_pop;
-        let (next_elites, next_best, gen_has_test_preds) = select_elites(
-            &mut population,
-            &ctx,
-            &mut test_scratch,
-            &mut test_pred_buf,
-            &mut last_test_expr,
-        )?;
-        elite_indices = next_elites;
-        best_idx = next_best;
-        if let Some((_, trace)) = &mut study {
-            trace.best.push(best_idx);
-        }
-        emit_generation_report(
-            generation,
-            &population.individuals[best_idx],
-            &population,
-            gen_elapsed,
-            &ctx,
-            log_writer.as_mut(),
-        )?;
-        observer(GpGenerationSnapshot {
-            generation,
-            elite: &population.individuals[best_idx],
-            elite_test_fitness: population.individuals[best_idx].test_fitness,
-            elite_test_predictions: gen_has_test_preds.then_some(test_pred_buf.as_slice()),
-            pop_nodes: population.nodes_count,
-            pop_size: population.individuals.len(),
-            elapsed_secs: gen_elapsed,
-        });
     }
 
     let mut elite = population.individuals.swap_remove(best_idx);
@@ -313,7 +407,7 @@ where
         &settings,
     )?;
 
-    Ok(elite)
+    Ok((elite, run_stats))
 }
 
 /// Runs Standard Genetic Programming and returns the best individual from the final generation.
@@ -341,9 +435,11 @@ pub fn gp(
         y_test,
         config,
         false,
-        |_| {},
+        false,
+        |_, _| ControlFlow::Continue(()),
         None,
     )
+    .map(|(elite, _)| elite)
 }
 
 /// Runs Standard Genetic Programming and invokes `observer` sequentially after each generation `0..=n_iter`.
@@ -365,13 +461,64 @@ pub fn gp_with_observer<F>(
     x_test: Option<&Matrix>,
     y_test: Option<&[f64]>,
     config: &GpConfig,
-    observer: F,
+    mut observer: F,
 ) -> Result<GpIndividual>
 where
     F: FnMut(GpGenerationSnapshot<'_>),
 {
     gp_inner(
-        x_train, y_train, x_test, y_test, config, true, observer, None,
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        true,
+        false,
+        |snap, _| {
+            observer(snap);
+            ControlFlow::Continue(())
+        },
+        None,
+    )
+    .map(|(elite, _)| elite)
+}
+
+/// Runs Standard Genetic Programming and returns `(elite, RunStats)` covering all completed generations.
+pub fn gp_with_stats(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GpConfig,
+) -> Result<(GpIndividual, RunStats)> {
+    gp_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        false,
+        true,
+        |_, _| ControlFlow::Continue(()),
+        None,
+    )
+}
+
+/// Runs Standard Genetic Programming, invoking `observer` with both snapshot and [`GenerationStats`]
+/// after each generation `0..=n_iter` until completion or `ControlFlow::Break(())`.
+pub fn gp_with_observer_and_stats<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GpConfig,
+    observer: F,
+) -> Result<(GpIndividual, RunStats)>
+where
+    F: FnMut(GpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
+{
+    gp_inner(
+        x_train, y_train, x_test, y_test, config, true, true, observer, None,
     )
 }
 
@@ -380,7 +527,7 @@ fn initialize_population<R: Rng>(
     fit_cache: &mut BoundedExprCache<f64>,
     eval_scratch: &mut ScratchPool<GpEvalScratch>,
     rng: &mut R,
-) -> Result<(GpPopulation, f64)> {
+) -> Result<(GpPopulation, f64, GpEvalCounts)> {
     let start = Instant::now();
     let initial_trees = initialize_trees(
         ctx.config.initializer,
@@ -395,7 +542,7 @@ fn initialize_population<R: Rng>(
             .map(GpIndividual::from_expr)
             .collect(),
     );
-    population.evaluate_cached(
+    let counts = population.evaluate_cached(
         &ctx.train_metric,
         ctx.x_train,
         ctx.y_train,
@@ -404,7 +551,7 @@ fn initialize_population<R: Rng>(
         eval_scratch,
     )?;
     let elapsed = start.elapsed().as_secs_f64();
-    Ok((population, elapsed))
+    Ok((population, elapsed, counts))
 }
 
 fn select_elites(
@@ -462,10 +609,11 @@ fn evolve_generation<R: Rng>(
     eval_scratch: &mut ScratchPool<GpEvalScratch>,
     rng: &mut R,
     parents: Option<&mut Vec<[usize; 2]>>,
-) -> Result<(GpPopulation, f64)> {
+) -> Result<(GpPopulation, f64, GpEvalCounts, GpBreedStats)> {
     let gen_start = Instant::now();
-    let mut next_pop = breed_population(population, elites, ctx.config, &ctx.spec, rng, parents);
-    next_pop.evaluate_cached(
+    let (mut next_pop, breed_stats) =
+        breed_population(population, elites, ctx.config, &ctx.spec, rng, parents);
+    let eval_counts = next_pop.evaluate_cached(
         &ctx.train_metric,
         ctx.x_train,
         ctx.y_train,
@@ -474,7 +622,7 @@ fn evolve_generation<R: Rng>(
         eval_scratch,
     )?;
     let gen_elapsed = gen_start.elapsed().as_secs_f64();
-    Ok((next_pop, gen_elapsed))
+    Ok((next_pop, gen_elapsed, eval_counts, breed_stats))
 }
 
 fn breed_population<R: Rng>(
@@ -484,17 +632,20 @@ fn breed_population<R: Rng>(
     spec: &TreeSpec<'_>,
     rng: &mut R,
     mut parents: Option<&mut Vec<[usize; 2]>>,
-) -> GpPopulation {
+) -> (GpPopulation, GpBreedStats) {
     let mut offspring = Vec::with_capacity(config.pop_size);
     if config.elitism {
         offspring.extend(elites);
     }
+    let mut stats = GpBreedStats::default();
 
     while offspring.len() < config.pop_size {
         let remaining = config.pop_size.saturating_sub(offspring.len());
         if rng.gen::<f64>() < config.p_xo {
-            let (a, b, crossed) =
+            let (a, b, crossed, op_stats) =
                 breed_crossover(population, config, remaining > 1, rng, &mut offspring);
+            stats.retries = stats.retries.saturating_add(op_stats.retries);
+            stats.fallbacks = stats.fallbacks.saturating_add(op_stats.fallbacks);
             if let Some(p) = &mut parents {
                 if crossed {
                     p.resize(offspring.len(), [a, b]);
@@ -506,7 +657,9 @@ fn breed_population<R: Rng>(
                 }
             }
         } else {
-            let a = breed_mutation(population, config, spec, rng, &mut offspring);
+            let (a, op_stats) = breed_mutation(population, config, spec, rng, &mut offspring);
+            stats.retries = stats.retries.saturating_add(op_stats.retries);
+            stats.fallbacks = stats.fallbacks.saturating_add(op_stats.fallbacks);
             if let Some(p) = &mut parents {
                 p.push([a, a]);
             }
@@ -514,7 +667,7 @@ fn breed_population<R: Rng>(
     }
 
     debug_assert_eq!(offspring.len(), config.pop_size);
-    GpPopulation::new(offspring)
+    (GpPopulation::new(offspring), stats)
 }
 
 fn breed_crossover<R: Rng>(
@@ -523,14 +676,14 @@ fn breed_crossover<R: Rng>(
     need_second: bool,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
-) -> (usize, usize, bool) {
+) -> (usize, usize, bool, GpBreedStats) {
     let (i1, i2) = select_distinct_parents(
         &population.fit,
         config.tournament_size,
         config.minimization,
         rng,
     );
-    let crossed = push_crossover_children(
+    let (crossed, retries, fallbacks) = push_crossover_children(
         &population.individuals[i1],
         &population.individuals[i2],
         config.max_depth,
@@ -538,7 +691,7 @@ fn breed_crossover<R: Rng>(
         rng,
         offspring,
     );
-    (i1, i2, crossed)
+    (i1, i2, crossed, GpBreedStats { retries, fallbacks })
 }
 
 fn breed_mutation<R: Rng>(
@@ -547,14 +700,14 @@ fn breed_mutation<R: Rng>(
     spec: &TreeSpec<'_>,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
-) -> usize {
+) -> (usize, GpBreedStats) {
     let i1 = tournament_select_index(
         &population.fit,
         config.tournament_size,
         config.minimization,
         rng,
     );
-    let child = perform_mutation(
+    let (child, retries, fallbacks) = perform_mutation_counted(
         &population.individuals[i1],
         config.init_depth,
         config.max_depth,
@@ -562,7 +715,7 @@ fn breed_mutation<R: Rng>(
         rng,
     );
     offspring.push(child);
-    i1
+    (i1, GpBreedStats { retries, fallbacks })
 }
 
 fn push_crossover_children<R: Rng>(
@@ -572,17 +725,17 @@ fn push_crossover_children<R: Rng>(
     need_second: bool,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
-) -> bool {
+) -> (bool, usize, usize) {
     let Some(limit) = max_depth else {
         let (c1, c2) = crossover_trees(&p1.expr, &p2.expr, rng);
         offspring.push(GpIndividual::from_expr(c1));
         if need_second {
             offspring.push(GpIndividual::from_expr(c2));
         }
-        return true;
+        return (true, 0, 0);
     };
 
-    if let Some((c1, c2)) = crossover_trees_bounded(
+    let (result, retries) = crossover_trees_bounded_counted(
         &p1.expr,
         p1.node_count,
         &p2.expr,
@@ -591,14 +744,15 @@ fn push_crossover_children<R: Rng>(
         need_second,
         MAX_OPERATOR_RETRIES,
         rng,
-    ) {
+    );
+    if let Some((c1, c2)) = result {
         if let Some((expr1, _)) = c1 {
             offspring.push(GpIndividual::from_expr(expr1));
         }
         if let Some((expr2, _)) = c2 {
             offspring.push(GpIndividual::from_expr(expr2));
         }
-        return true;
+        return (true, retries, 0);
     }
 
     // Fall back to parents (both satisfy depth <= limit) so crossover cannot infinite-loop.
@@ -606,9 +760,10 @@ fn push_crossover_children<R: Rng>(
     if need_second {
         offspring.push(GpIndividual::from_expr(p2.expr.clone()));
     }
-    false
+    (false, retries, 1 + usize::from(need_second))
 }
 
+#[cfg(test)]
 fn perform_mutation<R: Rng>(
     parent: &GpIndividual,
     init_depth: usize,
@@ -616,11 +771,25 @@ fn perform_mutation<R: Rng>(
     spec: &TreeSpec<'_>,
     rng: &mut R,
 ) -> GpIndividual {
+    perform_mutation_counted(parent, init_depth, max_depth, spec, rng).0
+}
+
+fn perform_mutation_counted<R: Rng>(
+    parent: &GpIndividual,
+    init_depth: usize,
+    max_depth: Option<usize>,
+    spec: &TreeSpec<'_>,
+    rng: &mut R,
+) -> (GpIndividual, usize, usize) {
     let Some(limit) = max_depth else {
-        return GpIndividual::from_expr(mutate_tree_subtree(&parent.expr, init_depth, spec, rng));
+        return (
+            GpIndividual::from_expr(mutate_tree_subtree(&parent.expr, init_depth, spec, rng)),
+            0,
+            0,
+        );
     };
 
-    if let Some((candidate, _)) = mutate_tree_subtree_bounded(
+    let (result, retries) = mutate_tree_subtree_bounded_counted(
         &parent.expr,
         parent.node_count,
         init_depth,
@@ -628,11 +797,12 @@ fn perform_mutation<R: Rng>(
         spec,
         MAX_OPERATOR_RETRIES,
         rng,
-    ) {
-        return GpIndividual::from_expr(candidate);
+    );
+    if let Some((candidate, _)) = result {
+        return (GpIndividual::from_expr(candidate), retries, 0);
     }
 
-    GpIndividual::from_expr(parent.expr.clone())
+    (GpIndividual::from_expr(parent.expr.clone()), retries, 1)
 }
 
 fn population_node_counts(population: &GpPopulation) -> Vec<usize> {

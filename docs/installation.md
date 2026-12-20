@@ -8,7 +8,7 @@ Use Rust 1.80 or later. Run the following command from an application beside the
 cargo add slim_gsgp --path ../RustSLIM-GSGP
 ```
 
-The default `datasets` feature embeds the benchmark files. All five repository examples require it. If you supply your own data, you can omit those files. Use this entry under `[dependencies]` instead of the command above.
+The default `datasets` feature embeds the benchmark files. Seven repository examples (`slim`, `gp`, `gsgp`, `experiment`, `real_fitness`, `study`, and `benchmark`) require it; `examples/grokking.rs` builds without it. If you supply your own data, you can omit those files. Use this entry under `[dependencies]` instead of the command above.
 
 ```toml
 slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }

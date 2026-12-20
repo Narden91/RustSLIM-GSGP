@@ -7,20 +7,23 @@ use super::operators::{
 use super::tree::{GsgpNode, GsgpStructure, GsgpTree};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, ReportConfig,
-    ScratchPool,
+    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, GenerationStats,
+    ReportConfig, RunStats, ScratchPool,
 };
 use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
 use crate::fitness::PreparedMetric;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
-use crate::tree::{create_grow_random_tree, initialize_trees, EvalScratch, ExprNode, TreeSpec};
+use crate::tree::{
+    create_grow_random_tree, initialize_trees, EvalScratch, ExprKey, ExprNode, TreeSpec,
+};
 use crate::types::{Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -157,6 +160,15 @@ impl<'a> EvolutionContext<'a> {
         total_len
             .saturating_mul(std::mem::size_of::<f64>())
             .saturating_add(expr.estimated_heap_bytes())
+    }
+
+    #[inline]
+    fn cache_min_entry_bytes(&self) -> usize {
+        let test_rows = self.eager_x_test().map_or(0, Matrix::n_rows);
+        let total_len = self.x_train.n_rows().saturating_add(test_rows);
+        total_len
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(std::mem::size_of::<ExprNode>())
     }
 }
 
@@ -797,6 +809,80 @@ fn insert_pending_cache(caches: &mut RandomTreeCaches, pending: PendingCache) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct GsgpPlanCounts {
+    evaluations: usize,
+    cache_hits: usize,
+    duplicate_candidates: usize,
+}
+
+fn check_random_plan<'a>(
+    plan: &'a RandomPlan,
+    seen: &mut HashSet<&'a ExprKey, FxBuildHasher>,
+    cache_hits: &mut usize,
+    duplicate_candidates: &mut usize,
+) {
+    match plan {
+        RandomPlan::Cached { .. } => *cache_hits += 1,
+        RandomPlan::Miss { expr, .. } => {
+            if !seen.insert(ExprKey::from_ref(expr)) {
+                *duplicate_candidates += 1;
+            }
+        }
+    }
+}
+
+fn count_plan_cache_and_duplicates(plans: &[OffspringPlan]) -> GsgpPlanCounts {
+    let mut seen_logistic: HashSet<&ExprKey, FxBuildHasher> =
+        HashSet::with_hasher(FxBuildHasher::default());
+    let mut seen_raw: HashSet<&ExprKey, FxBuildHasher> =
+        HashSet::with_hasher(FxBuildHasher::default());
+    let mut cache_hits = 0usize;
+    let mut duplicate_candidates = 0usize;
+
+    for plan in plans {
+        match plan {
+            OffspringPlan::Crossover { r, .. } => {
+                check_random_plan(
+                    r,
+                    &mut seen_logistic,
+                    &mut cache_hits,
+                    &mut duplicate_candidates,
+                );
+            }
+            OffspringPlan::MutationTwoTrees { r1, r2, .. } => {
+                check_random_plan(
+                    r1,
+                    &mut seen_logistic,
+                    &mut cache_hits,
+                    &mut duplicate_candidates,
+                );
+                check_random_plan(
+                    r2,
+                    &mut seen_logistic,
+                    &mut cache_hits,
+                    &mut duplicate_candidates,
+                );
+            }
+            OffspringPlan::MutationOneTree { r1, .. } => {
+                check_random_plan(
+                    r1,
+                    &mut seen_raw,
+                    &mut cache_hits,
+                    &mut duplicate_candidates,
+                );
+            }
+        }
+    }
+
+    GsgpPlanCounts {
+        evaluations: plans.len(),
+        cache_hits,
+        duplicate_candidates,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn breed_and_evaluate_generation<R: Rng>(
     ctx: &EvolutionContext<'_>,
     population: &[GsgpTree],
@@ -805,7 +891,8 @@ fn breed_and_evaluate_generation<R: Rng>(
     caches: &mut RandomTreeCaches,
     scratch_pool: &mut ScratchPool<GsgpWorkerScratch>,
     rng: &mut R,
-) -> Result<(Vec<GsgpTree>, Vec<f64>)> {
+    collect_stats: bool,
+) -> Result<(Vec<GsgpTree>, Vec<f64>, GsgpPlanCounts)> {
     let pop_size = ctx.config.pop_size;
     let mut next_pop = Vec::with_capacity(pop_size);
     let mut next_fits = Vec::with_capacity(pop_size);
@@ -818,11 +905,16 @@ fn breed_and_evaluate_generation<R: Rng>(
 
     let n_offspring = pop_size - next_pop.len();
     if n_offspring == 0 {
-        return Ok((next_pop, next_fits));
+        return Ok((next_pop, next_fits, GsgpPlanCounts::default()));
     }
 
     // Phase 1: deterministic sequential planning in exact original RNG order.
     let plans = plan_offspring_generation(ctx, fits, n_offspring, caches, rng);
+    let plan_counts = if collect_stats {
+        count_plan_cache_and_duplicates(&plans)
+    } else {
+        GsgpPlanCounts::default()
+    };
 
     // Phase 2: single fused parallel/sequential pass evaluating misses, semantics, and fitness.
     let n_train = ctx.x_train.n_rows();
@@ -841,7 +933,7 @@ fn breed_and_evaluate_generation<R: Rng>(
         next_pop.push(tree);
     }
 
-    Ok((next_pop, next_fits))
+    Ok((next_pop, next_fits, plan_counts))
 }
 
 struct EliteTestState {
@@ -1118,6 +1210,56 @@ fn sum_population_nodes(population: &[GsgpTree]) -> usize {
         .fold(0usize, |acc, ind| acc.saturating_add(ind.nodes))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_gsgp_generation_stats(
+    generation: usize,
+    nominal_slots: usize,
+    copies: usize,
+    plan_counts: GsgpPlanCounts,
+    ctx: &EvolutionContext<'_>,
+    elite: &GsgpTree,
+    pop_nodes: usize,
+    caches: &RandomTreeCaches,
+    elapsed_secs: f64,
+) -> GenerationStats {
+    let min_entry_bytes = ctx.cache_min_entry_bytes();
+    let two_trees = matches!(
+        ctx.config.mutator,
+        GsgpMutator::StandardTwoTrees | GsgpMutator::ProductTwoTrees
+    );
+    let cache_saturated = if two_trees {
+        caches.logistic.is_saturated(min_entry_bytes)
+    } else if ctx.config.p_xo > 0.0 {
+        caches.logistic.is_saturated(min_entry_bytes) || caches.raw.is_saturated(min_entry_bytes)
+    } else {
+        caches.raw.is_saturated(min_entry_bytes)
+    };
+    GenerationStats {
+        generation,
+        nominal_slots,
+        generated_candidates: nominal_slots,
+        evaluations: plan_counts.evaluations,
+        sample_cases: plan_counts.evaluations.saturating_mul(ctx.x_train.n_rows()),
+        cache_hits: plan_counts.cache_hits,
+        duplicate_candidates: plan_counts.duplicate_candidates,
+        copies,
+        retries: 0,
+        fallbacks: 0,
+        unique_graph_nodes: if ctx.config.reconstruct {
+            elite.dag_node_count()
+        } else {
+            0
+        },
+        expanded_nodes: elite.nodes,
+        pop_nodes,
+        cache_entries: caches.logistic.len().saturating_add(caches.raw.len()),
+        cache_bytes: caches.logistic.bytes().saturating_add(caches.raw.bytes()),
+        cache_saturated,
+        elapsed_secs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gsgp_inner<F>(
     x_train: &Matrix,
     y_train: &[f64],
@@ -1125,10 +1267,11 @@ fn gsgp_inner<F>(
     y_test: Option<&[f64]>,
     config: &GsgpConfig,
     record_test: bool,
+    collect_stats: bool,
     mut observer: F,
-) -> Result<GsgpTree>
+) -> Result<(GsgpTree, RunStats)>
 where
-    F: FnMut(GsgpGenerationSnapshot<'_>),
+    F: FnMut(GsgpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
 {
     config.validate(x_train, y_train, x_test, y_test)?;
 
@@ -1150,7 +1293,9 @@ where
     let mut caches = RandomTreeCaches::new();
     let mut scratch_pool = ScratchPool::<GsgpWorkerScratch>::new();
     let mut elite_test_state = EliteTestState::new();
-    let needs_pop_nodes = ctx.log_path.is_some() || ctx.record_test;
+    let needs_pop_nodes = ctx.log_path.is_some() || ctx.record_test || collect_stats;
+    let mut run_stats = RunStats::default();
+    let empty_stats = GenerationStats::default();
 
     let gen0_start = Instant::now();
     let (mut population, mut fits) = initialize_population(&ctx, &mut scratch_pool, &mut rng)?;
@@ -1175,64 +1320,118 @@ where
         &fits,
         &elite,
     )?;
-    if ctx.record_test {
-        observer(GsgpGenerationSnapshot {
-            generation: 0,
-            elite: &elite,
-            elite_test_fitness: elite.test_fitness,
-            elite_test_predictions: ctx
-                .test_pair
-                .and_then(|_| elite.test_semantics.as_deref().map(Vec::as_slice)),
-            pop_nodes: gen0_pop_nodes,
-            pop_size: population.len(),
-            elapsed_secs: gen0_timing,
-        });
-    }
-
-    for generation in 1..=config.n_iter {
-        let gen_start = Instant::now();
-        (population, fits) = breed_and_evaluate_generation(
-            &ctx,
-            &population,
-            &fits,
-            elites,
-            &mut caches,
-            &mut scratch_pool,
-            &mut rng,
-        )?;
-        let timing = gen_start.elapsed().as_secs_f64();
-
-        (elites, elite) =
-            select_elites_and_test(&ctx, &mut population, &fits, &mut elite_test_state)?;
-        let pop_nodes = if needs_pop_nodes {
-            sum_population_nodes(&population)
-        } else {
-            0
-        };
-        log_and_report(
-            &ctx,
-            log_writer.as_mut(),
-            GenMetrics {
-                generation,
-                timing,
-                pop_nodes,
+    let gen0_stats = if collect_stats {
+        let stats = build_gsgp_generation_stats(
+            0,
+            config.pop_size,
+            0,
+            GsgpPlanCounts {
+                evaluations: config.pop_size,
+                cache_hits: 0,
+                duplicate_candidates: 0,
             },
-            &population,
-            &fits,
+            &ctx,
             &elite,
-        )?;
-        if ctx.record_test {
-            observer(GsgpGenerationSnapshot {
-                generation,
+            gen0_pop_nodes,
+            &caches,
+            gen0_timing,
+        );
+        run_stats.generations.push(stats.clone());
+        Some(stats)
+    } else {
+        None
+    };
+    let mut flow = ControlFlow::Continue(());
+    if ctx.record_test || collect_stats {
+        flow = observer(
+            GsgpGenerationSnapshot {
+                generation: 0,
                 elite: &elite,
                 elite_test_fitness: elite.test_fitness,
                 elite_test_predictions: ctx
                     .test_pair
                     .and_then(|_| elite.test_semantics.as_deref().map(Vec::as_slice)),
-                pop_nodes,
+                pop_nodes: gen0_pop_nodes,
                 pop_size: population.len(),
-                elapsed_secs: timing,
-            });
+                elapsed_secs: gen0_timing,
+            },
+            gen0_stats.as_ref().unwrap_or(&empty_stats),
+        );
+    }
+
+    if flow.is_continue() {
+        for generation in 1..=config.n_iter {
+            let gen_start = Instant::now();
+            let copies = elites.len().min(config.pop_size);
+            let plan_counts;
+            (population, fits, plan_counts) = breed_and_evaluate_generation(
+                &ctx,
+                &population,
+                &fits,
+                elites,
+                &mut caches,
+                &mut scratch_pool,
+                &mut rng,
+                collect_stats,
+            )?;
+            let timing = gen_start.elapsed().as_secs_f64();
+
+            (elites, elite) =
+                select_elites_and_test(&ctx, &mut population, &fits, &mut elite_test_state)?;
+            let pop_nodes = if needs_pop_nodes {
+                sum_population_nodes(&population)
+            } else {
+                0
+            };
+            log_and_report(
+                &ctx,
+                log_writer.as_mut(),
+                GenMetrics {
+                    generation,
+                    timing,
+                    pop_nodes,
+                },
+                &population,
+                &fits,
+                &elite,
+            )?;
+            let gen_stats = if collect_stats {
+                let nominal_slots = config.pop_size.saturating_sub(copies);
+                let stats = build_gsgp_generation_stats(
+                    generation,
+                    nominal_slots,
+                    copies,
+                    plan_counts,
+                    &ctx,
+                    &elite,
+                    pop_nodes,
+                    &caches,
+                    timing,
+                );
+                run_stats.generations.push(stats.clone());
+                Some(stats)
+            } else {
+                None
+            };
+            if ctx.record_test || collect_stats {
+                let step = observer(
+                    GsgpGenerationSnapshot {
+                        generation,
+                        elite: &elite,
+                        elite_test_fitness: elite.test_fitness,
+                        elite_test_predictions: ctx
+                            .test_pair
+                            .and_then(|_| elite.test_semantics.as_deref().map(Vec::as_slice)),
+                        pop_nodes,
+                        pop_size: population.len(),
+                        elapsed_secs: timing,
+                    },
+                    gen_stats.as_ref().unwrap_or(&empty_stats),
+                );
+                if step.is_break() {
+                    break;
+                }
+            }
         }
     }
 
@@ -1250,7 +1449,7 @@ where
         &ctx.run_info.run_id,
         &summary,
     )?;
-    Ok(elite)
+    Ok((elite, run_stats))
 }
 
 /// Executes Standard Geometric Semantic Genetic Programming (GSGP) and returns the final elite.
@@ -1268,7 +1467,17 @@ pub fn gsgp(
     y_test: Option<&[f64]>,
     config: &GsgpConfig,
 ) -> Result<GsgpTree> {
-    gsgp_inner(x_train, y_train, x_test, y_test, config, false, |_| {})
+    gsgp_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        false,
+        false,
+        |_, _| ControlFlow::Continue(()),
+    )
+    .map(|(elite, _)| elite)
 }
 
 /// Executes Standard GSGP and invokes `observer` sequentially after each generation `0..=n_iter`.
@@ -1291,12 +1500,63 @@ pub fn gsgp_with_observer<F>(
     x_test: Option<&Matrix>,
     y_test: Option<&[f64]>,
     config: &GsgpConfig,
-    observer: F,
+    mut observer: F,
 ) -> Result<GsgpTree>
 where
     F: FnMut(GsgpGenerationSnapshot<'_>),
 {
-    gsgp_inner(x_train, y_train, x_test, y_test, config, true, observer)
+    gsgp_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        true,
+        false,
+        |snap, _| {
+            observer(snap);
+            ControlFlow::Continue(())
+        },
+    )
+    .map(|(elite, _)| elite)
+}
+
+/// Executes Standard GSGP and returns `(elite, RunStats)` covering all completed generations.
+pub fn gsgp_with_stats(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GsgpConfig,
+) -> Result<(GsgpTree, RunStats)> {
+    gsgp_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        false,
+        true,
+        |_, _| ControlFlow::Continue(()),
+    )
+}
+
+/// Executes Standard GSGP, invoking `observer` with both snapshot and [`GenerationStats`]
+/// after each generation `0..=n_iter` until completion or `ControlFlow::Break(())`.
+pub fn gsgp_with_observer_and_stats<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &GsgpConfig,
+    observer: F,
+) -> Result<(GsgpTree, RunStats)>
+where
+    F: FnMut(GsgpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
+{
+    gsgp_inner(
+        x_train, y_train, x_test, y_test, config, true, true, observer,
+    )
 }
 
 #[cfg(test)]

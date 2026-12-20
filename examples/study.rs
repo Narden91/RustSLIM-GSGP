@@ -1,6 +1,10 @@
-//! Rust operator, validation pruning and elite trajectory experiments.
+//! Rust operator, validation pruning, scalability, budget, and elite trajectory experiments.
+#[path = "study/budgets.rs"]
+mod budgets;
 #[path = "study/gp_sampling.rs"]
 mod gp_sampling;
+#[path = "study/scalability.rs"]
+mod scalability;
 use rand::{seq::SliceRandom, Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde_json::json;
@@ -287,7 +291,11 @@ fn main() -> Result<()> {
         Some("pilot") => true,
         Some("confirm") => false,
         Some("sampling") => return gp_sampling::compare(),
-        _ => return Err("expected pilot, confirm or sampling".into()),
+        Some("--scalability-trial") => return scalability::run_trial(),
+        Some("budgets") => return budgets::run(),
+        _ => {
+            return Err("expected pilot, confirm, sampling, --scalability-trial, or budgets".into())
+        }
     };
     sampling();
     for dataset in DATA {

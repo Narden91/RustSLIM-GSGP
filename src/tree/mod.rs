@@ -9,7 +9,7 @@ pub use init::{create_full_random_tree, create_grow_random_tree, initialize_tree
 pub use node::{EvalScratch, ExprKey, ExprNode};
 pub use operators::{crossover_trees, mutate_tree_node, mutate_tree_subtree, prune_tree};
 
-pub(crate) use operators::{crossover_trees_bounded, mutate_tree_subtree_bounded};
+pub(crate) use operators::{crossover_trees_bounded_counted, mutate_tree_subtree_bounded_counted};
 
 #[cfg(test)]
 mod test_helpers {

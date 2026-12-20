@@ -1,6 +1,12 @@
 //! Evolutionary algorithms: Standard GP, Standard GSGP, and SLIM-GSGP.
 
 pub(crate) mod common;
+
+pub use common::{
+    estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, GenerationStats,
+    MemoryBreakdown, RunStats,
+};
+
 /// Standard Genetic Programming (GP).
 pub mod gp;
 /// Standard Geometric Semantic Genetic Programming (GSGP).

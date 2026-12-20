@@ -13,6 +13,19 @@ use std::hash::BuildHasherDefault;
 /// Skipping bloated trees avoids deep AST cloning overhead on unshared deep misses.
 pub(super) const GP_CACHE_MAX_NODES: usize = 64;
 
+/// Per-generation evaluation breakdown returned by [`GpPopulation::evaluate_cached`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct GpEvalCounts {
+    pub(super) evaluations: usize,
+    pub(super) cache_hits: usize,
+    pub(super) duplicate_candidates: usize,
+}
+
+#[inline]
+pub(super) const fn gp_min_cache_entry_bytes() -> usize {
+    std::mem::size_of::<ExprNode>().saturating_add(std::mem::size_of::<f64>())
+}
+
 /// Reusable per-worker scratch buffers for GP fitness evaluation.
 pub(super) struct GpEvalScratch {
     eval: EvalScratch,
@@ -154,15 +167,14 @@ impl GpPopulation {
         pool: Option<&rayon::ThreadPool>,
         cache: &mut BoundedExprCache<f64>,
         scratch_pool: &mut ScratchPool<GpEvalScratch>,
-    ) -> Result<()> {
+    ) -> Result<GpEvalCounts> {
         check_matching_samples(x, y)?;
         if self.individuals.is_empty() {
             self.fit.clear();
-            return Ok(());
+            return Ok(GpEvalCounts::default());
         }
 
-        let min_entry_bytes =
-            std::mem::size_of::<ExprNode>().saturating_add(std::mem::size_of::<f64>());
+        let min_entry_bytes = gp_min_cache_entry_bytes();
         let mut cache_open = cache.has_room(min_entry_bytes);
         let mut fits = vec![0.0_f64; self.individuals.len()];
         let mut cache_hit_indices = Vec::new();
@@ -210,6 +222,10 @@ impl GpPopulation {
                 unique_misses.push(idx);
             }
         }
+
+        let evaluations = unique_misses.len();
+        let cache_hits = cache_hit_indices.len();
+        let duplicate_candidates = duplicate_misses.len();
 
         if !unique_misses.is_empty() {
             if pool.is_some() && unique_misses.len() > 1 {
@@ -268,7 +284,11 @@ impl GpPopulation {
         }
 
         self.fit = fits;
-        Ok(())
+        Ok(GpEvalCounts {
+            evaluations,
+            cache_hits,
+            duplicate_candidates,
+        })
     }
 }
 

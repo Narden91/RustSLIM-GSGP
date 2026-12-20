@@ -6,7 +6,9 @@ mod operators;
 mod tree;
 
 pub use config::{GsgpConfig, GsgpMutator};
-pub use engine::{gsgp, gsgp_with_observer, GsgpGenerationSnapshot};
+pub use engine::{
+    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats, GsgpGenerationSnapshot,
+};
 pub use operators::{
     geometric_crossover_semantics, product_one_tree_mutation_semantics,
     product_two_trees_mutation_semantics, standard_geometric_mutation_semantics,

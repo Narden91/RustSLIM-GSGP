@@ -8,8 +8,8 @@ use super::individual::{InflatedBlock, SlimIndividual};
 use super::population::{SlimPopulation, SlimWorkerScratch};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, ReportConfig,
-    ScratchPool,
+    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, GenerationStats,
+    ReportConfig, RunStats, ScratchPool,
 };
 use crate::fitness::PreparedMetric;
 use crate::functions::clamp_slice_in_place;
@@ -22,8 +22,9 @@ use crate::types::{Matrix, Result, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_M
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -198,14 +199,14 @@ fn plan_deflate<R: Rng>(
     ctx: &SlimRunContext<'_>,
     cache: &SlimExprCache,
     rng: &mut R,
-) -> OffspringPlan {
+) -> (OffspringPlan, bool) {
     let cfg = ctx.config;
     let p_idx =
         tournament_select_index(&population.fit, cfg.tournament_size, cfg.minimization, rng);
     let parent = &population.individuals[p_idx];
     if parent.size == 1 {
         if cfg.copy_parent || ctx.block_limit == 1 {
-            OffspringPlan::Copy(p_idx)
+            (OffspringPlan::Copy(p_idx), true)
         } else {
             let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
             let block = sample_delta_block(parent.version, ms, cfg.init_depth, &ctx.spec, rng);
@@ -213,14 +214,14 @@ fn plan_deflate<R: Rng>(
                 .max_depth
                 .is_some_and(|max_d| parent.predicted_depth_with(&block) > max_d)
             {
-                OffspringPlan::Copy(p_idx)
+                (OffspringPlan::Copy(p_idx), true)
             } else {
-                plan_inflate_block(p_idx, block, cache)
+                (plan_inflate_block(p_idx, block, cache), false)
             }
         }
     } else {
         let remove_idx = rng.gen_range(1..parent.size);
-        OffspringPlan::Deflate { p_idx, remove_idx }
+        (OffspringPlan::Deflate { p_idx, remove_idx }, false)
     }
 }
 
@@ -229,7 +230,7 @@ fn plan_inflate<R: Rng>(
     ctx: &SlimRunContext<'_>,
     cache: &SlimExprCache,
     rng: &mut R,
-) -> OffspringPlan {
+) -> (OffspringPlan, bool) {
     let cfg = ctx.config;
     let p_idx =
         tournament_select_index(&population.fit, cfg.tournament_size, cfg.minimization, rng);
@@ -237,7 +238,7 @@ fn plan_inflate<R: Rng>(
     let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
 
     if parent.size >= ctx.block_limit || cfg.max_depth.is_some_and(|max_d| parent.depth >= max_d) {
-        return plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng);
+        return (plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng), true);
     }
 
     let block = sample_delta_block(cfg.slim_version, ms, cfg.init_depth, &ctx.spec, rng);
@@ -245,10 +246,10 @@ fn plan_inflate<R: Rng>(
         .max_depth
         .is_some_and(|max_d| parent.predicted_depth_with(&block) > max_d)
     {
-        return plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng);
+        return (plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng), true);
     }
 
-    plan_inflate_block(p_idx, block, cache)
+    (plan_inflate_block(p_idx, block, cache), false)
 }
 
 fn plan_offspring<R: Rng>(
@@ -256,7 +257,7 @@ fn plan_offspring<R: Rng>(
     ctx: &SlimRunContext<'_>,
     cache: &SlimExprCache,
     rng: &mut R,
-) -> OffspringPlan {
+) -> (OffspringPlan, bool) {
     if rng.gen::<f64>() < ctx.p_deflate {
         plan_deflate(population, ctx, cache, rng)
     } else {
@@ -516,15 +517,120 @@ fn eval_elite_test_and_preds(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SlimGenCounts {
+    nominal_slots: usize,
+    evaluations: usize,
+    cache_hits: usize,
+    duplicate_candidates: usize,
+    copies: usize,
+    fallbacks: usize,
+}
+
+fn slim_unique_graph_nodes(elite: &SlimIndividual, reconstruct: bool) -> usize {
+    if !reconstruct {
+        return 0;
+    }
+    let Some(blocks) = elite.blocks.as_deref() else {
+        return 0;
+    };
+    let mut seen: HashSet<usize, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher::default());
+    let mut total = 0usize;
+    for block in blocks {
+        let key = Arc::as_ptr(block) as usize;
+        if seen.insert(key) {
+            total = total.saturating_add(block.depth_and_node_count().1);
+        }
+    }
+    total
+}
+
+#[inline]
+fn slim_min_cache_entry_bytes(n_train: usize) -> usize {
+    n_train
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(std::mem::size_of::<ExprNode>())
+}
+
+fn count_slim_plan_stats(
+    plans: &[OffspringPlan],
+    parents: &[SlimIndividual],
+    n_elites_copied: usize,
+    fallbacks: usize,
+) -> SlimGenCounts {
+    let mut seen: HashSet<&ExprKey, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher::default());
+    let mut evaluations = 0usize;
+    let mut cache_hits = 0usize;
+    let mut duplicate_candidates = 0usize;
+    let mut copy_plans = 0usize;
+
+    for plan in plans {
+        match plan {
+            OffspringPlan::Copy(p_idx) => {
+                copy_plans += 1;
+                if parents[*p_idx].fitness.is_none() {
+                    evaluations += 1;
+                }
+            }
+            OffspringPlan::Deflate { .. } => {
+                evaluations += 1;
+            }
+            OffspringPlan::Inflate {
+                block,
+                cached_t1,
+                cached_t2,
+                ..
+            } => {
+                evaluations += 1;
+                match block {
+                    SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
+                        if cached_t1.is_some() {
+                            cache_hits += 1;
+                        } else if !seen.insert(ExprKey::from_ref(tree1)) {
+                            duplicate_candidates += 1;
+                        }
+                        if cached_t2.is_some() {
+                            cache_hits += 1;
+                        } else if !seen.insert(ExprKey::from_ref(tree2)) {
+                            duplicate_candidates += 1;
+                        }
+                    }
+                    SlimBlock::OneTreeDelta { tree, .. } => {
+                        if cached_t1.is_some() {
+                            cache_hits += 1;
+                        } else if !seen.insert(ExprKey::from_ref(tree)) {
+                            duplicate_candidates += 1;
+                        }
+                    }
+                    SlimBlock::Base(_) => {}
+                }
+            }
+        }
+    }
+
+    SlimGenCounts {
+        nominal_slots: plans.len(),
+        evaluations,
+        cache_hits,
+        duplicate_candidates,
+        copies: n_elites_copied.saturating_add(copy_plans),
+        fallbacks,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_generation<F>(
     ctx: &SlimRunContext<'_>,
     population: &SlimPopulation,
     gen_timing: (usize, f64),
+    counts: SlimGenCounts,
+    cache: &SlimExprCache,
+    run_stats: Option<&mut RunStats>,
     out: &mut SlimOutputState,
     on_generation: &mut F,
-) -> Result<(Vec<SlimIndividual>, Option<SlimIndividual>)>
+) -> Result<(Vec<SlimIndividual>, Option<SlimIndividual>, ControlFlow<()>)>
 where
-    F: FnMut(SlimGenerationSnapshot<'_>),
+    F: FnMut(SlimGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
 {
     let (generation, timing) = gen_timing;
     let is_final = generation == ctx.config.n_iter;
@@ -590,24 +696,59 @@ where
         .as_ref()
         .or_else(|| elites.first())
         .unwrap_or(&population.individuals[best_idx]);
-    on_generation(SlimGenerationSnapshot {
-        generation,
-        elite: best_ref,
-        elite_test_fitness: elite_test_fit,
-        elite_test_predictions: has_test_preds.then_some(out.elite_test_preds.as_slice()),
-        pop_nodes: population.nodes_count,
-        pop_size: population.individuals.len(),
-        elapsed_secs: timing,
-    });
+    let min_entry_bytes = slim_min_cache_entry_bytes(ctx.x_train.n_rows());
+    let stats_val = if run_stats.is_some() {
+        Some(GenerationStats {
+            generation,
+            nominal_slots: counts.nominal_slots,
+            generated_candidates: counts.nominal_slots,
+            evaluations: counts.evaluations,
+            sample_cases: counts.evaluations.saturating_mul(ctx.x_train.n_rows()),
+            cache_hits: counts.cache_hits,
+            duplicate_candidates: counts.duplicate_candidates,
+            copies: counts.copies,
+            retries: 0,
+            fallbacks: counts.fallbacks,
+            unique_graph_nodes: slim_unique_graph_nodes(best_ref, ctx.config.reconstruct),
+            expanded_nodes: best_ref.nodes_count,
+            pop_nodes: population.nodes_count,
+            cache_entries: cache.len(),
+            cache_bytes: cache.bytes(),
+            cache_saturated: cache.is_saturated(min_entry_bytes),
+            elapsed_secs: timing,
+        })
+    } else {
+        None
+    };
+    let empty_stats = GenerationStats::default();
+    let stats_ref = if let Some(rs) = run_stats {
+        let s = stats_val.expect("stats built when run_stats is Some");
+        rs.generations.push(s);
+        rs.generations.last().unwrap_or(&empty_stats)
+    } else {
+        &empty_stats
+    };
+    let flow = on_generation(
+        SlimGenerationSnapshot {
+            generation,
+            elite: best_ref,
+            elite_test_fitness: elite_test_fit,
+            elite_test_predictions: has_test_preds.then_some(out.elite_test_preds.as_slice()),
+            pop_nodes: population.nodes_count,
+            pop_size: population.individuals.len(),
+            elapsed_secs: timing,
+        },
+        stats_ref,
+    );
 
-    Ok((elites, final_elite))
+    Ok((elites, final_elite, flow))
 }
 
 fn initialize_generation_zero<R: Rng>(
     ctx: &SlimRunContext<'_>,
     scratch_pool: &mut ScratchPool<SlimWorkerScratch>,
     rng: &mut R,
-) -> Result<(SlimPopulation, f64)> {
+) -> Result<(SlimPopulation, f64, SlimGenCounts)> {
     let cfg = ctx.config;
     let start = Instant::now();
     let init_trees = initialize_trees(
@@ -617,6 +758,7 @@ fn initialize_generation_zero<R: Rng>(
         &ctx.spec,
         rng,
     );
+    let n_trees = init_trees.len();
     let population = SlimPopulation::initialize_and_evaluate(
         init_trees,
         (ctx.x_train, ctx.y_train),
@@ -626,7 +768,15 @@ fn initialize_generation_zero<R: Rng>(
         ctx.pool,
         scratch_pool,
     )?;
-    Ok((population, start.elapsed().as_secs_f64()))
+    let counts = SlimGenCounts {
+        nominal_slots: n_trees,
+        evaluations: n_trees,
+        cache_hits: 0,
+        duplicate_candidates: 0,
+        copies: 0,
+        fallbacks: 0,
+    };
+    Ok((population, start.elapsed().as_secs_f64(), counts))
 }
 
 fn evolve_generation<R: Rng>(
@@ -635,23 +785,34 @@ fn evolve_generation<R: Rng>(
     elites: Vec<SlimIndividual>,
     evo: &mut SlimEvoState,
     rng: &mut R,
-) -> Result<(SlimPopulation, f64)> {
+    collect_stats: bool,
+) -> Result<(SlimPopulation, f64, SlimGenCounts)> {
     let cfg = ctx.config;
     let start = Instant::now();
 
     // Phase 1 (sequential): preserve exact ChaCha8Rng draw order and resolve cache hits.
-    let n_offspring = cfg.pop_size.saturating_sub(elites.len());
+    let n_elites_copied = elites.len();
+    let n_offspring = cfg.pop_size.saturating_sub(n_elites_copied);
     let mut plans = Vec::with_capacity(n_offspring);
+    let mut fallbacks = 0usize;
     for _ in 0..n_offspring {
-        plans.push(plan_offspring(population, ctx, &evo.cache, rng));
+        let (plan, is_fallback) = plan_offspring(population, ctx, &evo.cache, rng);
+        plans.push(plan);
+        if is_fallback {
+            fallbacks += 1;
+        }
     }
+
+    let counts = if collect_stats {
+        count_slim_plan_stats(&plans, &population.individuals, n_elites_copied, fallbacks)
+    } else {
+        SlimGenCounts::default()
+    };
 
     // Phase 2 (parallel/sequential): evaluate cache misses, update train_agg, and score fitness
     // in a single fused L1-tiled pass using persistent per-worker scratch buffers.
     let n_train = ctx.x_train.n_rows();
-    let min_entry_bytes = n_train
-        .saturating_mul(std::mem::size_of::<f64>())
-        .saturating_add(std::mem::size_of::<ExprNode>());
+    let min_entry_bytes = slim_min_cache_entry_bytes(n_train);
     let cache_has_room = evo.cache.has_room(min_entry_bytes);
     let parents = &population.individuals;
     let x_train = ctx.x_train;
@@ -752,7 +913,7 @@ fn evolve_generation<R: Rng>(
     offs.truncate(cfg.pop_size);
 
     let next_pop = SlimPopulation::new(offs);
-    Ok((next_pop, start.elapsed().as_secs_f64()))
+    Ok((next_pop, start.elapsed().as_secs_f64(), counts))
 }
 
 fn build_run_info(config: &SlimConfig) -> RunInfo {
@@ -769,9 +930,23 @@ pub fn slim_block_limit(
     y: &[f64],
     config: &SlimConfig,
     limit: std::num::NonZeroUsize,
-    observer: impl FnMut(SlimGenerationSnapshot<'_>),
+    mut observer: impl FnMut(SlimGenerationSnapshot<'_>),
 ) -> Result<SlimIndividual> {
-    slim_inner(x, y, None, None, config, false, observer, limit.get())
+    slim_inner(
+        x,
+        y,
+        None,
+        None,
+        config,
+        false,
+        false,
+        |snap, _| {
+            observer(snap);
+            ControlFlow::Continue(())
+        },
+        limit.get(),
+    )
+    .map(|(elite, _)| elite)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,11 +957,12 @@ fn slim_inner<F>(
     y_test: Option<&[f64]>,
     config: &SlimConfig,
     record_test: bool,
+    collect_stats: bool,
     mut on_generation: F,
     block_limit: usize,
-) -> Result<SlimIndividual>
+) -> Result<(SlimIndividual, RunStats)>
 where
-    F: FnMut(SlimGenerationSnapshot<'_>),
+    F: FnMut(SlimGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
 {
     config.validate(x_train, y_train, x_test, y_test)?;
 
@@ -839,31 +1015,43 @@ where
         elite_test_preds: Vec::new(),
         last_elite: LastEliteTestIdentity::None,
     };
+    let mut run_stats = RunStats::default();
 
-    let (mut population, gen0_timing) =
+    let (mut population, gen0_timing, gen0_counts) =
         initialize_generation_zero(&ctx, &mut evo.scratch_pool, &mut rng)?;
-    let (mut elites, mut final_elite) = finalize_generation(
+    let (mut elites, mut final_elite, flow) = finalize_generation(
         &ctx,
         &population,
         (0, gen0_timing),
+        gen0_counts,
+        &evo.cache,
+        collect_stats.then_some(&mut run_stats),
         &mut out,
         &mut on_generation,
     )?;
 
-    for generation in 1..=config.n_iter {
-        let (next_pop, gen_timing) =
-            evolve_generation(&ctx, &population, elites, &mut evo, &mut rng)?;
-        population = next_pop;
-        let (next_elites, maybe_elite) = finalize_generation(
-            &ctx,
-            &population,
-            (generation, gen_timing),
-            &mut out,
-            &mut on_generation,
-        )?;
-        elites = next_elites;
-        if maybe_elite.is_some() {
-            final_elite = maybe_elite;
+    if flow.is_continue() {
+        for generation in 1..=config.n_iter {
+            let (next_pop, gen_timing, gen_counts) =
+                evolve_generation(&ctx, &population, elites, &mut evo, &mut rng, collect_stats)?;
+            population = next_pop;
+            let (next_elites, maybe_elite, step) = finalize_generation(
+                &ctx,
+                &population,
+                (generation, gen_timing),
+                gen_counts,
+                &evo.cache,
+                collect_stats.then_some(&mut run_stats),
+                &mut out,
+                &mut on_generation,
+            )?;
+            elites = next_elites;
+            if maybe_elite.is_some() {
+                final_elite = maybe_elite;
+            }
+            if step.is_break() {
+                break;
+            }
         }
     }
 
@@ -898,7 +1086,7 @@ where
         &run_info.run_id,
         &config.settings_snapshot(test_elite),
     )?;
-    Ok(elite)
+    Ok((elite, run_stats))
 }
 
 /// Runs the SLIM-GSGP evolutionary algorithm and returns the best individual from the final generation.
@@ -925,9 +1113,11 @@ pub fn slim(
         y_test,
         config,
         false,
-        |_| {},
+        false,
+        |_, _| ControlFlow::Continue(()),
         usize::MAX,
     )
+    .map(|(elite, _)| elite)
 }
 
 /// Runs SLIM-GSGP and invokes `on_generation` sequentially after each generation `0..=n_iter`.
@@ -951,7 +1141,7 @@ pub fn slim_with_observer<F>(
     y_test: Option<&[f64]>,
     config: &SlimConfig,
     record_test: bool,
-    on_generation: F,
+    mut on_generation: F,
 ) -> Result<SlimIndividual>
 where
     F: FnMut(SlimGenerationSnapshot<'_>),
@@ -963,6 +1153,59 @@ where
         y_test,
         config,
         record_test,
+        false,
+        |snap, _| {
+            on_generation(snap);
+            ControlFlow::Continue(())
+        },
+        usize::MAX,
+    )
+    .map(|(elite, _)| elite)
+}
+
+/// Runs SLIM-GSGP and returns `(elite, RunStats)` covering all completed generations.
+pub fn slim_with_stats(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &SlimConfig,
+) -> Result<(SlimIndividual, RunStats)> {
+    slim_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        false,
+        true,
+        |_, _| ControlFlow::Continue(()),
+        usize::MAX,
+    )
+}
+
+/// Runs SLIM-GSGP, invoking `on_generation` with both snapshot and [`GenerationStats`]
+/// after each generation `0..=n_iter` until completion or `ControlFlow::Break(())`.
+pub fn slim_with_observer_and_stats<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &SlimConfig,
+    record_test: bool,
+    on_generation: F,
+) -> Result<(SlimIndividual, RunStats)>
+where
+    F: FnMut(SlimGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
+{
+    slim_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        record_test,
+        true,
         on_generation,
         usize::MAX,
     )

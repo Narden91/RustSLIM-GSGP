@@ -6,6 +6,10 @@ use rand::Rng;
 
 /// A child tree paired with its exact depth.
 type TreeWithDepth = (ExprNode, usize);
+type BoundedCrossoverResult = (
+    Option<(Option<TreeWithDepth>, Option<TreeWithDepth>)>,
+    usize,
+);
 
 /// Subtree crossover between two GP trees.
 ///
@@ -283,6 +287,7 @@ pub(crate) fn depth_if_replaced(
 /// clones of the parents that fit `max_depth` (`None` if neither fits or `max_retries == 0`).
 ///
 /// `n1` and `n2` are the callers' cached node counts, passed in to skip a full tree walk.
+#[cfg(test)]
 #[must_use]
 #[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
 pub(crate) fn crossover_trees_bounded<R: Rng>(
@@ -295,11 +300,29 @@ pub(crate) fn crossover_trees_bounded<R: Rng>(
     max_retries: usize,
     rng: &mut R,
 ) -> Option<(Option<TreeWithDepth>, Option<TreeWithDepth>)> {
+    crossover_trees_bounded_counted(p1, n1, p2, n2, max_depth, need_second, max_retries, rng).0
+}
+
+/// Depth-bounded subtree crossover returning `(result, extra_retries)` where `extra_retries`
+/// equals `attempts - 1` (`0` when `max_retries == 0`, either parent is a leaf, or the first
+/// sampled pair satisfies `max_depth`).
+#[must_use]
+#[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
+pub(crate) fn crossover_trees_bounded_counted<R: Rng>(
+    p1: &ExprNode,
+    n1: usize,
+    p2: &ExprNode,
+    n2: usize,
+    max_depth: usize,
+    need_second: bool,
+    max_retries: usize,
+    rng: &mut R,
+) -> BoundedCrossoverResult {
     debug_assert_eq!(n1, p1.node_count());
     debug_assert_eq!(n2, p2.node_count());
 
     if max_retries == 0 {
-        return None;
+        return (None, 0);
     }
 
     if !p1.is_compound() || !p2.is_compound() {
@@ -310,12 +333,14 @@ pub(crate) fn crossover_trees_bounded<R: Rng>(
         if ok1 || ok2 {
             let c1 = ok1.then(|| (p1.clone(), d1));
             let c2 = (ok2 && (need_second || !ok1)).then(|| (p2.clone(), d2));
-            return Some((c1, c2));
+            return (Some((c1, c2)), 0);
         }
-        return None;
+        return (None, 0);
     }
 
+    let mut attempts = 0usize;
     for _ in 0..max_retries {
+        attempts += 1;
         let idx1 = rng.gen_range(1..n1);
         let idx2 = rng.gen_range(1..n2);
         let sub1 = p1
@@ -332,16 +357,17 @@ pub(crate) fn crossover_trees_bounded<R: Rng>(
             let c1 = ok1.then(|| (p1.replace_subtree_at(idx1, sub2.clone()), d1));
             let c2 = (ok2 && (need_second || !ok1))
                 .then(|| (p2.replace_subtree_at(idx2, sub1.clone()), d2));
-            return Some((c1, c2));
+            return (Some((c1, c2)), attempts - 1);
         }
     }
 
-    None
+    (None, attempts.saturating_sub(1))
 }
 
 /// Depth-bounded subtree mutation that budgets the replacement depth to the selected insertion
 /// site, emitting a random leaf when `rem == 1` (preventing no-op retries at `max_depth == 2`)
 /// and a grow tree of depth `init_depth.min(rem)` when `rem >= 2`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
     parent: &ExprNode,
@@ -352,13 +378,39 @@ pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
     max_retries: usize,
     rng: &mut R,
 ) -> Option<TreeWithDepth> {
+    mutate_tree_subtree_bounded_counted(
+        parent,
+        parent_nodes,
+        init_depth,
+        max_depth,
+        spec,
+        max_retries,
+        rng,
+    )
+    .0
+}
+
+/// Depth-bounded subtree mutation returning `(result, extra_retries)` where `extra_retries`
+/// equals `attempts - 1` (`0` when `max_retries == 0` or the first attempt satisfies `max_depth`).
+#[must_use]
+pub(crate) fn mutate_tree_subtree_bounded_counted<R: Rng>(
+    parent: &ExprNode,
+    parent_nodes: usize,
+    init_depth: usize,
+    max_depth: usize,
+    spec: &TreeSpec<'_>,
+    max_retries: usize,
+    rng: &mut R,
+) -> (Option<TreeWithDepth>, usize) {
     debug_assert_eq!(parent_nodes, parent.node_count());
 
     if max_retries == 0 {
-        return None;
+        return (None, 0);
     }
 
+    let mut attempts = 0usize;
     for _ in 0..max_retries {
+        attempts += 1;
         let target_idx = if parent_nodes <= 1 {
             0
         } else {
@@ -382,14 +434,17 @@ pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
         let repl_depth = replacement.depth();
         let cand_depth = depth_if_replaced(parent, target_idx, repl_depth);
         if cand_depth <= max_depth {
-            return Some((
-                parent.replace_subtree_at(target_idx, replacement),
-                cand_depth,
-            ));
+            return (
+                Some((
+                    parent.replace_subtree_at(target_idx, replacement),
+                    cand_depth,
+                )),
+                attempts - 1,
+            );
         }
     }
 
-    None
+    (None, attempts.saturating_sub(1))
 }
 
 impl ExprNode {
@@ -948,5 +1003,91 @@ mod tests {
             Some(&ExprNode::Constant(99.0))
         );
         assert_eq!(replaced_right.depth(), deep1.depth());
+    }
+
+    #[test]
+    fn bounded_counted_operators_report_retries_and_exhaustion() {
+        let funcs = FunctionOp::default_set();
+        let consts = default_constants();
+        let spec = default_spec(&funcs, &consts, 0.3);
+        let mut setup_rng = ChaCha8Rng::seed_from_u64(1337);
+
+        let p1 = create_full_random_tree(4, &spec, &mut setup_rng);
+        let p2 = create_full_random_tree(4, &spec, &mut setup_rng);
+        let n1 = p1.node_count();
+        let n2 = p2.node_count();
+
+        let skewed = bin(
+            FunctionOp::Add,
+            bin(
+                FunctionOp::Add,
+                bin(
+                    FunctionOp::Add,
+                    ExprNode::Terminal(0),
+                    ExprNode::Terminal(1),
+                ),
+                ExprNode::Terminal(2),
+            ),
+            ExprNode::Terminal(3),
+        );
+        let n_skewed = skewed.node_count();
+
+        // Crossover retries > 0 when both children exceed max_depth = 3 on initial draws
+        // before a valid depth-reducing swap hits.
+        let mut xo_rng = ChaCha8Rng::seed_from_u64(7);
+        let mut saw_xo_retry = false;
+        for _ in 0..40 {
+            let (res, retries) = crossover_trees_bounded_counted(
+                &skewed,
+                n_skewed,
+                &skewed,
+                n_skewed,
+                3,
+                true,
+                64,
+                &mut xo_rng,
+            );
+            if res.is_some() && retries > 0 {
+                saw_xo_retry = true;
+                break;
+            }
+        }
+        assert!(saw_xo_retry, "expected crossover retry > 0 before success");
+
+        // Impossible depth cap (max_depth = 2 for two depth-4 full trees) exhausts all 64 attempts.
+        let (exhausted_xo, xo_retries) =
+            crossover_trees_bounded_counted(&p1, n1, &p2, n2, 2, true, 64, &mut xo_rng);
+        assert!(exhausted_xo.is_none());
+        assert_eq!(xo_retries, 63);
+
+        // Skewed depth-4 tree with max_depth = 3 retries when selecting deep nodes (rem == 0)
+        // and succeeds once the depth-2 subtree is selected.
+        let mut mut_rng = ChaCha8Rng::seed_from_u64(9);
+        let mut saw_mut_retry = false;
+        for _ in 0..40 {
+            let (res, retries) = mutate_tree_subtree_bounded_counted(
+                &skewed,
+                skewed.node_count(),
+                2,
+                3,
+                &spec,
+                64,
+                &mut mut_rng,
+            );
+            if let Some((_, d)) = res {
+                assert!(d <= 3);
+                if retries > 0 {
+                    saw_mut_retry = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_mut_retry, "expected mutation retry > 0 before success");
+
+        // Full depth-4 tree with max_depth = 2 cannot be repaired by any non-root swap.
+        let (exhausted_mut, mut_retries) =
+            mutate_tree_subtree_bounded_counted(&p1, n1, 2, 2, &spec, 64, &mut mut_rng);
+        assert!(exhausted_mut.is_none());
+        assert_eq!(mut_retries, 63);
     }
 }

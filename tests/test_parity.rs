@@ -836,3 +836,318 @@ fn reconstructed_mutations_count_expression_nodes_and_use_raw_input() {
         assert_eq!(a.predict(&x).unwrap(), expected);
     }
 }
+
+#[test]
+fn test_parity_protected_div_threshold_and_nonfinite_inputs() {
+    use slim_gsgp::functions::{protected_div_scalar, PROTECTED_DIV_THRESHOLD};
+
+    let eps_above = 0.0010000000000000002_f64;
+    assert_eq!(PROTECTED_DIV_THRESHOLD, 0.001);
+    assert!(eps_above > PROTECTED_DIV_THRESHOLD);
+
+    assert_eq!(protected_div_scalar(9.0, 0.001), 1.0);
+    assert_eq!(protected_div_scalar(9.0, -0.001), 1.0);
+    assert_eq!(protected_div_scalar(9.0, eps_above), 9.0 / eps_above);
+    assert_eq!(protected_div_scalar(9.0, -eps_above), 9.0 / -eps_above);
+
+    // NaN numerator: safe denominator divides to NaN; unsafe denominator returns 1.0.
+    assert!(protected_div_scalar(f64::NAN, 2.0).is_nan());
+    assert_eq!(protected_div_scalar(f64::NAN, 0.001), 1.0);
+    assert_eq!(protected_div_scalar(f64::NAN, f64::NAN), 1.0);
+
+    // ±inf denominator: |±inf| > 0.001, so division executes per IEEE-754.
+    let pos_zero = protected_div_scalar(9.0, f64::INFINITY);
+    let neg_zero = protected_div_scalar(9.0, f64::NEG_INFINITY);
+    assert_eq!(pos_zero, 0.0);
+    assert!(pos_zero.is_sign_positive());
+    assert_eq!(neg_zero, 0.0);
+    assert!(neg_zero.is_sign_negative());
+    assert!(protected_div_scalar(f64::INFINITY, f64::INFINITY).is_nan());
+}
+
+#[test]
+fn test_parity_nonfinite_propagation_gp_gsgp_slim_and_r2() {
+    use slim_gsgp::{CLAMP_MAX, CLAMP_MIN};
+
+    // 1. ExprNode::eval binary ops + clamping with NaN and ±inf.
+    let x_nf = Matrix::from_rows(&[
+        vec![f64::NAN, 2.0],
+        vec![f64::INFINITY, 1.0],
+        vec![f64::NEG_INFINITY, 0.0],
+    ])
+    .unwrap();
+    for op in [
+        FunctionOp::Add,
+        FunctionOp::Subtract,
+        FunctionOp::Multiply,
+        FunctionOp::Divide,
+    ] {
+        let expr = bin(op, ExprNode::Terminal(0), ExprNode::Terminal(1));
+        let out = expr.eval(&x_nf).unwrap();
+        assert!(out[0].is_nan(), "{op:?}: NaN must propagate through clamp");
+        match op {
+            FunctionOp::Add | FunctionOp::Subtract | FunctionOp::Multiply => {
+                assert_eq!(out[1], CLAMP_MAX, "{op:?}: +inf clamped to 1e12");
+            }
+            FunctionOp::Divide => {
+                assert_eq!(out[1], CLAMP_MAX, "Divide: +inf / 1 clamped to 1e12");
+            }
+        }
+        match op {
+            FunctionOp::Add | FunctionOp::Subtract => {
+                assert_eq!(out[2], CLAMP_MIN, "{op:?}: -inf ± 0 clamped to -1e12");
+            }
+            FunctionOp::Multiply => {
+                assert!(out[2].is_nan(), "Multiply: -inf * 0 produces NaN");
+            }
+            FunctionOp::Divide => {
+                assert_eq!(out[2], 1.0, "Divide: -inf / 0 uses protected fallback 1.0");
+            }
+        }
+    }
+    let inf_minus_inf = bin(
+        FunctionOp::Subtract,
+        ExprNode::Terminal(0),
+        ExprNode::Terminal(0),
+    );
+    let sub_out = inf_minus_inf.eval(&x_nf).unwrap();
+    assert!(sub_out[0].is_nan());
+    assert!(sub_out[1].is_nan());
+    assert!(sub_out[2].is_nan());
+
+    // 2. GSGP semantic functions & GsgpTree::predict with NaN and ±inf.
+    let p_nan = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2.0];
+    let p2_fin = [1.0, -2.0, 3.0, 4.0];
+    let r_nan = [f64::NAN, 0.5, 0.5, f64::NAN];
+    let r_unit = [0.0, 1.0, 0.5, 0.0];
+
+    let mut1_sem = standard_one_tree_mutation_semantics(&p_nan, &r_nan, 0.5);
+    assert!(mut1_sem[0].is_nan());
+    assert_eq!(mut1_sem[1], f64::INFINITY);
+    assert_eq!(mut1_sem[2], f64::NEG_INFINITY);
+    assert!(mut1_sem[3].is_nan());
+
+    let prod1_sem = product_one_tree_mutation_semantics(&p_nan, &r_nan, 0.5);
+    assert!(prod1_sem[0].is_nan());
+    assert!(prod1_sem[3].is_nan());
+
+    let mut2_sem = standard_geometric_mutation_semantics(&p_nan, &r_nan, &r_unit, 0.5);
+    assert!(mut2_sem[0].is_nan());
+    assert_eq!(mut2_sem[1], f64::INFINITY);
+    assert_eq!(mut2_sem[2], f64::NEG_INFINITY);
+    assert!(mut2_sem[3].is_nan());
+
+    let prod2_sem = product_two_trees_mutation_semantics(&p_nan, &r_nan, &r_unit, 0.5);
+    assert!(prod2_sem[0].is_nan());
+    assert!(prod2_sem[3].is_nan());
+
+    // Crossover preserves exact endpoints r == 0.0 / r == 1.0 without NaN on ±inf,
+    // and propagates NaN when active parent or random tree is NaN.
+    let xo_sem = geometric_crossover_semantics(&p_nan, &p2_fin, &r_unit);
+    assert_eq!(xo_sem[0], 1.0); // r == 0.0 selects p2
+    assert_eq!(xo_sem[1], f64::INFINITY); // r == 1.0 selects p1
+    assert_eq!(xo_sem[2], f64::NEG_INFINITY);
+    assert_eq!(xo_sem[3], 4.0);
+    let xo_nan = geometric_crossover_semantics(&p_nan, &p2_fin, &r_nan);
+    assert!(xo_nan[0].is_nan());
+    assert!(xo_nan[3].is_nan());
+
+    let x_gsgp = Matrix::from_rows(&[
+        vec![f64::NAN, 1.0],
+        vec![f64::INFINITY, 0.0],
+        vec![f64::NEG_INFINITY, 2.0],
+    ])
+    .unwrap();
+    let base_x0 = Arc::new(GsgpNode::Base(ExprNode::Terminal(0)));
+    let base_x1 = Arc::new(GsgpNode::Base(ExprNode::Terminal(1)));
+    let one_tree = GsgpTree::from_node(
+        Arc::new(GsgpNode::MutationOneTree {
+            parent: Arc::clone(&base_x1),
+            r1: ExprNode::Terminal(0),
+            ms: 0.5,
+            product: false,
+        }),
+        Some(2),
+    );
+    let one_preds = one_tree.predict(&x_gsgp).unwrap();
+    assert!(one_preds[0].is_nan());
+    assert_eq!(one_preds[1], 0.5); // 1 - 2/(1+|inf|) = 1, 0 + 0.5*1 = 0.5
+    assert_eq!(one_preds[2], 2.5);
+
+    let two_tree = GsgpTree::from_node(
+        Arc::new(GsgpNode::MutationTwoTrees {
+            parent: Arc::clone(&base_x0),
+            r1: ExprNode::Terminal(0),
+            r2: ExprNode::Terminal(1),
+            ms: 0.5,
+            product: false,
+        }),
+        Some(2),
+    );
+    let two_preds = two_tree.predict(&x_gsgp).unwrap();
+    assert!(two_preds[0].is_nan());
+    assert_eq!(two_preds[1], f64::INFINITY);
+    assert_eq!(two_preds[2], f64::NEG_INFINITY);
+
+    let xo_tree = GsgpTree::from_node(
+        Arc::new(GsgpNode::Crossover {
+            parent1: base_x0,
+            parent2: base_x1,
+            random_tree: ExprNode::Terminal(0),
+        }),
+        Some(2),
+    );
+    let xo_preds = xo_tree.predict(&x_gsgp).unwrap();
+    assert!(xo_preds[0].is_nan());
+    assert_eq!(xo_preds[1], f64::INFINITY); // sigmoid(+inf) == 1.0 -> p1
+    assert_eq!(xo_preds[2], 2.0); // sigmoid(-inf) == 0.0 -> p2
+
+    // 3. SLIM+ and SLIM* final clamping to [-1e12, 1e12] and NaN propagation.
+    let x_slim = Matrix::from_rows(&[
+        vec![2e12, 1.0],
+        vec![-2e12, 1.0],
+        vec![f64::INFINITY, 0.0],
+        vec![f64::NAN, 1.0],
+    ])
+    .unwrap();
+    for version in [SlimVersion::PlusSig2, SlimVersion::MulSig2] {
+        let ind = SlimIndividual::from_blocks(
+            version,
+            vec![
+                SlimBlock::Base(ExprNode::Terminal(0)),
+                SlimBlock::TwoTreeDelta {
+                    tree1: ExprNode::Terminal(1),
+                    tree2: ExprNode::Constant(0.0),
+                    ms: 0.5,
+                    operator: version.operator(),
+                },
+            ],
+        );
+        let preds = ind.predict(&x_slim).unwrap();
+        assert_eq!(preds[0], CLAMP_MAX, "{version} +2e12 clamped");
+        assert_eq!(preds[1], CLAMP_MIN, "{version} -2e12 clamped");
+        assert_eq!(preds[2], CLAMP_MAX, "{version} +inf clamped");
+        assert!(preds[3].is_nan(), "{version} NaN must propagate");
+    }
+
+    // 4. r2_score with NaN prediction on constant target.
+    assert!(r2_score(&[2.0, 2.0, 2.0], &[2.0, f64::NAN, 2.0]).is_nan());
+}
+
+#[test]
+fn test_parity_selection_ties_signed_zeros_nan_inf_and_niche_entropy() {
+    use rand::SeedableRng;
+    use slim_gsgp::selection::{get_best_indices, tournament_select_index};
+
+    // Signed zeros tie-break stably by earliest index under both minimization modes.
+    let signed_zeros = [0.0_f64, -0.0_f64, 0.0_f64];
+    for min in [true, false] {
+        let (elites, best) = get_best_indices(&signed_zeros, 3, min);
+        assert_eq!(best, 0);
+        assert_eq!(elites, vec![0, 1, 2]);
+    }
+    let mixed_zero = [-0.0_f64, 1.0, 0.0_f64];
+    assert_eq!(get_best_indices(&mixed_zero, 2, true), (vec![0, 2], 0));
+    assert_eq!(get_best_indices(&mixed_zero, 3, false), (vec![1, 0, 2], 1));
+
+    // All-NaN keeps earliest indices in both directions.
+    let all_nan = [f64::NAN, f64::NAN, f64::NAN];
+    for min in [true, false] {
+        let (elites, best) = get_best_indices(&all_nan, 2, min);
+        assert_eq!(best, 0);
+        assert_eq!(elites, vec![0, 1]);
+    }
+
+    // ±inf with NaN and finite values under both minimization modes.
+    let inf_cases = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+    ];
+    assert_eq!(get_best_indices(&inf_cases, 3, true), (vec![2, 4, 3], 2));
+    assert_eq!(get_best_indices(&inf_cases, 3, false), (vec![1, 5, 3], 1));
+
+    // tournament_select_index with signed zeros, all-NaN, and ±inf.
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(99);
+    for min in [true, false] {
+        let winner = tournament_select_index(&all_nan, 3, min, &mut rng);
+        assert!(winner < all_nan.len());
+    }
+    // Check signed-zero tournament tie keeps the first drawn index.
+    let sz_pair = [0.0_f64, -0.0_f64];
+    let mut saw_first_zero = 0usize;
+    let mut saw_first_neg_zero = 0usize;
+    for seed in 0..32_u64 {
+        let mut r_draw = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let first_draw = rand::Rng::gen_range(&mut r_draw, 0..2);
+        let mut r_tour = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let winner = tournament_select_index(&sz_pair, 2, true, &mut r_tour);
+        assert_eq!(winner, first_draw);
+        if first_draw == 0 {
+            saw_first_zero += 1;
+        } else {
+            saw_first_neg_zero += 1;
+        }
+        let mut r_tour_max = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        assert_eq!(
+            tournament_select_index(&sz_pair, 2, false, &mut r_tour_max),
+            first_draw
+        );
+    }
+    assert!(saw_first_zero > 0 && saw_first_neg_zero > 0);
+
+    // High pool pressure picks -inf for minimization=true and +inf for minimization=false.
+    let inf_pool = [f64::NAN, 10.0, f64::INFINITY, f64::NEG_INFINITY];
+    assert_eq!(tournament_select_index(&inf_pool, 64, true, &mut rng), 3);
+    assert_eq!(tournament_select_index(&inf_pool, 64, false, &mut rng), 2);
+
+    // niche_entropy degenerate, single-count, constant, and large-n_niches inputs.
+    assert_eq!(niche_entropy(&[], 4), 0.0);
+    assert_eq!(niche_entropy(&[5], 4), 0.0);
+    assert_eq!(niche_entropy(&[7, 7, 7, 7], 4), 0.0);
+    assert_eq!(niche_entropy(&[1, 3, 5], 0), 0.0);
+    assert_eq!(niche_entropy(&[1, 3, 5], 1), 0.0);
+    assert_close(
+        niche_entropy(&[1, 3, 9], 100),
+        3.0_f64.ln(),
+        1e-14,
+        "n_niches > len",
+    );
+}
+
+#[test]
+fn test_parity_gp_tight_depth_invariants() {
+    use slim_gsgp::gp::{gp_with_stats, GpConfig};
+
+    let x = gsgp_slim_matrix();
+    let y = vec![1.0, -2.0, 0.5, 3.0, -1.5];
+    for p_xo in [0.0, 0.5, 1.0] {
+        let cfg = GpConfig {
+            pop_size: 8,
+            n_iter: 4,
+            init_depth: 2,
+            max_depth: Some(2),
+            p_xo,
+            elitism: true,
+            n_elites: 2,
+            test_elite: false,
+            seed: 42,
+            ..GpConfig::default()
+        };
+        let (elite, stats) = gp_with_stats(&x, &y, None, None, &cfg).unwrap();
+        assert!(elite.depth <= 2);
+        assert_eq!(stats.generations.len(), 5);
+        for g in &stats.generations {
+            // Valid GP configurations enforce max_depth >= init_depth >= 2 and use depth-budgeted
+            // operators, so bounded crossover/mutation always succeed without exhausting retries.
+            assert_eq!(g.retries, 0);
+            assert_eq!(g.fallbacks, 0);
+            if g.generation >= 1 {
+                assert_eq!(g.copies, 2);
+            }
+        }
+    }
+}

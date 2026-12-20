@@ -940,3 +940,62 @@ fn test_slim_regressions_extreme_ms_builders_population_predict_and_settings_sch
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multiplicative_leave_one_out_matches_rebuilt_models_at_zero_and_clipping() {
+    use slim_gsgp::{explain_slim_on_data, FormatOptions};
+
+    let x = Matrix::from_rows(&[vec![0.], vec![1e-14], vec![3.]]).unwrap();
+    let y = [0.; 3];
+    for version in [
+        SlimVersion::MulAbs,
+        SlimVersion::MulSig1,
+        SlimVersion::MulSig2,
+    ] {
+        let delta = |ms| match version {
+            SlimVersion::MulSig2 => SlimBlock::TwoTreeDelta {
+                tree1: ExprNode::Terminal(0),
+                tree2: ExprNode::Constant(100.),
+                ms,
+                operator: SlimOperator::Mul,
+            },
+            _ => SlimBlock::OneTreeDelta {
+                tree: ExprNode::Terminal(0),
+                ms,
+                operator: SlimOperator::Mul,
+                sigmoid: version == SlimVersion::MulSig1,
+            },
+        };
+        let base = SlimBlock::Base(ExprNode::Constant(1e12));
+        let mut blocks = vec![base, delta(1.), delta(3.), delta(4.)];
+        if version == SlimVersion::MulSig1 {
+            blocks[1] = SlimBlock::OneTreeDelta {
+                tree: ExprNode::Constant(-100.),
+                ms: 1.,
+                operator: SlimOperator::Mul,
+                sigmoid: true,
+            };
+        } else if version == SlimVersion::MulSig2 {
+            blocks[1] = delta(2.);
+        }
+        let model = SlimIndividual::from_blocks(version, blocks.clone());
+        let report = explain_slim_on_data(
+            &model,
+            &x,
+            &y,
+            &FitnessMetric::Builtin(FitnessKind::Rmse),
+            true,
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        for i in 1..blocks.len() {
+            let mut retained = blocks.clone();
+            retained.remove(i);
+            let prediction = SlimIndividual::from_blocks(version, retained)
+                .predict(&x)
+                .unwrap();
+            let contribution = report.blocks[i].contribution.as_ref().unwrap();
+            assert_eq!(contribution.loo_fitness, Some(rmse(&y, &prediction)));
+        }
+    }
+}

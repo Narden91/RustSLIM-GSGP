@@ -44,6 +44,10 @@ name = "experiment"
 required-features = ["datasets"]
 
 [[example]]
+name = "study"
+required-features = ["datasets"]
+
+[[example]]
 name = "benchmark"
 required-features = ["datasets"]
 

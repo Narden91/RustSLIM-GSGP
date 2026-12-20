@@ -773,3 +773,66 @@ fn test_parity_all_16_benchmark_datasets() {
         assert_close(y_sum, exp.y_sum, y_tol, &format!("{name} y_sum"));
     }
 }
+
+#[test]
+fn full_population_ties_and_numeric_boundaries() {
+    use rand::SeedableRng;
+    use slim_gsgp::functions::{bound_value, protected_div_scalar};
+    use slim_gsgp::selection::get_best_indices;
+    use slim_gsgp::{tree::initialize_trees, InitializerKind, TreeSpec, CLAMP_MAX, CLAMP_MIN};
+
+    let spec = TreeSpec {
+        functions: &[FunctionOp::Add],
+        constants: &[2.0],
+        n_features: 1,
+        prob_const: 1.0,
+    };
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42);
+    for n in [1, 7] {
+        let trees = initialize_trees(InitializerKind::Full, n, 3, &spec, &mut rng);
+        assert_eq!(trees.len(), n);
+        assert!(trees.iter().all(|t| t.depth_and_node_count() == (3, 7)));
+    }
+    assert_eq!(get_best_indices(&[f64::NAN, 2., 2.], 1, true).1, 1);
+    assert_eq!(r2_score(&[2., 2.], &[2., 2.]), 1.);
+    assert_eq!(r2_score(&[2., 2.], &[2., 3.]), f64::NEG_INFINITY);
+    for d in [0., -0.001, 0.001, f64::NAN] {
+        assert_eq!(protected_div_scalar(9., d), 1.);
+    }
+    assert_eq!(protected_div_scalar(9., -0.5), -18.);
+    for sign in [-1., 1.] {
+        assert_eq!(
+            bound_value(sign * f64::INFINITY, CLAMP_MIN, CLAMP_MAX),
+            sign * 1e12
+        );
+    }
+    assert!(bound_value(f64::NAN, CLAMP_MIN, CLAMP_MAX).is_nan());
+    assert_close(niche_entropy(&[1, 2], 2), 2_f64.ln(), 1e-14, "top bin");
+}
+
+#[test]
+fn reconstructed_mutations_count_expression_nodes_and_use_raw_input() {
+    let x = Matrix::from_rows(&[vec![0.], vec![-3.]]).unwrap();
+    for product in [false, true] {
+        let parent = Arc::new(GsgpNode::Base(ExprNode::Constant(2.)));
+        let one = GsgpNode::MutationOneTree {
+            parent: Arc::clone(&parent),
+            r1: ExprNode::Terminal(0),
+            ms: 0.5,
+            product,
+        };
+        let two = GsgpNode::MutationTwoTrees {
+            parent,
+            r1: ExprNode::Terminal(0),
+            r2: ExprNode::Constant(0.),
+            ms: 0.5,
+            product,
+        };
+        let a = GsgpTree::from_node(Arc::new(one), Some(1));
+        let b = GsgpTree::from_node(Arc::new(two), Some(1));
+        assert_eq!((a.nodes, a.depth), if product { (14, 8) } else { (12, 7) });
+        assert_eq!((b.nodes, b.depth), if product { (11, 6) } else { (9, 5) });
+        let expected = if product { [1., 2.5] } else { [1.5, 2.25] };
+        assert_eq!(a.predict(&x).unwrap(), expected);
+    }
+}

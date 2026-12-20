@@ -1009,6 +1009,21 @@ mod tests {
     }
 
     #[test]
+    fn crossover_counts_both_sigmoids_in_expanded_expression() {
+        // x0 * sigmoid(0) + x1 * (1 - sigmoid(0)) has five leaves and six operators.
+        let tree = GsgpTree::from_node(build_diamond_dag(1), Some(2));
+        assert_eq!((tree.nodes, tree.depth), (11, 5));
+        let mut saved = serde_json::to_value(&tree).unwrap();
+        saved["nodes"] = 9.into();
+        saved["depth"] = 4.into();
+        let restored: GsgpTree = serde_json::from_value(saved).unwrap();
+        assert_eq!((restored.nodes, restored.depth), (11, 5));
+
+        let saturated = GsgpTree::from_node(build_diamond_dag(usize::BITS as usize), Some(2));
+        assert_eq!(saturated.nodes, usize::MAX);
+    }
+
+    #[test]
     fn shared_crossover_dag_predicts_and_serializes_in_linear_size() {
         let x = Matrix::from_rows(&[vec![1.0, 2.0], vec![-1.0, 0.5], vec![3.0, -2.0]]).unwrap();
         // 40-layer diamond DAG: naive tree expansion would visit 2^40 (~1e12) nodes.
@@ -1017,9 +1032,9 @@ mod tests {
         tree.fitness = Some(0.0);
 
         // 2 base nodes + 2 * 40 - 1 reachable crossover nodes = 81 unique DAG nodes.
-        // Depth: layer 1 = max(1+2, 1+2, 1+3) = 4, then +2 per subsequent layer => 4 + 39*2 = 82.
+        // The first layer reaches depth 5 through the sigmoid, then each layer adds 2.
         assert_eq!(tree.dag_node_count(), 81);
-        assert_eq!(tree.depth, 82);
+        assert_eq!(tree.depth, 83);
 
         // Debug and PartialEq must finish in O(|DAG|) without exponential expansion.
         let dbg = format!("{tree:?}");

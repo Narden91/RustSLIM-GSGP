@@ -526,6 +526,9 @@ pub(super) fn apply_one_tree_and_eval(
 }
 
 /// Computes symbolic `(nodes, depth)` for geometric crossover offspring.
+///
+/// In `p1 * sig(r) + p2 * (1 - sig(r))`, both sigmoid calls count even
+/// though the evaluator shares their value. The input sizes describe raw trees.
 #[must_use]
 pub(super) fn crossover_size(
     p1_nodes: usize,
@@ -538,11 +541,11 @@ pub(super) fn crossover_size(
     let nodes = p1_nodes
         .saturating_add(p2_nodes)
         .saturating_add(r_nodes.saturating_mul(2))
-        .saturating_add(5);
+        .saturating_add(7);
     let depth = p1_depth
         .saturating_add(2)
         .max(p2_depth.saturating_add(2))
-        .max(r_depth.saturating_add(3));
+        .max(r_depth.saturating_add(4));
     (nodes, depth)
 }
 
@@ -772,8 +775,9 @@ mod tests {
 
     #[test]
     fn size_calculators_match_expected_and_saturate() {
-        assert_eq!(crossover_size(3, 2, 5, 4, 7, 3), (3 + 5 + 14 + 5, 6));
-        assert_eq!(crossover_size(3, 2, 5, 2, 7, 5), (27, 8));
+        assert_eq!(crossover_size(3, 2, 5, 4, 7, 3), (29, 7));
+        assert_eq!(crossover_size(3, 2, 5, 2, 7, 5), (29, 9));
+        assert_eq!(crossover_size(9, 5, 1, 1, 1, 1), (19, 7));
         assert_eq!(
             crossover_size(usize::MAX, usize::MAX, 1, 1, 1, 1),
             (usize::MAX, usize::MAX)

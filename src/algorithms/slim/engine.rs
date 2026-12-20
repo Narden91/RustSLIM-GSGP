@@ -63,6 +63,7 @@ pub struct SlimGenerationSnapshot<'a> {
 
 /// Immutable per-run context shared across SLIM initialization, evolution, and reporting.
 struct SlimRunContext<'a> {
+    block_limit: usize,
     x_train: &'a Matrix,
     y_train: &'a [f64],
     test_pair: Option<(&'a Matrix, &'a [f64])>,
@@ -203,7 +204,7 @@ fn plan_deflate<R: Rng>(
         tournament_select_index(&population.fit, cfg.tournament_size, cfg.minimization, rng);
     let parent = &population.individuals[p_idx];
     if parent.size == 1 {
-        if cfg.copy_parent {
+        if cfg.copy_parent || ctx.block_limit == 1 {
             OffspringPlan::Copy(p_idx)
         } else {
             let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
@@ -235,7 +236,7 @@ fn plan_inflate<R: Rng>(
     let parent = &population.individuals[p_idx];
     let ms = sample_uniform(cfg.ms_lower, cfg.ms_upper, rng);
 
-    if cfg.max_depth.is_some_and(|max_d| parent.depth >= max_d) {
+    if parent.size >= ctx.block_limit || cfg.max_depth.is_some_and(|max_d| parent.depth >= max_d) {
         return plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng);
     }
 
@@ -762,6 +763,18 @@ fn build_run_info(config: &SlimConfig) -> RunInfo {
     }
 }
 
+/// Observe a training-only run with a maximum block count including the base.
+pub fn slim_block_limit(
+    x: &Matrix,
+    y: &[f64],
+    config: &SlimConfig,
+    limit: std::num::NonZeroUsize,
+    observer: impl FnMut(SlimGenerationSnapshot<'_>),
+) -> Result<SlimIndividual> {
+    slim_inner(x, y, None, None, config, false, observer, limit.get())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn slim_inner<F>(
     x_train: &Matrix,
     y_train: &[f64],
@@ -770,6 +783,7 @@ fn slim_inner<F>(
     config: &SlimConfig,
     record_test: bool,
     mut on_generation: F,
+    block_limit: usize,
 ) -> Result<SlimIndividual>
 where
     F: FnMut(SlimGenerationSnapshot<'_>),
@@ -786,6 +800,7 @@ where
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let run_info = build_run_info(config);
     let ctx = SlimRunContext {
+        block_limit,
         x_train,
         y_train,
         test_pair,
@@ -903,7 +918,16 @@ pub fn slim(
     y_test: Option<&[f64]>,
     config: &SlimConfig,
 ) -> Result<SlimIndividual> {
-    slim_inner(x_train, y_train, x_test, y_test, config, false, |_| {})
+    slim_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        false,
+        |_| {},
+        usize::MAX,
+    )
 }
 
 /// Runs SLIM-GSGP and invokes `on_generation` sequentially after each generation `0..=n_iter`.
@@ -940,6 +964,7 @@ where
         config,
         record_test,
         on_generation,
+        usize::MAX,
     )
 }
 

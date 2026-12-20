@@ -121,6 +121,43 @@ impl<'a> RunContext<'a> {
     }
 }
 
+/// Selected parents for each population slot, and the elite slot per generation.
+#[derive(Default)]
+pub struct Pedigree {
+    /// Generation zero has no parents. A single parent occupies both slots.
+    pub parents: Vec<Vec<[usize; 2]>>,
+    /// Elite indices into each population.
+    pub best: Vec<usize>,
+}
+
+/// Trace GP parent selection with an optional per-node tournament penalty.
+pub fn gp_pedigree(
+    x: &Matrix,
+    y: &[f64],
+    config: &GpConfig,
+    penalty: f64,
+    observer: impl FnMut(GpGenerationSnapshot<'_>),
+) -> Result<Pedigree> {
+    if !penalty.is_finite() || penalty < 0.0 || !config.minimization {
+        return Err(crate::SlimError::InvalidConfig(
+            "expected nonnegative penalty and minimization".into(),
+        ));
+    }
+    let mut trace = Pedigree::default();
+    gp_inner(
+        x,
+        y,
+        None,
+        None,
+        config,
+        false,
+        observer,
+        Some((penalty, &mut trace)),
+    )?;
+    Ok(trace)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gp_inner<F>(
     x_train: &Matrix,
     y_train: &[f64],
@@ -129,6 +166,7 @@ fn gp_inner<F>(
     config: &GpConfig,
     record_test: bool,
     mut observer: F,
+    mut study: Option<(f64, &mut Pedigree)>,
 ) -> Result<GpIndividual>
 where
     F: FnMut(GpGenerationSnapshot<'_>),
@@ -181,7 +219,22 @@ where
         elapsed_secs: init_elapsed,
     });
 
+    if let Some((_, trace)) = &mut study {
+        trace.best.push(best_idx);
+        trace.parents.push(Vec::new());
+    }
     for generation in 1..=config.n_iter {
+        if let Some((penalty, trace)) = &mut study {
+            // Only tournaments read this vector before the old population is discarded.
+            for (score, ind) in population.fit.iter_mut().zip(&population.individuals) {
+                *score += *penalty * ind.node_count as f64;
+            }
+            trace.parents.push(if config.elitism {
+                elite_indices.iter().map(|&i| [i, i]).collect()
+            } else {
+                Vec::new()
+            });
+        }
         let elites = if config.elitism {
             elite_indices
                 .iter()
@@ -197,6 +250,9 @@ where
             &mut fit_cache,
             &mut eval_scratch,
             &mut rng,
+            study
+                .as_mut()
+                .and_then(|(_, trace)| trace.parents.last_mut()),
         )?;
         population = next_pop;
         let (next_elites, next_best, gen_has_test_preds) = select_elites(
@@ -208,6 +264,9 @@ where
         )?;
         elite_indices = next_elites;
         best_idx = next_best;
+        if let Some((_, trace)) = &mut study {
+            trace.best.push(best_idx);
+        }
         emit_generation_report(
             generation,
             &population.individuals[best_idx],
@@ -275,7 +334,16 @@ pub fn gp(
     y_test: Option<&[f64]>,
     config: &GpConfig,
 ) -> Result<GpIndividual> {
-    gp_inner(x_train, y_train, x_test, y_test, config, false, |_| {})
+    gp_inner(
+        x_train,
+        y_train,
+        x_test,
+        y_test,
+        config,
+        false,
+        |_| {},
+        None,
+    )
 }
 
 /// Runs Standard Genetic Programming and invokes `observer` sequentially after each generation `0..=n_iter`.
@@ -302,7 +370,9 @@ pub fn gp_with_observer<F>(
 where
     F: FnMut(GpGenerationSnapshot<'_>),
 {
-    gp_inner(x_train, y_train, x_test, y_test, config, true, observer)
+    gp_inner(
+        x_train, y_train, x_test, y_test, config, true, observer, None,
+    )
 }
 
 fn initialize_population<R: Rng>(
@@ -391,9 +461,10 @@ fn evolve_generation<R: Rng>(
     fit_cache: &mut BoundedExprCache<f64>,
     eval_scratch: &mut ScratchPool<GpEvalScratch>,
     rng: &mut R,
+    parents: Option<&mut Vec<[usize; 2]>>,
 ) -> Result<(GpPopulation, f64)> {
     let gen_start = Instant::now();
-    let mut next_pop = breed_population(population, elites, ctx.config, &ctx.spec, rng);
+    let mut next_pop = breed_population(population, elites, ctx.config, &ctx.spec, rng, parents);
     next_pop.evaluate_cached(
         &ctx.train_metric,
         ctx.x_train,
@@ -412,6 +483,7 @@ fn breed_population<R: Rng>(
     config: &GpConfig,
     spec: &TreeSpec<'_>,
     rng: &mut R,
+    mut parents: Option<&mut Vec<[usize; 2]>>,
 ) -> GpPopulation {
     let mut offspring = Vec::with_capacity(config.pop_size);
     if config.elitism {
@@ -421,9 +493,23 @@ fn breed_population<R: Rng>(
     while offspring.len() < config.pop_size {
         let remaining = config.pop_size.saturating_sub(offspring.len());
         if rng.gen::<f64>() < config.p_xo {
-            breed_crossover(population, config, remaining > 1, rng, &mut offspring);
+            let (a, b, crossed) =
+                breed_crossover(population, config, remaining > 1, rng, &mut offspring);
+            if let Some(p) = &mut parents {
+                if crossed {
+                    p.resize(offspring.len(), [a, b]);
+                } else {
+                    p.push([a, a]);
+                    if remaining > 1 {
+                        p.push([b, b]);
+                    }
+                }
+            }
         } else {
-            breed_mutation(population, config, spec, rng, &mut offspring);
+            let a = breed_mutation(population, config, spec, rng, &mut offspring);
+            if let Some(p) = &mut parents {
+                p.push([a, a]);
+            }
         }
     }
 
@@ -437,14 +523,14 @@ fn breed_crossover<R: Rng>(
     need_second: bool,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
-) {
+) -> (usize, usize, bool) {
     let (i1, i2) = select_distinct_parents(
         &population.fit,
         config.tournament_size,
         config.minimization,
         rng,
     );
-    push_crossover_children(
+    let crossed = push_crossover_children(
         &population.individuals[i1],
         &population.individuals[i2],
         config.max_depth,
@@ -452,6 +538,7 @@ fn breed_crossover<R: Rng>(
         rng,
         offspring,
     );
+    (i1, i2, crossed)
 }
 
 fn breed_mutation<R: Rng>(
@@ -460,7 +547,7 @@ fn breed_mutation<R: Rng>(
     spec: &TreeSpec<'_>,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
-) {
+) -> usize {
     let i1 = tournament_select_index(
         &population.fit,
         config.tournament_size,
@@ -475,6 +562,7 @@ fn breed_mutation<R: Rng>(
         rng,
     );
     offspring.push(child);
+    i1
 }
 
 fn push_crossover_children<R: Rng>(
@@ -484,14 +572,14 @@ fn push_crossover_children<R: Rng>(
     need_second: bool,
     rng: &mut R,
     offspring: &mut Vec<GpIndividual>,
-) {
+) -> bool {
     let Some(limit) = max_depth else {
         let (c1, c2) = crossover_trees(&p1.expr, &p2.expr, rng);
         offspring.push(GpIndividual::from_expr(c1));
         if need_second {
             offspring.push(GpIndividual::from_expr(c2));
         }
-        return;
+        return true;
     };
 
     if let Some((c1, c2)) = crossover_trees_bounded(
@@ -510,7 +598,7 @@ fn push_crossover_children<R: Rng>(
         if let Some((expr2, _)) = c2 {
             offspring.push(GpIndividual::from_expr(expr2));
         }
-        return;
+        return true;
     }
 
     // Fall back to parents (both satisfy depth <= limit) so crossover cannot infinite-loop.
@@ -518,6 +606,7 @@ fn push_crossover_children<R: Rng>(
     if need_second {
         offspring.push(GpIndividual::from_expr(p2.expr.clone()));
     }
+    false
 }
 
 fn perform_mutation<R: Rng>(

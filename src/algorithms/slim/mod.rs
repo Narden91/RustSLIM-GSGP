@@ -9,6 +9,6 @@ mod population;
 pub(crate) use block::accumulate_slice_in_place;
 pub use block::{aggregate_slim_semantics, one_tree_delta, two_trees_delta, SlimBlock};
 pub use config::SlimConfig;
-pub use engine::{slim, slim_with_observer, SlimGenerationSnapshot};
+pub use engine::{slim, slim_block_limit, slim_with_observer, SlimGenerationSnapshot};
 pub use individual::SlimIndividual;
 pub use population::SlimPopulation;

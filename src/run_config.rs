@@ -1172,7 +1172,7 @@ pub struct OutputConfig {
     /// Override whether compact (non-indented) JSON is used for large artifacts (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_json: Option<bool>,
-    /// Allocate `<method>/<dataset>/run_001` and subsequent numbers under the output root.
+    /// Allocate `<dataset>/<method>/[<variant>/]run_001_<split_seed>` folders under the output root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbered_runs: Option<bool>,
     /// Override whether run directories are sharded as `runs/{dataset}/{run_id}/` (default: `true`).

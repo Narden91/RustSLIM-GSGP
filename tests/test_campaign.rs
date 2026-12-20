@@ -709,29 +709,45 @@ fn numbered_sweep_crosses_seeds_and_resumes_by_identity() {
     let csv = fs::read_to_string(report.results_csv_path.unwrap()).unwrap();
     assert!(csv.lines().next().unwrap().ends_with(",artifact_dir"));
     for (i, spec) in runs.iter().enumerate() {
-        let path = format!("slim/reg_header/run_{:03}", i + 1);
+        let split_seed = 42 + (i / 10) as u64;
+        let path = format!("reg_header/slim/plus_sig2/run_{:03}_{split_seed}", i + 1);
         assert!(csv.lines().nth(i + 1).unwrap().ends_with(&path));
         let folder = tmp.path().join(&path);
         assert!(folder.join("model.json").is_file());
         let result: RunResult =
             serde_json::from_slice(&fs::read(folder.join("result.json")).unwrap()).unwrap();
-        assert_eq!(result.key.split_seed, 42 + (i / 10) as u64);
+        assert_eq!(result.key.split_seed, split_seed);
         assert_eq!(result.key.model_seed, 1 + (i % 10) as u64);
         assert_eq!(result.run_id, spec.run_id);
     }
     cfg.experiments[0].model_seeds.reverse();
     cfg.experiments[0].model_seeds.push(1);
     assert_eq!(run_campaign(&cfg).unwrap().skipped_existing, 20);
-    assert!(!tmp.path().join("slim/reg_header/run_021").exists());
-    // Expand the grid before a missing run so the new seed cannot take its number.
-    fs::remove_dir_all(tmp.path().join("slim/reg_header/run_020")).unwrap();
+    assert!(!tmp
+        .path()
+        .join("reg_header/slim/plus_sig2/run_021_42")
+        .exists());
+    assert!(!tmp
+        .path()
+        .join("reg_header/slim/plus_sig2/run_021_43")
+        .exists());
+    // Expand the grid before a missing run so a new run with another seed cannot take its number.
+    fs::remove_dir_all(tmp.path().join("reg_header/slim/plus_sig2/run_020_43")).unwrap();
     cfg.experiments[0].model_seeds.insert(0, 11);
     let expanded = run_campaign(&cfg).unwrap();
     assert_eq!(expanded.completed, 22);
     assert_eq!(expanded.skipped_existing, 19);
     assert!(tmp
         .path()
-        .join("slim/reg_header/run_022/result.json")
+        .join("reg_header/slim/plus_sig2/run_020_43/result.json")
+        .is_file());
+    assert!(tmp
+        .path()
+        .join("reg_header/slim/plus_sig2/run_021_42/result.json")
+        .is_file());
+    assert!(tmp
+        .path()
+        .join("reg_header/slim/plus_sig2/run_022_43/result.json")
         .is_file());
 }
 
@@ -740,7 +756,7 @@ fn numbered_single_runs_preserve_existing_folders_and_separate_methods() {
     let tmp = TempDir::new("numbered_single");
     let data = tmp.path().join("data");
     write_synthetic_regression_datasets(&data);
-    let cfg = build_regression_campaign(
+    let mut cfg = build_regression_campaign(
         &data,
         tmp.path(),
         ExecutionMode::Threads,
@@ -749,11 +765,14 @@ fn numbered_single_runs_preserve_existing_folders_and_separate_methods() {
             ..OutputConfig::default()
         },
     );
+    cfg.experiments[0].slim_variants = vec![SlimVersion::PlusSig2, SlimVersion::MulSig2];
     let (runs, _) = cfg.expand_runs().unwrap();
-    let run = |method| {
+    let run = |method, variant| {
         let spec = runs
             .iter()
-            .find(|r| r.key.method == method && r.key.dataset == "reg_header")
+            .find(|r| {
+                r.key.method == method && r.key.variant == variant && r.key.dataset == "reg_header"
+            })
             .unwrap();
         let json = serde_json::to_string(&spec.config).unwrap();
         let ConfigRunOutput::Single(result) = run_from_config_str(&json).unwrap() else {
@@ -761,11 +780,22 @@ fn numbered_single_runs_preserve_existing_folders_and_separate_methods() {
         };
         result.artifact_dir.unwrap()
     };
-    fs::create_dir_all(tmp.path().join("slim/reg_header/run_009")).unwrap();
-    assert_eq!(run(MethodKind::Slim), "slim/reg_header/run_010");
-    assert_eq!(run(MethodKind::Slim), "slim/reg_header/run_011");
-    assert_eq!(run(MethodKind::Gsgp), "gsgp/reg_header/run_001");
-    let index = fs::read_to_string(tmp.path().join("slim/reg_header/index.csv")).unwrap();
+    fs::create_dir_all(tmp.path().join("reg_header/slim/plus_sig2/run_009_99")).unwrap();
+    assert_eq!(
+        run(MethodKind::Slim, Some(SlimVersion::PlusSig2)),
+        "reg_header/slim/plus_sig2/run_010_42"
+    );
+    assert_eq!(
+        run(MethodKind::Slim, Some(SlimVersion::PlusSig2)),
+        "reg_header/slim/plus_sig2/run_011_42"
+    );
+    assert_eq!(
+        run(MethodKind::Slim, Some(SlimVersion::MulSig2)),
+        "reg_header/slim/mul_sig2/run_001_42"
+    );
+    assert_eq!(run(MethodKind::Gsgp, None), "reg_header/gsgp/run_001_42");
+    assert_eq!(run(MethodKind::Gp, None), "reg_header/gp/run_001_42");
+    let index = fs::read_to_string(tmp.path().join("reg_header/slim/plus_sig2/index.csv")).unwrap();
     assert_eq!(index.lines().count(), 3);
 }
 

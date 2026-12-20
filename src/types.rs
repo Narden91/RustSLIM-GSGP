@@ -818,6 +818,19 @@ impl SlimVersion {
         }
     }
 
+    /// Returns a lowercase, Windows- and shell-safe directory slug (for example, `"plus_sig2"`).
+    #[must_use]
+    pub const fn dir_slug(self) -> &'static str {
+        match self {
+            Self::PlusSig2 => "plus_sig2",
+            Self::MulSig2 => "mul_sig2",
+            Self::PlusSig1 => "plus_sig1",
+            Self::MulSig1 => "mul_sig1",
+            Self::PlusAbs => "plus_abs",
+            Self::MulAbs => "mul_abs",
+        }
+    }
+
     /// Returns the block aggregation operator used by this variant.
     #[must_use]
     pub const fn operator(self) -> SlimOperator {

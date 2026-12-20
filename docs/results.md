@@ -6,24 +6,24 @@ The [README comparison](../README.md#how-inflation-affects-error-and-model-size)
 
 ## Per-run files
 
-The supplied configs set `output_dir` to `./results` and `output.numbered_runs` to `true`. Each algorithm and dataset pair has its own sequence. All SLIM variants share the `slim` folder.
+The supplied configs set `output_dir` to `./results` and `output.numbered_runs` to `true`. Runs are grouped by dataset, method, and (for SLIM) filesystem-safe variant slug (`plus_abs`, `plus_sig1`, `plus_sig2`, `mul_abs`, `mul_sig1`, `mul_sig2`). Each leaf folder has its own sequence of `run_<NNN>_<split_seed>` directories.
 
 ```text
 results/
-  slim/
-    concrete_strength/
-      index.csv
-      run_001/
-        result.json
-        per_gen.csv
-        model.json
-      run_002/
-        result.json
-        per_gen.csv
-        model.json
-  gp/
-    concrete_strength/
-      run_001/
+  concrete_strength/
+    slim/
+      plus_sig2/
+        index.csv
+        run_001_42/
+          result.json
+          per_gen.csv
+          model.json
+        run_002_42/
+          result.json
+          per_gen.csv
+          model.json
+    gp/
+      run_001_42/
         result.json
         per_gen.csv
   campaigns/
@@ -36,7 +36,7 @@ results/
   splits/
 ```
 
-For standalone runs, open `index.csv` in the dataset folder. It lists each standalone fit, its seeds, test score and folder. For sweeps, open `campaigns/<campaign_name>/results.csv`. Its `artifact_dir` paths start at `output_dir`. Both modes share the folder sequence. The output settings control which files appear.
+For standalone runs, open `index.csv` in the method or variant folder. It lists each standalone fit, its seeds, test score and folder. For sweeps, open `campaigns/<campaign_name>/results.csv`. Its `artifact_dir` paths start at `output_dir`. Both modes share the folder sequence. The output settings control which files appear.
 
 | File | Contents |
 | --- | --- |
@@ -70,10 +70,10 @@ On resume, the runner checks the generation sequence against the requested strid
 
 ## Plot the final SLIM tree
 
-Run the [plot script](../scripts/plot_tree.py) from the repository root with Python 3.9 or later. Replace `run_001` with the folder you want to inspect.
+Run the [plot script](../scripts/plot_tree.py) from the repository root with Python 3.9 or later. Replace `run_001_42` with the folder you want to inspect.
 
 ```sh
-python scripts/plot_tree.py "results/slim/concrete_strength/run_001"
+python scripts/plot_tree.py "results/concrete_strength/slim/plus_sig2/run_001_42"
 ```
 
 Open `tree.svg` beside `model.json` in a browser. Zoom in to inspect each branch. Hover over a constant or mutation step to see its full value. The script also accepts a path to `model.json` or `result.json`. Use `-o figure.svg` to choose another output file.

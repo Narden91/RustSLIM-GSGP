@@ -4,13 +4,13 @@ use super::{
     push_csv_f64, ManifestRow, RunResult, SummaryMetricsRow, SummaryTaskMetrics, TaskMetrics,
 };
 use crate::fs_io::push_csv_escaped;
-use crate::run_config::{ResolvedOutputConfig, RunKey, TaskKind};
+use crate::run_config::{MethodKind, ResolvedOutputConfig, RunKey, TaskKind};
 use crate::types::{Result, SlimError, SlimVersion};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const RESULT: &str = "result.json";
 pub(super) const MODEL: &str = "model.json";
@@ -94,16 +94,62 @@ pub(super) fn relative_run_artifact_dir(
     }
 }
 
-// Reserve folders before dispatch so worker completion order cannot change numbering.
-#[derive(Default)]
-pub(super) struct RunFolders<'a> {
-    last: HashMap<String, u64>,
-    recorded: HashSet<&'a str>,
+fn numbered_parent_rel(key: &RunKey) -> String {
+    match (key.method, key.variant) {
+        (MethodKind::Slim, Some(variant)) => {
+            format!("{}/slim/{}", key.dataset, variant.dir_slug())
+        }
+        _ => format!("{}/{}", key.dataset, key.method.as_str()),
+    }
 }
 
-impl<'a> RunFolders<'a> {
-    pub(super) fn remember(&mut self, paths: impl Iterator<Item = &'a str>) {
-        self.recorded.extend(paths.filter(|p| !p.is_empty()));
+fn numbered_parent_path(root: &Path, key: &RunKey) -> PathBuf {
+    let base = root.join(&key.dataset).join(key.method.as_str());
+    match (key.method, key.variant) {
+        (MethodKind::Slim, Some(variant)) => base.join(variant.dir_slug()),
+        _ => base,
+    }
+}
+
+/// Parses `run_<num>_<seed>` or legacy `run_<num>` into `(num, Option<seed>)`.
+fn parse_run_folder_name(name: &str) -> Option<(u64, Option<u64>)> {
+    let rest = name.strip_prefix("run_")?;
+    if let Some((num_str, seed_str)) = rest.split_once('_') {
+        if num_str.is_empty()
+            || seed_str.is_empty()
+            || !num_str.bytes().all(|c| c.is_ascii_digit())
+            || !seed_str.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((num_str.parse().ok()?, Some(seed_str.parse().ok()?)))
+    } else {
+        if rest.is_empty() || !rest.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((rest.parse().ok()?, None))
+    }
+}
+
+// Reserve folders before dispatch so worker completion order cannot change numbering.
+#[derive(Default)]
+pub(super) struct RunFolders {
+    last: HashMap<String, u64>,
+    recorded: HashMap<String, HashSet<u64>>,
+}
+
+impl RunFolders {
+    pub(super) fn remember<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
+        for path in paths {
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if let Some((num, _)) = parse_run_folder_name(name) {
+                    self.recorded
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .insert(num);
+                }
+            }
+        }
     }
 
     pub(super) fn reserve(
@@ -112,10 +158,14 @@ impl<'a> RunFolders<'a> {
         key: &RunKey,
         prior: Option<&str>,
     ) -> Result<String> {
-        let prefix = format!("{}/{}/run_", key.method.as_str(), key.dataset);
+        let parent_rel = numbered_parent_rel(key);
+        let prefix = format!("{parent_rel}/");
         if let Some(path) = prior.filter(|p| !p.is_empty()) {
-            let suffix = path.strip_prefix(&prefix).unwrap_or_default();
-            if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) {
+            let valid = path
+                .strip_prefix(&prefix)
+                .and_then(parse_run_folder_name)
+                .is_some_and(|(_, seed)| seed == Some(key.split_seed));
+            if !valid {
                 return Err(SlimError::InvalidConfig(format!(
                     "invalid numbered run path '{path}'"
                 )));
@@ -123,24 +173,25 @@ impl<'a> RunFolders<'a> {
             return Ok(path.to_owned());
         }
 
-        let last = match self.last.entry(prefix.clone()) {
+        let parent = numbered_parent_path(root, key);
+        let last = match self.last.entry(parent_rel.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let parent = root.join(key.method.as_str()).join(&key.dataset);
                 fs::create_dir_all(&parent)?;
                 entry.insert(last_run_number(&parent)?)
             }
         };
+        let recorded_nums = self.recorded.get(&parent_rel);
         loop {
             *last = last
                 .checked_add(1)
                 .ok_or_else(|| SlimError::InvalidConfig("run number overflow".into()))?;
-            let relative = format!("{prefix}{last:03}");
-            if self.recorded.contains(relative.as_str()) {
+            if recorded_nums.is_some_and(|nums| nums.contains(last)) {
                 continue;
             }
-            match fs::create_dir(root.join(&relative)) {
-                Ok(()) => return Ok(relative),
+            let folder_name = format!("run_{last:03}_{}", key.split_seed);
+            match fs::create_dir(parent.join(&folder_name)) {
+                Ok(()) => return Ok(format!("{parent_rel}/{folder_name}")),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -152,11 +203,7 @@ fn last_run_number(parent: &Path) -> Result<u64> {
     let mut max = 0;
     for child in fs::read_dir(parent)? {
         let name = child?.file_name();
-        if let Some(n) = name
-            .to_string_lossy()
-            .strip_prefix("run_")
-            .and_then(|s| s.parse::<u64>().ok())
-        {
+        if let Some((n, _)) = parse_run_folder_name(&name.to_string_lossy()) {
             max = max.max(n);
         }
     }

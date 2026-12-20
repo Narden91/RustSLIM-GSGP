@@ -1,6 +1,5 @@
-# Rust build artifacts and library lockfile
+# Keep the resolved dependencies for the release examples.
 /target/
-Cargo.lock
 
 # Local tooling and generated outputs
 /development/

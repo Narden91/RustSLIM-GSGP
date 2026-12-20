@@ -4,6 +4,8 @@ Fit symbolic models for regression and binary classification with `slim_gsgp`. T
 
 [Install](docs/installation.md) · [Rust API](docs/rust.md) · [Command line](docs/cli.md) · [Example figures](docs/figures/captions.md) · [MIT license](LICENSE)
 
+See [release reproduction and performance](docs/reproduction.md) and [dataset redistribution terms](docs/redistribution.md).
+
 ## Fit a model in Rust
 
 Use Rust 1.80 or later. For a project beside this checkout, add the crate from your application directory.

@@ -1,0 +1,89 @@
+{
+  "classification": "COUPLED (irreducible blocks)",
+  "pairing": {
+    "FR1": "DP1",
+    "FR2": "DP2",
+    "FR3": "DP3",
+    "FR4": "DP4",
+    "FR5": "DP5",
+    "FR6": "DP6"
+  },
+  "pairing_changed": {},
+  "unmatched_frs": [],
+  "unmatched_dps": [],
+  "fr_order": [
+    "FR1",
+    "FR2",
+    "FR3",
+    "FR6",
+    "FR4",
+    "FR5"
+  ],
+  "dp_order": [
+    "DP1",
+    "DP2",
+    "DP3",
+    "DP6",
+    "DP4",
+    "DP5"
+  ],
+  "coupled_blocks": [
+    [
+      "FR6",
+      "FR4",
+      "FR5"
+    ]
+  ],
+  "feedback_edges": [
+    {
+      "fr": "FR6",
+      "dp": "DP4",
+      "weight": 2.0,
+      "kind": "call",
+      "evidence": "run_campaign_filtered resolves the run directory before it reads output::RESULT"
+    },
+    {
+      "fr": "FR6",
+      "dp": "DP5",
+      "weight": 3.0,
+      "kind": "schema",
+      "evidence": "ResolvedOutputConfig::has_companion_files checks the shared export filenames and run_campaign_filtered reads result.json"
+    }
+  ],
+  "metrics": {
+    "n_frs": 6,
+    "n_dps": 6,
+    "off_diagonal_entries": 13,
+    "off_diagonal_density": 0.433,
+    "frs_in_coupled_blocks": 3,
+    "largest_block": 3,
+    "feedback_edge_count": 2,
+    "feedback_weight": 5.0
+  },
+  "impact": {
+    "DP1": {
+      "direct": 6,
+      "transitive": 6
+    },
+    "DP2": {
+      "direct": 3,
+      "transitive": 5
+    },
+    "DP3": {
+      "direct": 2,
+      "transitive": 4
+    },
+    "DP4": {
+      "direct": 3,
+      "transitive": 3
+    },
+    "DP5": {
+      "direct": 2,
+      "transitive": 3
+    },
+    "DP6": {
+      "direct": 3,
+      "transitive": 3
+    }
+  }
+}

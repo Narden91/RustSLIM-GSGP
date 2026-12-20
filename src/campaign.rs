@@ -25,12 +25,13 @@ use crate::classification::{
     BinaryMetrics, ClassificationDiagnostics, MinorityEncoding, RegressionMetrics,
     RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler, StratifiedSplit,
 };
-use crate::datasets::{load_delimited_file, DelimitedOptions, Delimiter};
+use crate::datasets::{load_delimited_file, load_delimited_str, DelimitedOptions, Delimiter};
 use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
 use crate::fs_io::{ensure_parent_dir, load_json, save_json_atomic, write_atomic};
 use crate::run_config::{
     CampaignConfig, CampaignExpansionSummary, ConfigDocument, ExecutionMode, ImbalanceTreatment,
-    MethodKind, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy, TaskKind,
+    MethodKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy,
+    TaskKind,
 };
 use crate::types::{Dataset, Matrix, Result, SlimError};
 use output::{append_single_index, format_results_csv, relative_run_artifact_dir, RunFolders};
@@ -422,6 +423,12 @@ impl SummaryMetricsRow {
 /// Complete atomic run summary optionally persisted as `result.json` inside the run directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunResult {
+    /// SHA-256 of the input bytes, independent of the dataset path.
+    #[serde(default)]
+    pub dataset_sha256: String,
+    /// Export settings used for this attempt.
+    #[serde(default)]
+    pub output_spec: Option<ResolvedOutputConfig>,
     /// Result schema version (always [`CAMPAIGN_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Stable filesystem-safe run identifier.
@@ -508,6 +515,12 @@ pub struct AttemptRecord {
 /// One unique run entry inside [`CampaignManifest::rows`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManifestRow {
+    /// SHA-256 of the input bytes used by the recorded attempt.
+    #[serde(default)]
+    pub dataset_sha256: String,
+    /// Export settings for runs without a result file.
+    #[serde(default)]
+    pub output_spec: Option<ResolvedOutputConfig>,
     /// Stable filesystem-safe run identifier.
     pub run_id: String,
     /// 64-character SHA-256 hex digest of the canonical 12-field [`RunKey`].
@@ -930,7 +943,7 @@ pub fn load_encoded_dataset(path: &Path) -> Result<(Dataset, MinorityEncoding)> 
 /// workers.
 #[derive(Debug, Default)]
 pub struct DatasetCache {
-    entries: HashMap<PathBuf, Arc<Dataset>>,
+    entries: HashMap<PathBuf, (Arc<Dataset>, String)>,
 }
 
 impl DatasetCache {
@@ -960,11 +973,19 @@ impl DatasetCache {
     ///
     /// Propagates any error from [`load_dataset`].
     pub fn get_or_load(&mut self, path: &Path) -> Result<Arc<Dataset>> {
+        Ok(self.load_with_digest(path)?.0)
+    }
+
+    fn load_with_digest(&mut self, path: &Path) -> Result<(Arc<Dataset>, String)> {
         if let Some(entry) = self.entries.get(path) {
-            return Ok(Arc::clone(entry));
+            return Ok(entry.clone());
         }
-        let loaded = Arc::new(load_dataset(path)?);
-        self.entries.insert(path.to_path_buf(), Arc::clone(&loaded));
+        let content = fs::read_to_string(path)?;
+        let loaded = (
+            Arc::new(load_delimited_str(&content, table_options(path)?)?),
+            crate::classification::sha256_hex(content.as_bytes()),
+        );
+        self.entries.insert(path.to_path_buf(), loaded.clone());
         Ok(loaded)
     }
 }
@@ -1670,9 +1691,9 @@ fn execute_single_run_inner(
         .unwrap_or_else(|| effective_config.output_dir.join("splits"));
     // Stage 1: Load raw dataset (via persistent cache if provided), prepare targets, and load split.
     let t_load = Instant::now();
-    let raw_ds = match cache {
-        Some(ds_cache) => ds_cache.get_or_load(&dataset_path)?,
-        None => Arc::new(load_dataset(&dataset_path)?),
+    let (raw_ds, dataset_sha256) = match cache {
+        Some(ds_cache) => ds_cache.load_with_digest(&dataset_path)?,
+        None => DatasetCache::new().load_with_digest(&dataset_path)?,
     };
     let (prepared_y, minority_encoding) = prepare_targets(
         &raw_ds.y,
@@ -2053,6 +2074,8 @@ fn execute_single_run_inner(
     let total_secs = t_total.elapsed().as_secs_f64();
 
     let result = RunResult {
+        dataset_sha256,
+        output_spec: Some(resolved_output),
         schema_version: CAMPAIGN_SCHEMA_VERSION,
         run_id,
         artifact_dir: relative_dir,
@@ -3062,7 +3085,7 @@ fn run_threaded_slot(
             .config
             .resolve_dataset_path(Some(&state.config.data_dir))
             .and_then(|ds_path| {
-                let shared_arc = lock_unpoisoned(shared_cache).get_or_load(&ds_path)?;
+                let shared_arc = lock_unpoisoned(shared_cache).load_with_digest(&ds_path)?;
                 local_cache.entries.insert(ds_path, shared_arc);
                 Ok(())
             });
@@ -3226,6 +3249,7 @@ pub fn run_campaign_filtered(
     // Pre-prepare all unique (dataset, split_seed, strategy) files sequentially so parallel
     // workers never race on split creation and split hashes are known upfront for manifest.json.
     let mut prep_cache = DatasetCache::new();
+    let mut dataset_hashes = HashMap::new();
     let mut splits_by_key: HashMap<(String, u64, SplitStrategy), StratifiedSplit> = HashMap::new();
     for spec in &specs {
         let strategy = spec.config.effective_split_strategy();
@@ -3234,7 +3258,8 @@ pub fn run_campaign_filtered(
             continue;
         }
         let csv_path = spec.config.resolve_dataset_path(Some(&config.data_dir))?;
-        let raw_ds = prep_cache.get_or_load(&csv_path)?;
+        let (raw_ds, digest) = prep_cache.load_with_digest(&csv_path)?;
+        dataset_hashes.insert(spec.key.dataset.clone(), digest);
         let (prepared_y, _) = prepare_targets(
             &raw_ds.y,
             spec.config.task,
@@ -3378,6 +3403,9 @@ pub fn run_campaign_filtered(
         let result_path = abs_artifact_dir.join(output::RESULT);
         let prev_attempt = max_attempt_by_run.get(&spec.run_id).copied().unwrap_or(0);
         let expected_exec_hash = spec.config.execution_params_hash()?;
+        let mut dataset_sha256 = dataset_hashes[&spec.key.dataset].clone();
+        let mut output_spec = Some(resolved_output);
+        let mut recorded_key = spec.key.clone();
 
         let mut initial_status = AttemptStatus::Submitted;
         let mut latest_attempt = prev_attempt;
@@ -3400,13 +3428,23 @@ pub fn run_campaign_filtered(
                 match load_json::<RunResult>(&result_path) {
                     Ok(existing) => {
                         let high_attempt = prev_attempt.max(existing.attempt);
-                        if existing.task != spec.config.task
+                        if existing.run_id != spec.run_id
+                            || existing.key != spec.key
+                            || existing.dataset_sha256 != dataset_sha256
+                            || existing.task != spec.config.task
                             || existing.config_hash != spec.config_hash
                             || existing.split_hash != split_hash
                             || existing.execution_params_hash != expected_exec_hash
                         {
                             queue_run = false;
                             initial_status = AttemptStatus::ConfigurationMismatch;
+                            output_spec = existing.output_spec;
+                            // Keep the recorded identity even if a later resume omits result.json.
+                            recorded_key.clone_from(&existing.key);
+                            let expected_digest = std::mem::replace(
+                                &mut dataset_sha256,
+                                existing.dataset_sha256.clone(),
+                            );
                             row_on_disk = Some((
                                 existing.config_hash.clone(),
                                 existing.execution_params_hash.clone(),
@@ -3421,10 +3459,11 @@ pub fn run_campaign_filtered(
                                 &record_ctx,
                                 high_attempt.saturating_add(1),
                                 format!(
-                                    "existing result.json mismatch: task (disk={}, expected={}), \
+                                    "existing result.json mismatch: run_id/key match={}, dataset (disk={dataset_sha256}, expected={expected_digest}), task (disk={}, expected={}), \
                                      config_hash (disk={}, expected={}), \
                                      split_hash (disk={}, expected={}), \
                                      execution_params_hash (disk={}, expected={})",
+                                    existing.run_id == spec.run_id && existing.key == spec.key,
                                     existing.task,
                                     spec.config.task,
                                     existing.config_hash,
@@ -3436,6 +3475,7 @@ pub fn run_campaign_filtered(
                                 ),
                             );
                         } else if existing.status == AttemptStatus::Completed
+                            && existing.output_spec == output_spec
                             && existing.validation.valid
                             && resolved_output.has_companion_files(
                                 &abs_artifact_dir,
@@ -3462,6 +3502,9 @@ pub fn run_campaign_filtered(
                         queue_run = false;
                         initial_status = AttemptStatus::ConfigurationMismatch;
                         if let Some(prior) = prior_manifest_by_run.get(&spec.run_id) {
+                            dataset_sha256.clone_from(&prior.dataset_sha256);
+                            recorded_key.clone_from(&prior.key);
+                            output_spec = prior.output_spec;
                             row_on_disk = Some((
                                 prior.config_hash.clone(),
                                 prior.execution_params_hash.clone(),
@@ -3480,12 +3523,18 @@ pub fn run_campaign_filtered(
                 }
             } else if let Some(prior) = prior_manifest_by_run.get(&spec.run_id) {
                 let high_attempt = prev_attempt.max(prior.latest_attempt);
-                if prior.config_hash != spec.config_hash
+                if prior.key != spec.key
+                    || prior.dataset_sha256 != dataset_sha256
+                    || prior.config_hash != spec.config_hash
                     || prior.split_hash != split_hash
                     || prior.execution_params_hash != expected_exec_hash
                 {
                     queue_run = false;
                     initial_status = AttemptStatus::ConfigurationMismatch;
+                    output_spec = prior.output_spec;
+                    recorded_key.clone_from(&prior.key);
+                    let expected_digest =
+                        std::mem::replace(&mut dataset_sha256, prior.dataset_sha256.clone());
                     row_on_disk = Some((
                         prior.config_hash.clone(),
                         prior.execution_params_hash.clone(),
@@ -3498,8 +3547,9 @@ pub fn run_campaign_filtered(
                         &record_ctx,
                         high_attempt.saturating_add(1),
                         format!(
-                            "existing manifest row mismatch: config_hash (disk={}, expected={}), \
+                            "existing manifest row mismatch: key match={}, dataset (disk={dataset_sha256}, expected={expected_digest}), config_hash (disk={}, expected={}), \
                              split_hash (disk={}, expected={}), execution_params_hash (disk={}, expected={})",
+                            prior.key == spec.key,
                             prior.config_hash,
                             spec.config_hash,
                             prior.split_hash,
@@ -3509,6 +3559,7 @@ pub fn run_campaign_filtered(
                         ),
                     );
                 } else if !resolved_output.save_result_json
+                    && prior.output_spec == output_spec
                     && (prior.status == AttemptStatus::Completed
                         || (prior.status == AttemptStatus::ConfigurationMismatch
                             && prior.summary.is_some()))
@@ -3538,12 +3589,14 @@ pub fn run_campaign_filtered(
         let (config_hash, execution_params_hash, split_hash) = row_on_disk
             .unwrap_or_else(|| (spec.config_hash.clone(), expected_exec_hash, split_hash));
         manifest_rows.push(ManifestRow {
+            dataset_sha256,
+            output_spec,
             run_id: spec.run_id.clone(),
             config_hash,
             execution_params_hash,
             split_hash,
             experiments: spec.experiments.clone(),
-            key: spec.key.clone(),
+            key: recorded_key,
             status: initial_status,
             latest_attempt,
             artifact_dir: rel_artifact_dir.clone(),
@@ -3985,6 +4038,8 @@ mod tests {
                 config_hash: "a".repeat(64),
                 execution_params_hash: "b".repeat(64),
                 split_hash: "c".repeat(64),
+                dataset_sha256: String::new(),
+                output_spec: None,
                 experiments: vec!["e1".into(), "e2".into()],
                 key: reg_key.clone(),
                 status: AttemptStatus::Completed,
@@ -4008,6 +4063,8 @@ mod tests {
                 config_hash: "a".repeat(64),
                 execution_params_hash: "b".repeat(64),
                 split_hash: "c".repeat(64),
+                dataset_sha256: String::new(),
+                output_spec: None,
                 experiments: vec!["e1".into()],
                 key: reg_key,
                 status: AttemptStatus::Failed,
@@ -4044,6 +4101,8 @@ mod tests {
                 config_hash: "a".repeat(64),
                 execution_params_hash: "b".repeat(64),
                 split_hash: "c".repeat(64),
+                dataset_sha256: String::new(),
+                output_spec: None,
                 experiments: vec!["e1".into()],
                 key: cls_key.clone(),
                 status: AttemptStatus::Completed,
@@ -4074,6 +4133,8 @@ mod tests {
                 config_hash: "a".repeat(64),
                 execution_params_hash: "b".repeat(64),
                 split_hash: "c".repeat(64),
+                dataset_sha256: String::new(),
+                output_spec: None,
                 experiments: vec!["e1".into()],
                 key: cls_key,
                 status: AttemptStatus::Timeout,

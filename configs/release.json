@@ -1,0 +1,39 @@
+{
+  "python": "3.12.12",
+  "rust": "1.94.1",
+  "concrete_seed": 74,
+  "split_seed": 0,
+  "heating_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "study_sha256": {
+    "manifest.json": "598d7cf5a34a8ee56f944b35533bbe267fefaa214bc064bc6bea895addc708b5",
+    "metrics/heating_convergence.csv": "773aabe729bc73bb86be5fd88e674cf1c2dd52faed6c48c3b29a20517a786a7b",
+    "metrics/heating_genotype_stn_runs.csv": "e5d04a5f8d4d7f0e5c2e20584a4e1a6cb3ddd9af32714f47f095264f18e37e6f",
+    "metrics/heating_summary.csv": "4a7ee4082272fbaf4d6fe686a2e9cff5cbfba23515ff21aa7a7455c31b74da9c",
+    "metrics/heating_summary.json": "afb074a74b32701324a6dc7e6f1e52a5b5c9653a6ba36a4cd7096b6ba23a7250",
+    "models/concrete_slim.json": "36213ae072814109589e0ed3ba5c7568de242e6c4f9dd5b2e2e4abf06818b0a3",
+    "models/concrete_slim_explain_test.json": "5e10aa32a2d5a6a02ea96d56dc7753fba19267af24134476531b9707db75c7cc",
+    "models/concrete_slim_explain_train.json": "317874bde8b95921e49b33cbafb7a87ca5d2ed82748c5e7ff077fe4d07ef2278",
+    "models/concrete_slim_tree.dot": "3c6bc886178253e6fcc7e6b5321b61a66490d0f524f009510d9fac09eeac9a50",
+    "models/concrete_slim_tree.txt": "b775e7bb39f7691d8296fa58bc28f05694c84e9d051880d55aa4af60d760bc3d",
+    "stn/heating_genotype_stn.dot": "3e919c67a06593c8189a1d35895cdd03436544eeed8f5667718044382d87b589",
+    "stn/heating_genotype_stn.json": "100cd14d57db2da1812363a7f08402a437a6c47853d09c851d92519d06dbc7ba",
+    "indices.json": "34d9112f8fdbcd6625b644b5ac78b6a3dbf34fed58db40143ec2d1d200448a59"
+  },
+  "performance": "configs/performance.json"
+}

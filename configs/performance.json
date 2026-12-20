@@ -1,0 +1,14 @@
+{
+  "reference": "266e580d4900aa6198ad8a1d530187e97598eb8a",
+  "seeds": [1, 2, 3],
+  "repeats": 3,
+  "order_seed": 7401,
+  "indices_sha256": "f767173657aaa699d0bbbbc54c2e0ef73c38adbf0a7c9d7ba85fd14092ffc008",
+  "threads": [1, 4],
+  "crossover": [0.0, 0.25, 0.5, 0.75, 1.0],
+  "cases": {
+    "Gp": {"pop_size": 100, "n_iter": 100, "init_depth": 6, "max_depth": 17, "p_xo": 0.8},
+    "Gsgp": {"pop_size": 100, "n_iter": 100, "init_depth": 8, "reconstruct": true},
+    "Slim": {"pop_size": 100, "n_iter": 100, "init_depth": 6, "max_depth": 15, "version": "PlusSig2", "p_inflate": 0.2, "reconstruct": true}
+  }
+}

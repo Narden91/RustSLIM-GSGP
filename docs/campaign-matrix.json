@@ -1,0 +1,251 @@
+{
+  "project": "slim_gsgp campaign execution",
+  "level": 1,
+  "constraints": [
+    "Rust 1.80",
+    "Preserve run IDs, seed order, serialized models and CSV columns"
+  ],
+  "frs": [
+    {
+      "id": "FR1",
+      "text": "Select distinct fits and seeds",
+      "source": "tests/test_run_config.rs: campaign_templates_minimal_grids_deduplication_and_conflict_detection"
+    },
+    {
+      "id": "FR2",
+      "text": "Reuse compatible train and test splits",
+      "source": "src/campaign.rs: prepare_or_load_split_supports_stratified_and_random_and_rejects_mismatch"
+    },
+    {
+      "id": "FR3",
+      "text": "Train and score a model",
+      "source": "tests/test_campaign.rs: multiprocess_and_threads_bit_exact_parity_regression_and_classification"
+    },
+    {
+      "id": "FR4",
+      "text": "Assign each fit a run directory",
+      "source": "tests/test_campaign.rs: numbered_single_runs_preserve_existing_folders_and_separate_methods"
+    },
+    {
+      "id": "FR5",
+      "text": "Save fitted models and report scores",
+      "source": "docs/results.md: Per-run files"
+    },
+    {
+      "id": "FR6",
+      "text": "Resume compatible completed runs",
+      "source": "tests/test_campaign.rs: resumability_mismatch_corrupt_result_and_stale_manifest_overlay"
+    }
+  ],
+  "dps": [
+    {
+      "id": "DP1",
+      "text": "RunKey and CampaignExpandState",
+      "paths": [
+        "src/run_config.rs"
+      ]
+    },
+    {
+      "id": "DP2",
+      "text": "Split preparation and validation",
+      "paths": [
+        "src/campaign.rs",
+        "src/classification.rs"
+      ]
+    },
+    {
+      "id": "DP3",
+      "text": "Solver dispatch and evaluation",
+      "paths": [
+        "src/algorithms/*",
+        "src/fitness.rs",
+        "src/campaign.rs"
+      ]
+    },
+    {
+      "id": "DP4",
+      "text": "RunFolders and relative paths",
+      "paths": [
+        "src/campaign/output.rs"
+      ]
+    },
+    {
+      "id": "DP5",
+      "text": "Model and CSV writers",
+      "paths": [
+        "src/campaign.rs",
+        "src/fs_io.rs",
+        "src/campaign/output.rs"
+      ]
+    },
+    {
+      "id": "DP6",
+      "text": "Campaign coordinator, manifest and attempts",
+      "paths": [
+        "src/campaign.rs"
+      ]
+    }
+  ],
+  "pairing": {
+    "FR1": "DP1",
+    "FR2": "DP2",
+    "FR3": "DP3",
+    "FR4": "DP4",
+    "FR5": "DP5",
+    "FR6": "DP6"
+  },
+  "entries": [
+    {
+      "fr": "FR1",
+      "dp": "DP1",
+      "kind": "config",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "CampaignConfig::expand_runs and CampaignExpandState::register_cell build unique RunSpec values"
+    },
+    {
+      "fr": "FR2",
+      "dp": "DP1",
+      "kind": "config",
+      "strength": "medium",
+      "confidence": "high",
+      "evidence": "run_campaign_filtered passes RunSpec split_seed and effective_split_strategy to prepare_or_load_split"
+    },
+    {
+      "fr": "FR2",
+      "dp": "DP2",
+      "kind": "state",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "prepare_or_load_split calls verify_split_integrity before reusing saved indices"
+    },
+    {
+      "fr": "FR3",
+      "dp": "DP1",
+      "kind": "config",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "execute_single_run_inner selects the solver and resolves model_seed from the run key"
+    },
+    {
+      "fr": "FR3",
+      "dp": "DP2",
+      "kind": "call",
+      "strength": "medium",
+      "confidence": "high",
+      "evidence": "execute_single_run_inner prepares training and test rows from prepare_or_load_split"
+    },
+    {
+      "fr": "FR3",
+      "dp": "DP3",
+      "kind": "call",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "execute_single_run_inner dispatches by method and calls extract_elite_predictions"
+    },
+    {
+      "fr": "FR4",
+      "dp": "DP1",
+      "kind": "schema",
+      "strength": "medium",
+      "confidence": "high",
+      "evidence": "relative_run_artifact_dir uses run_id and RunFolders::reserve uses RunKey.method and dataset"
+    },
+    {
+      "fr": "FR4",
+      "dp": "DP4",
+      "kind": "state",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "RunFolders::reserve scans existing folders and reserves a number with create_dir"
+    },
+    {
+      "fr": "FR4",
+      "dp": "DP6",
+      "kind": "state",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "run_campaign_filtered calls RunFolders::remember with paths from manifest rows and attempt records"
+    },
+    {
+      "fr": "FR5",
+      "dp": "DP1",
+      "kind": "config",
+      "strength": "medium",
+      "confidence": "high",
+      "evidence": "execute_single_run_inner calls ResolvedOutputConfig::for_run to select model export"
+    },
+    {
+      "fr": "FR5",
+      "dp": "DP3",
+      "kind": "schema",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "save_and_verify_model matches TrainedElite variants and compares predictions in execute_single_run_inner"
+    },
+    {
+      "fr": "FR5",
+      "dp": "DP4",
+      "kind": "call",
+      "strength": "weak",
+      "confidence": "high",
+      "evidence": "execute_single_run_inner writes result.json under the selected artifact directory"
+    },
+    {
+      "fr": "FR5",
+      "dp": "DP5",
+      "kind": "call",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "save_and_verify_model serializes model.json and format_results_csv writes scores"
+    },
+    {
+      "fr": "FR5",
+      "dp": "DP6",
+      "kind": "schema",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "format_results_csv reads status and summary from ManifestRow"
+    },
+    {
+      "fr": "FR6",
+      "dp": "DP1",
+      "kind": "schema",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "run_campaign_filtered compares config_hash and execution_params_hash on resume"
+    },
+    {
+      "fr": "FR6",
+      "dp": "DP2",
+      "kind": "state",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "run_campaign_filtered checks split_hash from prepared split indices"
+    },
+    {
+      "fr": "FR6",
+      "dp": "DP4",
+      "kind": "call",
+      "strength": "medium",
+      "confidence": "high",
+      "evidence": "run_campaign_filtered resolves the run directory before it reads output::RESULT"
+    },
+    {
+      "fr": "FR6",
+      "dp": "DP5",
+      "kind": "schema",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "ResolvedOutputConfig::has_companion_files checks the shared export filenames and run_campaign_filtered reads result.json"
+    },
+    {
+      "fr": "FR6",
+      "dp": "DP6",
+      "kind": "state",
+      "strength": "strong",
+      "confidence": "high",
+      "evidence": "run_campaign_filtered merges attempts and manifest rows before it schedules retries"
+    }
+  ]
+}

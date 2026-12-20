@@ -11,7 +11,7 @@ mod app {
     use slim_gsgp::types::{
         FitnessKind, FitnessMetric, LogLevel, Matrix, Result, SlimError, SlimVersion,
     };
-    use slim_gsgp::utils::train_test_split;
+    use slim_gsgp::utils::{train_test_split, train_test_split_indices};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -36,6 +36,7 @@ mod app {
         seed: u64,
         show_help: bool,
         summary: bool,
+        indices: bool,
     }
 
     fn parse_args() -> Result<CliArgs> {
@@ -44,6 +45,7 @@ mod app {
             seed: SlimConfig::default().seed,
             show_help: false,
             summary: false,
+            indices: false,
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -63,6 +65,7 @@ mod app {
                     })?;
                 }
                 "--summary" => args.summary = true,
+                "--indices" => args.indices = true,
                 "-h" | "--help" => args.show_help = true,
                 other => {
                     return Err(SlimError::InvalidConfig(format!(
@@ -171,7 +174,7 @@ mod app {
         let args = parse_args()?;
         if args.show_help {
             println!(
-                "Usage: cargo run --release --example experiment -- [--out <DIR>] [--seed <U64>] [--summary]\n\
+                "Usage: cargo run --release --example experiment -- [--out <DIR>] [--seed <U64>] [--summary] [--indices]\n\
                  Defaults: --out results/slim_study --seed 74"
             );
             return Ok(());
@@ -328,6 +331,21 @@ mod app {
         );
 
         let manifest_path = exp.save_manifest(&manifest)?;
+        if args.indices {
+            let split = |n| -> Result<Value> {
+                let (train, test) = train_test_split_indices(n, 0.3, true, 0)?;
+                Ok(json!({"train": train, "test": test}))
+            };
+            let indices = json!({
+                "split_seed": 0,
+                "concrete_strength": split(concrete.n_samples())?,
+                "efficiency_heating": split(heating.n_samples())?
+            });
+            std::fs::write(
+                args.out_dir.join("indices.json"),
+                serde_json::to_vec(&indices)?,
+            )?;
+        }
         println!("=== Study 2: EfficiencyHeating Genotype STN ===");
         println!(
             "Runs: {} | Nodes: {} | Edges: {} | Shared: {} | Best train RMSE: {:.2} (mean baseline test RMSE: {:.2})",

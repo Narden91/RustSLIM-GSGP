@@ -694,6 +694,7 @@ fn numbered_sweep_crosses_seeds_and_resumes_by_identity() {
         OutputConfig {
             numbered_runs: Some(true),
             save_model: Some(true),
+            save_predictions: Some(true),
             ..OutputConfig::default()
         },
     );
@@ -732,11 +733,23 @@ fn numbered_sweep_crosses_seeds_and_resumes_by_identity() {
         .join("reg_header/slim/plus_sig2/run_021_43")
         .exists());
     // Expand the grid before a missing run so a new run with another seed cannot take its number.
-    fs::remove_dir_all(tmp.path().join("reg_header/slim/plus_sig2/run_020_43")).unwrap();
+    let restored = tmp.path().join("reg_header/slim/plus_sig2/run_020_43");
+    let snapshot = || {
+        let run: RunResult =
+            serde_json::from_slice(&fs::read(restored.join("result.json")).unwrap()).unwrap();
+        (
+            run.run_id,
+            run.metrics,
+            fs::read(restored.join("predictions.csv")).unwrap(),
+        )
+    };
+    let original = snapshot();
+    fs::remove_dir_all(&restored).unwrap();
     cfg.experiments[0].model_seeds.insert(0, 11);
     let expanded = run_campaign(&cfg).unwrap();
     assert_eq!(expanded.completed, 22);
     assert_eq!(expanded.skipped_existing, 19);
+    assert_eq!(snapshot(), original);
     assert!(tmp
         .path()
         .join("reg_header/slim/plus_sig2/run_020_43/result.json")
@@ -749,6 +762,20 @@ fn numbered_sweep_crosses_seeds_and_resumes_by_identity() {
         .path()
         .join("reg_header/slim/plus_sig2/run_022_43/result.json")
         .is_file());
+    let path = data.join("reg_header.csv");
+    let bytes = fs::read_to_string(&path).unwrap();
+    fs::write(&path, bytes.replacen("0.000000,", "9.000000,", 1)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(run_campaign(&cfg).unwrap().configuration_mismatch, 22);
+    }
+    fs::write(path, bytes).unwrap();
+    assert_eq!(run_campaign(&cfg).unwrap().skipped_existing, 22);
+    cfg.output.predictions_precision = Some(3);
+    assert_eq!(run_campaign(&cfg).unwrap().skipped_existing, 0);
+    let (id, metrics, csv) = snapshot();
+    assert_eq!((id, metrics), (original.0, original.1));
+    assert_ne!(csv, original.2);
+    assert_eq!(run_campaign(&cfg).unwrap().skipped_existing, 22);
 }
 
 #[test]
@@ -882,6 +909,18 @@ fn output_profiles_minimal_standard_full_strided_and_flat_sharding() {
         run_campaign_with_options(&cfg_min_changed, &opts).expect("minimal mismatch");
     assert_eq!(rep_min_mismatch.configuration_mismatch, 2);
     assert_eq!(rep_min_mismatch.completed, 0);
+
+    let path = &rep_min_mismatch.manifest_path;
+    let mut recorded: CampaignManifest = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    recorded.rows[0].key.model_seed += 100;
+    fs::write(path, serde_json::to_vec(&recorded).unwrap()).unwrap();
+    for _ in 0..2 {
+        let report = run_campaign_with_options(&cfg_min, &opts).unwrap();
+        assert_eq!(
+            (report.configuration_mismatch, report.skipped_existing),
+            (1, 1)
+        );
+    }
 
     // 2. Standard records initialization and every generation without a model.
     let out_std = tmp.path().join("out_standard");

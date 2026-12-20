@@ -21,7 +21,8 @@ mod runner {
     const SEEDS: [u64; 3] = [1, 2, 3];
     const SPLIT_SEED: u64 = 0;
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     enum CaseSpec {
         Gp {
             pop_size: usize,
@@ -228,6 +229,8 @@ mod runner {
 
     #[derive(Serialize)]
     struct SeedResult {
+        #[serde(skip)]
+        predictions: Vec<f64>,
         seed: u64,
         solve_ms: f64,
         predict_ms: f64,
@@ -352,7 +355,13 @@ mod runner {
         values.iter().sum::<f64>() / values.len() as f64
     }
 
-    fn run_single_seed(case: &BenchmarkCase, data: &SplitData, seed: u64) -> Result<SeedResult> {
+    fn run_single_seed(
+        case: &BenchmarkCase,
+        data: &SplitData,
+        seed: u64,
+        diagnostics: bool,
+        validation_only: bool,
+    ) -> Result<SeedResult> {
         let t0 = Instant::now();
         let (solve_ms, predict_ms, preds) = match case.spec {
             CaseSpec::Gp {
@@ -415,9 +424,13 @@ mod runner {
                     init_depth,
                     ms_lower: 0.0,
                     ms_upper: 1.0,
-                    log_path: None,
+                    log_path: diagnostics.then(|| "diagnostics.csv".into()),
                     seed,
-                    log_level: LogLevel::None,
+                    log_level: if diagnostics {
+                        LogLevel::Full
+                    } else {
+                        LogLevel::None
+                    },
                     verbose: false,
                     reconstruct,
                     prob_const: 0.2,
@@ -433,7 +446,18 @@ mod runner {
                     &config,
                 )?;
                 let t1 = Instant::now();
-                let preds = elite.predict(&data.x_test)?;
+                let preds = if validation_only {
+                    // Both reconstruction profiles already scored the validation set during solve.
+                    elite
+                        .test_semantics
+                        .as_deref()
+                        .ok_or(SlimError::PredictionUnavailable(
+                            "missing validation semantics",
+                        ))?
+                        .clone()
+                } else {
+                    elite.predict(&data.x_test)?
+                };
                 let t2 = Instant::now();
                 (
                     (t1 - t0).as_secs_f64() * 1000.0,
@@ -492,8 +516,16 @@ mod runner {
             }
         };
 
-        let test_rmse = rmse(&data.y_test, &preds);
+        let test_rmse = rmse(
+            if validation_only {
+                &data.y_val
+            } else {
+                &data.y_test
+            },
+            &preds,
+        );
         Ok(SeedResult {
+            predictions: preds,
             seed,
             solve_ms,
             predict_ms,
@@ -505,7 +537,7 @@ mod runner {
     fn run_case(case: &BenchmarkCase, data: &SplitData) -> Result<CaseResult> {
         let mut runs = Vec::with_capacity(SEEDS.len());
         for &seed in &SEEDS {
-            runs.push(run_single_seed(case, data, seed)?);
+            runs.push(run_single_seed(case, data, seed, false, false)?);
         }
 
         let solve_vals: Vec<f64> = runs.iter().map(|r| r.solve_ms).collect();
@@ -583,7 +615,68 @@ mod runner {
         }
     }
 
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Trial {
+        spec: CaseSpec,
+        seed: u64,
+        diagnostics: bool,
+        validation_only: bool,
+    }
+
+    fn trial() -> Result<()> {
+        use slim_gsgp::utils::train_test_split_indices;
+        let args: Trial = serde_json::from_reader(std::io::stdin().lock())?;
+        if matches!(
+            args.spec,
+            CaseSpec::Gsgp {
+                reconstruct: false,
+                ..
+            }
+        ) && !args.validation_only
+        {
+            return Err(SlimError::InvalidInput(
+                "without reconstruction only validation scores are available".into(),
+            ));
+        }
+        let case = BenchmarkCase {
+            name: "trial",
+            dataset: BenchmarkDataset::Airfoil,
+            dataset_label: "airfoil",
+            spec: args.spec,
+        };
+        if (args.validation_only || args.diagnostics) && !matches!(args.spec, CaseSpec::Gsgp { .. })
+        {
+            return Err(SlimError::InvalidInput(
+                "profiling options require GSGP".into(),
+            ));
+        }
+        let data = load_split(case.dataset)?;
+        let (train, rest) = train_test_split_indices(data.n_samples, 0.4, true, SPLIT_SEED)?;
+        let (val, test) = train_test_split_indices(rest.len(), 0.5, true, SPLIT_SEED)?;
+        let original = |idx: Vec<usize>| idx.into_iter().map(|i| rest[i]).collect::<Vec<_>>();
+        let result = run_single_seed(
+            &case,
+            &data,
+            args.seed,
+            args.diagnostics,
+            args.validation_only,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "result": result,
+                "predictions": result.predictions,
+                "indices": {"train": train, "validation": original(val), "test": original(test)}
+            })
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
+        if std::env::args().nth(1).as_deref() == Some("--trial") {
+            return trial();
+        }
         let Some(cli) = parse_args()? else {
             return Ok(());
         };

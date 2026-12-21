@@ -139,9 +139,19 @@ fn push_csv_row(buf: &mut String, fields: &[String]) {
     }
 }
 
+#[inline]
+fn normalize_neg_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 fn push_opt_f64(buf: &mut String, value: Option<f64>) {
     match value {
         Some(v) => {
+            let v = normalize_neg_zero(v);
             let _ = write!(buf, "{v}");
         }
         None => buf.push_str("None"),
@@ -159,6 +169,18 @@ fn push_joined<T: fmt::Display>(buf: &mut String, values: Option<&[T]>) {
     }
 }
 
+fn push_joined_f64(buf: &mut String, values: Option<&[f64]>) {
+    if let Some(xs) = values {
+        for (i, &v) in xs.iter().enumerate() {
+            if i > 0 {
+                buf.push(' ');
+            }
+            let v = normalize_neg_zero(v);
+            let _ = write!(buf, "{v}");
+        }
+    }
+}
+
 fn format_generation_line(
     line: &mut String,
     level: LogLevel,
@@ -170,10 +192,12 @@ fn format_generation_line(
     push_csv_escaped(line, &run_info.run_id);
     line.push(',');
     push_csv_escaped(line, &run_info.dataset_name);
+    let elite_fit = normalize_neg_zero(entry.elite_fit);
+    let timing = normalize_neg_zero(entry.timing);
     let _ = write!(
         line,
         ",{},{},{},{},{},",
-        entry.seed, entry.generation, entry.elite_fit, entry.timing, entry.pop_nodes
+        entry.seed, entry.generation, elite_fit, timing, entry.pop_nodes
     );
     push_opt_f64(line, entry.elite_test_fit);
     let _ = write!(line, ",{}", entry.elite_nodes);
@@ -189,7 +213,7 @@ fn format_generation_line(
             line.push(',');
             push_joined(line, entry.all_nodes);
             line.push(',');
-            push_joined(line, entry.all_fits);
+            push_joined_f64(line, entry.all_fits);
         }
         LogLevel::Full => {
             line.push(',');
@@ -199,7 +223,7 @@ fn format_generation_line(
             line.push(',');
             push_joined(line, entry.all_nodes);
             line.push(',');
-            push_joined(line, entry.all_fits);
+            push_joined_f64(line, entry.all_fits);
         }
         LogLevel::Basic | LogLevel::None => {}
     }
@@ -344,6 +368,7 @@ pub fn drop_experiment_from_logger(experiment_id: Option<&str>, log_path: &Path)
 }
 
 fn format_report_float(val: f64) -> String {
+    let val = normalize_neg_zero(val);
     if val.is_finite() && val != 0.0 && val.abs() < 1e-4 {
         format!("{val:.4e}")
     } else {
@@ -366,6 +391,7 @@ pub fn format_verbose_report(
         Some(v) => format_report_float(v),
         None => "None".to_string(),
     };
+    let timing = normalize_neg_zero(timing);
     let timing_str = format!("{timing:.6}");
 
     let row = format!(
@@ -731,5 +757,88 @@ mod tests {
         assert_eq!(fs::read_to_string(&bad_path).unwrap(), bad_content);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_generation_and_writer_normalize_negative_zero() {
+        let dir = temp_dir("neg_zero");
+        let info = sample_run_info("run-neg0");
+        let nodes = [3, 5];
+        let fits = [-0.0, 1.5, -0.0];
+        let entry = GenerationLog {
+            seed: 7,
+            generation: 0,
+            elite_fit: -0.0,
+            timing: -0.0,
+            pop_nodes: 8,
+            elite_test_fit: Some(-0.0),
+            elite_nodes: 3,
+            diversity: Some(-0.0),
+            fit_std: Some(-0.0),
+            all_nodes: Some(&nodes),
+            all_fits: Some(&fits),
+        };
+
+        for level in [
+            LogLevel::Basic,
+            LogLevel::Diversity,
+            LogLevel::Population,
+            LogLevel::Full,
+        ] {
+            let p_direct = dir.join(format!("direct_{}.csv", level.as_u8()));
+            let p_writer = dir.join(format!("writer_{}.csv", level.as_u8()));
+
+            log_generation(&p_direct, level, &info, &entry).unwrap();
+
+            let mut writer = GenerationLogWriter::open(&p_writer, level)
+                .unwrap()
+                .expect("expected active writer");
+            writer.write_generation(&info, &entry).unwrap();
+            writer.flush().unwrap();
+
+            let direct_csv = fs::read_to_string(&p_direct).unwrap();
+            let writer_csv = fs::read_to_string(&p_writer).unwrap();
+            assert_eq!(direct_csv, writer_csv);
+            assert!(
+                !direct_csv.contains("-0"),
+                "unexpected -0 in level {} CSV: {direct_csv}",
+                level.as_u8()
+            );
+
+            let rows = parse_csv_rows(&direct_csv).unwrap();
+            assert_eq!(rows[0][5], "0");
+            assert_eq!(rows[0][6], "0");
+            assert_eq!(rows[0][8], "0");
+            match level {
+                LogLevel::Diversity => {
+                    assert_eq!(rows[0][10], "0");
+                    assert_eq!(rows[0][11], "0");
+                }
+                LogLevel::Population => {
+                    assert_eq!(rows[0][11], "0 1.5 0");
+                }
+                LogLevel::Full => {
+                    assert_eq!(rows[0][10], "0");
+                    assert_eq!(rows[0][11], "0");
+                    assert_eq!(rows[0][13], "0 1.5 0");
+                }
+                LogLevel::Basic | LogLevel::None => {}
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_report_float_and_verbose_report_normalize_negative_zero() {
+        assert_eq!(format_report_float(-0.0), "0.000000");
+        assert_eq!(format_report_float(0.0), "0.000000");
+
+        let report = format_verbose_report("airfoil", 1, -0.0, Some(-0.0), -0.0, 7);
+        assert!(
+            !report.contains("-0.000000"),
+            "unexpected -0.000000 in report: {report}"
+        );
+        assert_eq!(report.matches("0.000000").count(), 3);
     }
 }

@@ -895,7 +895,7 @@ fn table_options(path: &Path) -> Result<DelimitedOptions> {
         if trimmed.is_empty() {
             continue;
         }
-        let non_numeric = |field: &str| field.trim().parse::<f64>().is_err();
+        let non_numeric = |field: &str| !field.trim().parse::<f64>().is_ok_and(f64::is_finite);
         if !trimmed.contains(',') {
             return Ok(DelimitedOptions {
                 delimiter: Delimiter::Whitespace,
@@ -1431,6 +1431,19 @@ impl PerGenCapture {
             self.last_test_scores = obs.elite_test_predictions.map(<[f64]>::to_vec);
         }
     }
+}
+
+fn check_per_gen_finite(save_per_gen: bool, rows: &[PerGenRow]) -> Option<bool> {
+    save_per_gen.then(|| {
+        !rows.is_empty()
+            && rows.iter().all(|r| {
+                r.elite_train_objective.is_finite()
+                    && r.elite_test_metric_1.is_finite()
+                    && r.elite_test_metric_2.is_finite()
+                    && r.mean_pop_nodes.is_finite()
+                    && r.elapsed_secs.is_finite()
+            })
+    })
 }
 
 fn format_per_gen_csv(rows: &[PerGenRow], task: TaskKind, precision: Option<usize>) -> String {
@@ -1987,17 +2000,7 @@ fn execute_single_run_inner(
         .as_deref()
         .map(|rs| scores_bit_exact(&extracted.test_scores, rs));
 
-    let per_gen_finite = if resolved_output.save_per_gen {
-        Some(capture.rows.last().is_some_and(|r| {
-            r.elite_train_objective.is_finite()
-                && r.elite_test_metric_1.is_finite()
-                && r.elite_test_metric_2.is_finite()
-                && r.mean_pop_nodes.is_finite()
-                && r.elapsed_secs.is_finite()
-        }))
-    } else {
-        None
-    };
+    let per_gen_finite = check_per_gen_finite(resolved_output.save_per_gen, &capture.rows);
     let expected_rows =
         expected_per_gen_row_count(effective_config.n_iter, resolved_output.per_gen_stride);
     let observed_last_gen = if resolved_output.save_per_gen {
@@ -3251,10 +3254,20 @@ pub fn run_campaign_filtered(
     let mut prep_cache = DatasetCache::new();
     let mut dataset_hashes = HashMap::new();
     let mut splits_by_key: HashMap<(String, u64, SplitStrategy), StratifiedSplit> = HashMap::new();
-    for spec in &specs {
+    let needed_split_keys: HashSet<(String, u64, SplitStrategy)> = specs
+        .iter()
+        .map(|spec| {
+            (
+                spec.key.dataset.clone(),
+                spec.key.split_seed,
+                spec.config.effective_split_strategy(),
+            )
+        })
+        .collect();
+    for spec in if is_slice { &all_specs } else { &specs } {
         let strategy = spec.config.effective_split_strategy();
         let split_key = (spec.key.dataset.clone(), spec.key.split_seed, strategy);
-        if splits_by_key.contains_key(&split_key) {
+        if !needed_split_keys.contains(&split_key) || splits_by_key.contains_key(&split_key) {
             continue;
         }
         let csv_path = spec.config.resolve_dataset_path(Some(&config.data_dir))?;
@@ -3318,17 +3331,29 @@ pub fn run_campaign_filtered(
     let mut prior_manifest_by_run: HashMap<String, ManifestRow> = HashMap::new();
     if config.execution.resume && manifest_path.is_file() {
         let prior_manifest = load_json::<CampaignManifest>(&manifest_path)?;
-        for mut row in prior_manifest.rows {
-            if let Some(rec) = latest_attempt_by_run.get(row.run_id.as_str()) {
-                if rec.attempt >= row.latest_attempt && rec.attempt > 0 {
-                    row.latest_attempt = rec.attempt;
-                    row.status = rec.status;
-                    if rec.summary.is_some() {
-                        row.summary = rec.summary.clone();
+        if prior_manifest.campaign_name == config.campaign_name
+            && prior_manifest.task == config.task
+        {
+            if prior_manifest.schema_version != CAMPAIGN_SCHEMA_VERSION {
+                return Err(SlimError::InvalidConfig(format!(
+                    "incompatible manifest schema_version {} at '{}' (expected {})",
+                    prior_manifest.schema_version,
+                    manifest_path.display(),
+                    CAMPAIGN_SCHEMA_VERSION
+                )));
+            }
+            for mut row in prior_manifest.rows {
+                if let Some(rec) = latest_attempt_by_run.get(row.run_id.as_str()) {
+                    if rec.attempt >= row.latest_attempt && rec.attempt > 0 {
+                        row.latest_attempt = rec.attempt;
+                        row.status = rec.status;
+                        if rec.summary.is_some() {
+                            row.summary = rec.summary.clone();
+                        }
                     }
                 }
+                prior_manifest_by_run.insert(row.run_id.clone(), row);
             }
-            prior_manifest_by_run.insert(row.run_id.clone(), row);
         }
     }
 
@@ -3629,7 +3654,15 @@ pub fn run_campaign_filtered(
     let n_slice_rows = manifest_rows.len();
     if is_slice && manifest_path.is_file() {
         let prior = load_json::<CampaignManifest>(&manifest_path)?;
-        if prior.campaign_name == config.campaign_name {
+        if prior.campaign_name == config.campaign_name && prior.task == config.task {
+            if prior.schema_version != CAMPAIGN_SCHEMA_VERSION {
+                return Err(SlimError::InvalidConfig(format!(
+                    "incompatible manifest schema_version {} at '{}' (expected {})",
+                    prior.schema_version,
+                    manifest_path.display(),
+                    CAMPAIGN_SCHEMA_VERSION
+                )));
+            }
             let in_slice: HashSet<&str> = specs.iter().map(|s| s.run_id.as_str()).collect();
             let in_campaign: HashSet<&str> = all_specs.iter().map(|s| s.run_id.as_str()).collect();
             manifest_rows.extend(prior.rows.into_iter().filter(|row| {
@@ -4239,6 +4272,391 @@ mod tests {
             resolve_worker_binary_from_exe(None, &custom_exe).unwrap(),
             slim_exe
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn unit_empty_grid(id: &str, method: MethodKind) -> crate::run_config::ExperimentGridSpec {
+        crate::run_config::ExperimentGridSpec {
+            id: id.to_string(),
+            description: String::new(),
+            datasets: Vec::new(),
+            method,
+            slim_variants: Vec::new(),
+            objectives: Vec::new(),
+            imbalance_treatments: Vec::new(),
+            sigmas: Vec::new(),
+            max_depths: Vec::new(),
+            init_depths: Vec::new(),
+            clamp_init_depth_to_max: false,
+            p_inflates: Vec::new(),
+            ms_uppers: Vec::new(),
+            split_seeds: Vec::new(),
+            model_seeds: Vec::new(),
+            pop_size_override: None,
+            n_iter_override: None,
+            reconstruct_override: None,
+            preprocessing_override: None,
+        }
+    }
+
+    #[test]
+    fn def_001_per_gen_finite_checks_all_rows_and_non_empty() {
+        let finite_row = |generation: usize| PerGenRow {
+            generation,
+            elite_train_objective: 0.5,
+            elite_test_metric_1: 0.6,
+            elite_test_metric_2: 0.8,
+            elite_nodes: 5,
+            elite_depth: 2,
+            mean_pop_nodes: 4.5,
+            elapsed_secs: 0.01,
+        };
+
+        assert_eq!(check_per_gen_finite(false, &[]), None);
+        assert_eq!(check_per_gen_finite(true, &[]), Some(false));
+        assert_eq!(
+            check_per_gen_finite(true, &[finite_row(0), finite_row(1)]),
+            Some(true)
+        );
+
+        let mut bad_rows = [
+            finite_row(0),
+            finite_row(0),
+            finite_row(0),
+            finite_row(0),
+            finite_row(0),
+        ];
+        bad_rows[0].elite_train_objective = f64::NAN;
+        bad_rows[1].elite_test_metric_1 = f64::INFINITY;
+        bad_rows[2].elite_test_metric_2 = f64::NEG_INFINITY;
+        bad_rows[3].mean_pop_nodes = f64::NAN;
+        bad_rows[4].elapsed_secs = f64::INFINITY;
+
+        for bad in bad_rows {
+            let rows = vec![bad, finite_row(1)];
+            let per_gen_finite = check_per_gen_finite(true, &rows);
+            assert_eq!(
+                per_gen_finite,
+                Some(false),
+                "expected non-finite intermediate row to fail: {bad:?}"
+            );
+            let metrics = RegressionMetrics {
+                rmse: 0.6,
+                mse: 0.36,
+                mae: 0.5,
+                mae_int: 1.0,
+                r2: 0.8,
+            };
+            let scores = [1.0, 2.0];
+            let report = validate_regression_run_metrics(
+                &metrics,
+                Some(&metrics),
+                &scores,
+                Some(&scores),
+                scores.len(),
+                None,
+                Some(1),
+                Some(1),
+                per_gen_finite,
+                Some(rows.len()),
+                Some(rows.len()),
+            );
+            assert!(!report.valid);
+            assert!(report
+                .failures
+                .iter()
+                .any(|f| f.contains("per_gen log contains non-finite values")));
+        }
+    }
+
+    #[test]
+    fn def_002_resume_isolates_foreign_campaign_and_rejects_schema_mismatch() {
+        use crate::run_config::{
+            EvolutionaryDefaults, ExecutionConfig, OutputConfig, OutputProfile,
+            PreprocessingConfig, RUN_CONFIG_SCHEMA_VERSION,
+        };
+
+        let dir = temp_dir("def_002");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let mut csv = String::from("x0,x1,y\n");
+        for i in 0..12 {
+            let f0 = i as f64 * 0.5;
+            let f1 = (i % 3) as f64;
+            let y = 2.0 * f0 - f1 + 1.0;
+            csv.push_str(&format!("{f0},{f1},{y}\n"));
+        }
+        fs::write(data_dir.join("toy.csv"), csv).unwrap();
+
+        let make_cfg = |out_dir: &Path, resume: bool| CampaignConfig {
+            schema_version: RUN_CONFIG_SCHEMA_VERSION,
+            campaign_name: "target_campaign".into(),
+            description: String::new(),
+            task: TaskKind::Regression,
+            data_dir: data_dir.clone(),
+            output_dir: out_dir.to_path_buf(),
+            splits_dir: None,
+            split_strategy: None,
+            preprocessing: PreprocessingConfig::default(),
+            execution: ExecutionConfig {
+                mode: ExecutionMode::Threads,
+                workers: 1,
+                worker_timeout_secs: None,
+                resume,
+                max_retries: 0,
+                enforce_single_thread_workers: true,
+            },
+            defaults: EvolutionaryDefaults {
+                pop_size: 4,
+                n_iter: 1,
+                tournament_size: 2,
+                ..EvolutionaryDefaults::default()
+            },
+            output: OutputConfig::with_profile(OutputProfile::Minimal),
+            experiments: vec![crate::run_config::ExperimentGridSpec {
+                datasets: vec!["toy".into()],
+                objectives: vec![ObjectiveKind::Rmse],
+                max_depths: vec![Some(4)],
+                init_depths: vec![2],
+                split_seeds: vec![42],
+                ..unit_empty_grid("EXP_REG", MethodKind::Gp)
+            }],
+        };
+
+        // 1. Foreign campaign_name with overlapping run_id & bogus hashes must be ignored.
+        let out_foreign_name = dir.join("out_foreign_name");
+        fs::create_dir_all(&out_foreign_name).unwrap();
+        let cfg_a = make_cfg(&out_foreign_name, true);
+        let (specs, summary) = cfg_a.expand_runs().unwrap();
+        let foreign_row = ManifestRow {
+            dataset_sha256: "f".repeat(64),
+            output_spec: None,
+            run_id: specs[0].run_id.clone(),
+            config_hash: "0".repeat(64),
+            execution_params_hash: "0".repeat(64),
+            split_hash: "0".repeat(64),
+            experiments: vec!["FOREIGN_EXP".into()],
+            key: specs[0].key.clone(),
+            status: AttemptStatus::Completed,
+            latest_attempt: 1,
+            artifact_dir: "foreign_artifact".into(),
+            summary: None,
+        };
+        let foreign_manifest = CampaignManifest {
+            schema_version: CAMPAIGN_SCHEMA_VERSION,
+            campaign_name: "other_campaign".into(),
+            task: TaskKind::Regression,
+            created_unix_ms: 1,
+            environment: EnvironmentInfo::collect(1),
+            summary: summary.clone(),
+            rows: vec![foreign_row.clone()],
+        };
+        save_manifest_atomic(&out_foreign_name.join("manifest.json"), &foreign_manifest).unwrap();
+
+        let report_a = run_campaign(&cfg_a).unwrap();
+        assert_eq!(report_a.configuration_mismatch, 0);
+        assert_eq!(report_a.skipped_existing, 0);
+        assert_eq!(report_a.completed, 1);
+        let saved_a = load_json::<CampaignManifest>(&report_a.manifest_path).unwrap();
+        assert_eq!(saved_a.campaign_name, "target_campaign");
+        assert_eq!(saved_a.rows.len(), 1);
+        assert_ne!(saved_a.rows[0].config_hash, "0".repeat(64));
+
+        // 2. Same campaign_name but mismatched task must also be ignored.
+        let out_foreign_task = dir.join("out_foreign_task");
+        fs::create_dir_all(&out_foreign_task).unwrap();
+        let cfg_b = make_cfg(&out_foreign_task, true);
+        let foreign_task_manifest = CampaignManifest {
+            schema_version: CAMPAIGN_SCHEMA_VERSION,
+            campaign_name: "target_campaign".into(),
+            task: TaskKind::BinaryClassification,
+            created_unix_ms: 1,
+            environment: EnvironmentInfo::collect(1),
+            summary: summary.clone(),
+            rows: vec![foreign_row],
+        };
+        save_manifest_atomic(
+            &out_foreign_task.join("manifest.json"),
+            &foreign_task_manifest,
+        )
+        .unwrap();
+
+        let report_b = run_campaign(&cfg_b).unwrap();
+        assert_eq!(report_b.configuration_mismatch, 0);
+        assert_eq!(report_b.skipped_existing, 0);
+        assert_eq!(report_b.completed, 1);
+
+        // 3. Matching campaign_name + task with incompatible schema_version must return InvalidConfig.
+        let out_bad_schema = dir.join("out_bad_schema");
+        fs::create_dir_all(&out_bad_schema).unwrap();
+        let bad_schema_manifest = CampaignManifest {
+            schema_version: CAMPAIGN_SCHEMA_VERSION + 998,
+            campaign_name: "target_campaign".into(),
+            task: TaskKind::Regression,
+            created_unix_ms: 1,
+            environment: EnvironmentInfo::collect(1),
+            summary,
+            rows: Vec::new(),
+        };
+        save_manifest_atomic(&out_bad_schema.join("manifest.json"), &bad_schema_manifest).unwrap();
+
+        let err_resume = run_campaign(&make_cfg(&out_bad_schema, true)).unwrap_err();
+        assert!(matches!(err_resume, SlimError::InvalidConfig(_)));
+
+        let slice_filter = RunFilter {
+            experiments: vec!["EXP_REG".into()],
+            ..RunFilter::default()
+        };
+        let err_slice = run_campaign_filtered(
+            &make_cfg(&out_bad_schema, false),
+            &slice_filter,
+            &CampaignRunnerOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err_slice, SlimError::InvalidConfig(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn def_003_filtered_slice_preserves_canonical_stratified_split() {
+        use crate::run_config::{
+            EvolutionaryDefaults, ExecutionConfig, OutputConfig, OutputProfile,
+            PreprocessingConfig, RUN_CONFIG_SCHEMA_VERSION,
+        };
+
+        let dir = temp_dir("def_003");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Minority class is 0 (6 samples with label 0, 14 samples with label 1), so
+        // encode_minority_as_one = true flips 0 <-> 1 while false leaves labels as-is.
+        let mut csv = String::from("f0,f1,target\n");
+        for i in 0..20usize {
+            let f0 = (i as f64) * 0.25;
+            let f1 = ((i % 5) as f64) - 2.0;
+            let y = usize::from(i >= 6);
+            csv.push_str(&format!("{f0},{f1},{y}\n"));
+        }
+        fs::write(data_dir.join("bin_minor0.csv"), csv).unwrap();
+
+        let make_cfg = |out_dir: &Path| CampaignConfig {
+            schema_version: RUN_CONFIG_SCHEMA_VERSION,
+            campaign_name: "split_slice_equiv".into(),
+            description: String::new(),
+            task: TaskKind::BinaryClassification,
+            data_dir: data_dir.clone(),
+            output_dir: out_dir.to_path_buf(),
+            splits_dir: None,
+            split_strategy: None,
+            preprocessing: PreprocessingConfig {
+                scale_features: false,
+                encode_minority_as_one: true,
+                imbalance_treatment: ImbalanceTreatment::None,
+                smote_k_neighbors: 5,
+            },
+            execution: ExecutionConfig {
+                mode: ExecutionMode::Threads,
+                workers: 1,
+                worker_timeout_secs: None,
+                resume: false,
+                max_retries: 0,
+                enforce_single_thread_workers: true,
+            },
+            defaults: EvolutionaryDefaults {
+                pop_size: 4,
+                n_iter: 1,
+                tournament_size: 2,
+                ..EvolutionaryDefaults::default()
+            },
+            output: OutputConfig::with_profile(OutputProfile::Minimal),
+            experiments: vec![
+                crate::run_config::ExperimentGridSpec {
+                    datasets: vec!["bin_minor0".into()],
+                    objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
+                    sigmas: vec![1.0],
+                    max_depths: vec![Some(4)],
+                    init_depths: vec![2],
+                    split_seeds: vec![42],
+                    ..unit_empty_grid("EXP_A_FLIP", MethodKind::Gp)
+                },
+                crate::run_config::ExperimentGridSpec {
+                    datasets: vec!["bin_minor0".into()],
+                    objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
+                    sigmas: vec![1.0],
+                    max_depths: vec![Some(5)],
+                    init_depths: vec![2],
+                    split_seeds: vec![42],
+                    preprocessing_override: Some(PreprocessingConfig {
+                        scale_features: false,
+                        encode_minority_as_one: false,
+                        imbalance_treatment: ImbalanceTreatment::None,
+                        smote_k_neighbors: 5,
+                    }),
+                    ..unit_empty_grid("EXP_B_NOFLIP", MethodKind::Gp)
+                },
+            ],
+        };
+
+        let out_slice = dir.join("out_slice");
+        let slice_filter = RunFilter {
+            experiments: vec!["EXP_B_NOFLIP".into()],
+            ..RunFilter::default()
+        };
+        let slice_report = run_campaign_filtered(
+            &make_cfg(&out_slice),
+            &slice_filter,
+            &CampaignRunnerOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(slice_report.completed, 1);
+
+        let out_full = dir.join("out_full");
+        let full_report = run_campaign(&make_cfg(&out_full)).unwrap();
+        assert_eq!(full_report.completed, 2);
+
+        let slice_split =
+            load_json::<StratifiedSplit>(&out_slice.join("splits").join("bin_minor0_seed42.json"))
+                .unwrap();
+        let full_split =
+            load_json::<StratifiedSplit>(&out_full.join("splits").join("bin_minor0_seed42.json"))
+                .unwrap();
+        assert_eq!(slice_split.split_hash, full_split.split_hash);
+        assert_eq!(slice_split, full_split);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn def_004_header_detection_treats_non_finite_float_names_as_headers() {
+        let dir = temp_dir("def_004");
+        let csv_path = dir.join("nan_inf.csv");
+        let ws_path = dir.join("neg_inf_ws.txt");
+        let mixed_path = dir.join("mixed.csv");
+
+        fs::write(&csv_path, "nan,inf\n1.0,2.0\n3.0,4.0\n").unwrap();
+        fs::write(&ws_path, "-inf infinity\n1.0 2.0\n3.0 4.0\n").unwrap();
+        fs::write(&mixed_path, "NaN,-inf,1.0\n0.5,1.5,2.5\n").unwrap();
+
+        assert!(detect_csv_has_header(&csv_path).unwrap());
+        assert!(detect_csv_has_header(&ws_path).unwrap());
+        assert!(detect_csv_has_header(&mixed_path).unwrap());
+
+        let ds_csv = load_dataset(&csv_path).unwrap();
+        assert_eq!(ds_csv.x.n_rows(), 2);
+        assert_eq!(ds_csv.x.n_cols(), 1);
+        assert_eq!(ds_csv.y, vec![2.0, 4.0]);
+
+        let ds_ws = load_dataset(&ws_path).unwrap();
+        assert_eq!(ds_ws.x.n_rows(), 2);
+        assert_eq!(ds_ws.x.n_cols(), 1);
+        assert_eq!(ds_ws.y, vec![2.0, 4.0]);
+
+        let ds_mixed = load_dataset(&mixed_path).unwrap();
+        assert_eq!(ds_mixed.x.n_rows(), 1);
+        assert_eq!(ds_mixed.x.n_cols(), 2);
+        assert_eq!(ds_mixed.y, vec![2.5]);
 
         let _ = fs::remove_dir_all(&dir);
     }

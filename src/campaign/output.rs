@@ -69,6 +69,7 @@ fn complete_history(dir: &Path, task: TaskKind, n_iter: usize, stride: usize) ->
         return Ok(false);
     }
     let columns = header.split(',').count();
+    let stride = stride.max(1);
     for generation in (0..n_iter).step_by(stride).chain(std::iter::once(n_iter)) {
         line.clear();
         reader.read_line(&mut line)?;
@@ -242,23 +243,29 @@ pub(super) fn append_single_index(dir: &Path, result: &RunResult) -> Result<()> 
     let mut file = open_index(&path)?;
     let mut row = String::new();
     let key = &result.key;
-    let scores = match &result.metrics {
-        TaskMetrics::Regression { test, .. } => format!("{},", test.rmse),
-        TaskMetrics::BinaryClassification { test, .. } => format!(",{}", test.balanced_accuracy),
-    };
+    let folder = dir.file_name().unwrap_or_default().to_string_lossy();
+    push_csv_escaped(&mut row, &folder);
     let _ = write!(
         row,
-        "{},{},{},{},{},{},{},{},{},",
-        dir.file_name().unwrap_or_default().to_string_lossy(),
+        ",{},{},{},{},{},{},",
         result.task,
         key.variant.map_or("", SlimVersion::as_str),
         key.objective.as_str(),
         key.split_seed,
         key.model_seed,
         result.status,
-        scores,
-        result.model_summary.nodes_count
     );
+    match &result.metrics {
+        TaskMetrics::Regression { test, .. } => {
+            push_csv_f64(&mut row, test.rmse, None);
+            row.push(',');
+        }
+        TaskMetrics::BinaryClassification { test, .. } => {
+            row.push(',');
+            push_csv_f64(&mut row, test.balanced_accuracy, None);
+        }
+    }
+    let _ = write!(row, ",{},", result.model_summary.nodes_count);
     push_csv_escaped(&mut row, &result.run_id);
     row.push('\n');
     file.write_all(row.as_bytes())?;
@@ -395,4 +402,226 @@ fn push_summary(out: &mut String, task: TaskKind, summary: Option<&SummaryMetric
     push_csv_f64(out, summary.train_secs, Some(6));
     out.push(',');
     push_csv_f64(out, summary.total_secs, Some(6));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        AttemptStatus, EnvironmentInfo, ModelSummary, StageTimingsSecs, CAMPAIGN_SCHEMA_VERSION,
+    };
+    use super::*;
+    use crate::classification::{
+        BinaryMetrics, ClassificationDiagnostics, ConfusionMatrix, RegressionMetrics,
+        RunValidationReport,
+    };
+    use crate::run_config::{ImbalanceTreatment, ObjectiveKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slim_gsgp_output_unit_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create unit temp dir");
+        dir
+    }
+
+    fn dummy_regression_metrics(rmse: f64) -> RegressionMetrics {
+        RegressionMetrics {
+            rmse,
+            mse: 0.0,
+            mae: 0.0,
+            mae_int: 0.0,
+            r2: 1.0,
+        }
+    }
+
+    fn dummy_binary_metrics(balanced_accuracy: f64) -> BinaryMetrics {
+        BinaryMetrics {
+            balanced_accuracy,
+            accuracy: 0.5,
+            roc_auc: 0.5,
+            average_precision: 0.5,
+            f1: 0.5,
+            macro_f1: 0.5,
+            mcc: 0.0,
+            sensitivity: 0.5,
+            specificity: 0.5,
+            precision: 0.5,
+            confusion: ConfusionMatrix {
+                tp: 1,
+                tn: 1,
+                fp: 1,
+                fn_: 1,
+            },
+            ordinary_rmse: 0.5,
+            balanced_rmse: 0.5,
+        }
+    }
+
+    fn dummy_run_result(
+        run_id: &str,
+        task: TaskKind,
+        key: RunKey,
+        metrics: TaskMetrics,
+        nodes_count: usize,
+    ) -> RunResult {
+        RunResult {
+            dataset_sha256: String::new(),
+            output_spec: None,
+            schema_version: CAMPAIGN_SCHEMA_VERSION,
+            run_id: run_id.to_owned(),
+            artifact_dir: None,
+            task,
+            config_hash: "a".repeat(64),
+            execution_params_hash: "b".repeat(64),
+            split_hash: "c".repeat(64),
+            experiments: vec!["exp".to_owned()],
+            key,
+            attempt: 1,
+            status: AttemptStatus::Completed,
+            validation: RunValidationReport {
+                valid: true,
+                failures: Vec::new(),
+            },
+            minority_encoding: None,
+            metrics,
+            model_summary: ModelSummary {
+                nodes_count,
+                depth: 3,
+                block_count: Some(1),
+                feature_counts: None,
+                reconstruct: false,
+                model_path: None,
+                reloaded_match: None,
+            },
+            timings_secs: StageTimingsSecs::default(),
+            environment: EnvironmentInfo::collect(1),
+        }
+    }
+
+    #[test]
+    fn complete_history_clamps_zero_stride_without_panicking() {
+        let dir = temp_dir("complete_history_zero_stride");
+        let header = per_gen_header(TaskKind::Regression);
+        let complete = format!(
+            "{header}\n\
+             0,0.5,0.6,0.9,5,2,5,0.01\n\
+             1,0.4,0.5,0.92,6,2,6,0.02\n\
+             2,0.3,0.4,0.95,7,3,6.5,0.03\n"
+        );
+        fs::write(dir.join(PER_GEN), complete).expect("write complete per_gen.csv");
+        assert!(complete_history(&dir, TaskKind::Regression, 2, 0).expect("complete check"));
+
+        let single = format!("{header}\n0,0.5,0.6,0.9,5,2,5,0.01\n");
+        fs::write(dir.join(PER_GEN), single).expect("write single-row per_gen.csv");
+        assert!(complete_history(&dir, TaskKind::Regression, 0, 0).expect("zero n_iter check"));
+
+        let incomplete = format!(
+            "{header}\n\
+             0,0.5,0.6,0.9,5,2,5,0.01\n\
+             2,0.3,0.4,0.95,7,3,6.5,0.03\n"
+        );
+        fs::write(dir.join(PER_GEN), incomplete).expect("write incomplete per_gen.csv");
+        assert!(!complete_history(&dir, TaskKind::Regression, 2, 0).expect("incomplete check"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_single_index_normalizes_negative_zero_and_escapes_folder_for_regression() {
+        let root = temp_dir("append_index_reg");
+        let run_dir = root.join("run, \"reg\"");
+        let key = RunKey {
+            dataset: "housing".into(),
+            method: MethodKind::Slim,
+            variant: Some(SlimVersion::PlusSig2),
+            objective: ObjectiveKind::Rmse,
+            imbalance_treatment: ImbalanceTreatment::None,
+            sigma: None,
+            max_depth: Some(15),
+            init_depth: 6,
+            p_inflate: Some(0.2),
+            ms_upper: Some(1.0),
+            split_seed: 42,
+            model_seed: 123,
+        };
+        let result = dummy_run_result(
+            "r1",
+            TaskKind::Regression,
+            key,
+            TaskMetrics::Regression {
+                train: dummy_regression_metrics(0.1),
+                test: dummy_regression_metrics(-0.0),
+            },
+            7,
+        );
+
+        append_single_index(&run_dir, &result).expect("append regression index");
+        let csv = fs::read_to_string(root.join("index.csv")).expect("read index.csv");
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "folder,task,variant,objective,split_seed,model_seed,status,test_rmse,test_balanced_accuracy,nodes,run_id",
+                "\"run, \"\"reg\"\"\",regression,SLIM+SIG2,rmse,42,123,COMPLETED,0,,7,r1",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_single_index_normalizes_negative_zero_and_escapes_folder_for_binary_classification() {
+        let root = temp_dir("append_index_cls");
+        let run_dir = root.join("run, \"cls\"");
+        let key = RunKey {
+            dataset: "blood".into(),
+            method: MethodKind::Slim,
+            variant: Some(SlimVersion::PlusSig2),
+            objective: ObjectiveKind::BalancedSigmoidRmse,
+            imbalance_treatment: ImbalanceTreatment::None,
+            sigma: Some(1.0),
+            max_depth: Some(10),
+            init_depth: 6,
+            p_inflate: Some(0.5),
+            ms_upper: Some(1.0),
+            split_seed: 42,
+            model_seed: 456,
+        };
+        let diag = ClassificationDiagnostics {
+            single_class: false,
+            sigmoid_saturation_share: 0.0,
+        };
+        let result = dummy_run_result(
+            "c,1",
+            TaskKind::BinaryClassification,
+            key,
+            TaskMetrics::BinaryClassification {
+                train: dummy_binary_metrics(0.9),
+                train_diagnostics: diag,
+                test: dummy_binary_metrics(-0.0),
+                test_diagnostics: diag,
+            },
+            11,
+        );
+
+        append_single_index(&run_dir, &result).expect("append classification index");
+        let csv = fs::read_to_string(root.join("index.csv")).expect("read index.csv");
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "folder,task,variant,objective,split_seed,model_seed,status,test_rmse,test_balanced_accuracy,nodes,run_id",
+                "\"run, \"\"cls\"\"\",binary_classification,SLIM+SIG2,balanced_sigmoid_rmse,42,456,COMPLETED,,0,11,\"c,1\"",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

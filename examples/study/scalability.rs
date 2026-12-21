@@ -308,7 +308,13 @@ fn run_progressive_gp(
         .progressive_schedule
         .clone()
         .unwrap_or_else(|| default_progressive_schedule(spec.n_iter, train.n_samples()));
+    if schedule.is_empty() {
+        return Err("progressive_schedule must not be empty".into());
+    }
     let cfg = build_gp_config(spec);
+    if cfg.pop_size == 0 {
+        return Err("pop_size must be at least 1".into());
+    }
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
     let tree_spec = TreeSpec {
         functions: &cfg.tree_functions,
@@ -414,7 +420,13 @@ fn run_progressive_slim(
         .progressive_schedule
         .clone()
         .unwrap_or_else(|| default_progressive_schedule(spec.n_iter, train.n_samples()));
+    if schedule.is_empty() {
+        return Err("progressive_schedule must not be empty".into());
+    }
     let cfg = build_slim_config(spec)?;
+    if cfg.pop_size == 0 {
+        return Err("pop_size must be at least 1".into());
+    }
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
     let tree_spec = TreeSpec {
         functions: &cfg.tree_functions,
@@ -863,5 +875,89 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(max_d < 1e-10, "unexpected deflate drift {max_d}");
         assert_eq!(stats.generations.len(), 9);
+    }
+
+    #[test]
+    fn progressive_runs_reject_empty_schedule_without_panicking() {
+        let (train, test) = generate_synthetic_dataset(20, 10, 3, 1).unwrap();
+        let base_spec = ScalabilityTrialSpec {
+            algorithm: "GP".into(),
+            dataset: TrialDataset::Synthetic {
+                n_train: 20,
+                n_test: 10,
+                n_features: 3,
+                seed: 1,
+            },
+            pop_size: 8,
+            n_iter: 2,
+            init_depth: 2,
+            n_jobs: 1,
+            seed: 42,
+            max_depth: Some(6),
+            reconstruct: true,
+            mode: "progressive".into(),
+            preflight_only: false,
+            emit_predictions: false,
+            subsample_n: None,
+            progressive_schedule: Some(vec![]),
+        };
+
+        let gp_err = match run_progressive_gp(&base_spec, &train, &test) {
+            Ok(_) => panic!("expected empty progressive_schedule to fail for GP"),
+            Err(err) => err,
+        };
+        assert!(gp_err
+            .to_string()
+            .contains("progressive_schedule must not be empty"));
+
+        let mut slim_spec = base_spec;
+        slim_spec.algorithm = "SLIM+SIG2".into();
+        let slim_err = match run_progressive_slim(&slim_spec, &train, &test) {
+            Ok(_) => panic!("expected empty progressive_schedule to fail for SLIM"),
+            Err(err) => err,
+        };
+        assert!(slim_err
+            .to_string()
+            .contains("progressive_schedule must not be empty"));
+    }
+
+    #[test]
+    fn progressive_runs_reject_zero_pop_size() {
+        let (train, test) = generate_synthetic_dataset(20, 10, 3, 1).unwrap();
+        let gp_spec = ScalabilityTrialSpec {
+            algorithm: "GP".into(),
+            dataset: TrialDataset::Synthetic {
+                n_train: 20,
+                n_test: 10,
+                n_features: 3,
+                seed: 1,
+            },
+            pop_size: 0,
+            n_iter: 2,
+            init_depth: 2,
+            n_jobs: 1,
+            seed: 42,
+            max_depth: Some(6),
+            reconstruct: true,
+            mode: "progressive".into(),
+            preflight_only: false,
+            emit_predictions: false,
+            subsample_n: None,
+            progressive_schedule: Some(vec![10, 20]),
+        };
+
+        let gp_err = match run_progressive_gp(&gp_spec, &train, &test) {
+            Ok(_) => panic!("expected zero pop_size to fail for GP"),
+            Err(err) => err,
+        };
+        assert!(gp_err.to_string().contains("pop_size must be at least 1"));
+
+        let mut slim_spec = gp_spec;
+        slim_spec.algorithm = "SLIM+SIG2".into();
+        let slim_err = match run_progressive_slim(&slim_spec, &train, &test) {
+            Ok(_) => panic!("expected zero pop_size to fail for SLIM"),
+            Err(err) => err,
+        };
+        assert!(slim_err.to_string().contains("pop_size must be at least 1"));
     }
 }

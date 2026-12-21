@@ -92,6 +92,7 @@ fn next_flag_value<'a>(
         return Ok(val);
     }
     match iter.next() {
+        Some(v) if v.is_empty() => Err(format!("flag '{flag}' requires a non-empty value")),
         Some(v) => Ok(v.as_str()),
         None => Err(format!("flag '{flag}' requires a value")),
     }
@@ -695,4 +696,81 @@ fn cmd_worker(args: &[String]) -> Result<ExitCode, String> {
     }
     run_worker_stdio().map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn next_flag_value_rejects_empty_inline_and_two_token_values() {
+        let empty_args: Vec<String> = Vec::new();
+        let mut iter = empty_args.iter();
+        let err_inline = next_flag_value("--config", Some(""), &mut iter).unwrap_err();
+        assert_eq!(err_inline, "flag '--config' requires a non-empty value");
+
+        let two_token_empty = to_args(&[""]);
+        let mut iter = two_token_empty.iter();
+        let err_two_token = next_flag_value("--config", None, &mut iter).unwrap_err();
+        assert_eq!(err_two_token, "flag '--config' requires a non-empty value");
+
+        let mut iter = empty_args.iter();
+        let err_missing = next_flag_value("--config", None, &mut iter).unwrap_err();
+        assert_eq!(err_missing, "flag '--config' requires a value");
+    }
+
+    #[test]
+    fn next_flag_value_accepts_non_empty_inline_and_two_token_values() {
+        let empty_args: Vec<String> = Vec::new();
+        let (flag, inline) = split_flag("--dataset=housing");
+        let mut iter = empty_args.iter();
+        assert_eq!(
+            next_flag_value(flag, inline, &mut iter).unwrap(),
+            "housing"
+        );
+
+        let two_token = to_args(&["--dataset", "housing"]);
+        let mut iter = two_token.iter();
+        let (flag, inline) = split_flag(iter.next().unwrap());
+        assert_eq!(
+            next_flag_value(flag, inline, &mut iter).unwrap(),
+            "housing"
+        );
+    }
+
+    #[test]
+    fn dispatch_rejects_empty_flag_values_consistently() {
+        let cases = [
+            to_args(&["run", "--config="]),
+            to_args(&["run", "--config", ""]),
+            to_args(&["inspect-config", "--config="]),
+            to_args(&["inspect-config", "--config", ""]),
+            to_args(&["run-single", "--config="]),
+            to_args(&["run-single", "--config", ""]),
+            to_args(&["inspect-config", "--experiment="]),
+            to_args(&["inspect-config", "--experiment", ""]),
+            to_args(&["run", "--experiment="]),
+            to_args(&["run", "--experiment", ""]),
+            to_args(&["init-config", "--dataset="]),
+            to_args(&["init-config", "--dataset", ""]),
+            to_args(&["inspect-config", "--dataset="]),
+            to_args(&["inspect-config", "--dataset", ""]),
+            to_args(&["run", "--dataset="]),
+            to_args(&["run", "--dataset", ""]),
+            to_args(&["status", "--out-dir="]),
+            to_args(&["status", "--out-dir", ""]),
+        ];
+
+        for args in &cases {
+            let err = dispatch(args).unwrap_err();
+            assert!(
+                err.contains("requires a non-empty value"),
+                "expected 'requires a non-empty value' for {args:?}, got: {err}"
+            );
+        }
+    }
 }

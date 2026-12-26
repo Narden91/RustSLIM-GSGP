@@ -13,6 +13,7 @@ use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
 pub(super) const RESULT: &str = "result.json";
+pub(super) const SPLIT: &str = "split.json";
 pub(super) const MODEL: &str = "model.json";
 pub(super) const PREDICTIONS: &str = "predictions.csv";
 pub(super) const PER_GEN: &str = "per_gen.csv";
@@ -35,7 +36,8 @@ impl ResolvedOutputConfig {
         task: TaskKind,
         n_iter: usize,
     ) -> Result<bool> {
-        Ok((!self.save_predictions || dir.join(PREDICTIONS).is_file())
+        Ok((!self.writes_run_files() || dir.join(SPLIT).is_file())
+            && (!self.save_predictions || dir.join(PREDICTIONS).is_file())
             && (!self.save_model || dir.join(MODEL).is_file())
             && (!self.save_per_gen || complete_history(dir, task, n_iter, self.per_gen_stride)?))
     }

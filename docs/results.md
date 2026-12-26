@@ -16,15 +16,18 @@ results/
         index.csv
         run_001_42/
           result.json
+          split.json
           per_gen.csv
           model.json
         run_002_42/
           result.json
+          split.json
           per_gen.csv
           model.json
     gp/
       run_001_42/
         result.json
+        split.json
         per_gen.csv
   campaigns/
     repeat_slim/
@@ -41,6 +44,7 @@ For standalone runs, open `index.csv` in the method or variant folder. It lists 
 | File | Contents |
 | --- | --- |
 | `result.json` | Train and test metrics, validation, model size, timings, environment, seeds and hashes |
+| `split.json` | Train and test row indices, split seed, sample count and SHA-256 split hash |
 | `predictions.csv` | Test rows with sample IDs, targets and predictions |
 | `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation |
 | `model.json` | Model for reuse and optional reload checks |
@@ -91,8 +95,8 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 | Profile | Per-run files |
 | --- | --- |
 | `minimal` | None. A standalone run prints metrics without a result file. |
-| `standard` (default) | Result, predictions and generation history |
-| `full` | All four files with a model reload check |
+| `standard` (default) | Result, split, predictions and generation history |
+| `full` | All five files with a model reload check |
 
 - Set `save_result_json`, `save_predictions`, `save_per_gen` or `save_model` individually. Model export requires reconstruction. `validate_reloaded_model` compares predictions after reload.
 - `per_gen_stride` defaults to 1. A stride of 10 keeps generation 0, every tenth generation and the final generation.
@@ -105,7 +109,7 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 
 Each [sweep](sweeps.md) saves its settings in `campaign_config.json` and run memberships in `experiment_run_map.json`. The summary CSV has one row per run unless you disable `write_summary_csv`. See `manifest.json` for run status and `attempts.jsonl` for retry history.
 
-Both run types save split indices in `splits/` unless you set `splits_dir`.
+Both run types cache shared split indices in `splits/` (unless you set `splits_dir`) and write `split.json` inside each run folder whenever per-run files are enabled.
 
 ## Reproducibility
 

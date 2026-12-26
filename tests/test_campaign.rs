@@ -1601,6 +1601,7 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
         .join("reg_header")
         .join(&reg_run_id);
     assert!(reg_run_dir.join("result.json").is_file());
+    assert!(reg_run_dir.join("split.json").is_file());
     assert!(reg_run_dir.join("predictions.csv").is_file());
     assert!(reg_run_dir.join("per_gen.csv").is_file());
     assert!(!reg_run_dir.join("model.json").exists());
@@ -1616,7 +1617,9 @@ fn cli_templates_inspect_run_auto_detect_run_single_and_status_smoke() {
         String::from_utf8_lossy(&direct.stderr)
     );
     let dir = reg_cfg.output_dir.join("runs/reg_header").join(&reg_run_id);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert!(dir.join("result.json").is_file());
+    assert!(dir.join("split.json").is_file());
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("result.json")).unwrap()).unwrap();
     let original: RunResult =
@@ -2000,4 +2003,99 @@ fn campaign_slice_filtering_primary_experiment_dedup_and_shared_splits() {
         .rows
         .iter()
         .all(|r| r.status == AttemptStatus::Completed));
+}
+
+#[test]
+fn split_json_written_in_run_seed_folder_and_repaired_on_resume() {
+    let tmp = TempDir::new("split_in_seed_folder");
+    let data = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data);
+    write_synthetic_classification_datasets(&data);
+
+    // 1. Standalone numbered regression run writes split.json inside run_001_42/.
+    let single_out = tmp.path().join("single_reg");
+    let mut single_cfg = SingleRunConfig::regression_template("reg_header", &data, &single_out);
+    single_cfg.pop_size = 10;
+    single_cfg.n_iter = 4;
+    single_cfg.split_seed = 42;
+    single_cfg.output.numbered_runs = Some(true);
+    single_cfg.output.save_predictions = Some(false);
+    let single_res = slim_gsgp::execute_single_run(
+        &single_cfg,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .expect("standalone numbered run");
+    assert_eq!(
+        single_res.artifact_dir.as_deref(),
+        Some("reg_header/slim/plus_sig2/run_001_42")
+    );
+    let single_dir = single_out.join("reg_header/slim/plus_sig2/run_001_42");
+    let single_split =
+        StratifiedSplit::load_from_file(&single_dir.join("split.json")).expect("run split.json");
+    let shared_reg_split = StratifiedSplit::load_from_file(
+        &single_out.join("splits/reg_header_random_seed42.json"),
+    )
+    .expect("shared reg split");
+    assert_eq!(single_split, shared_reg_split);
+    assert_eq!(single_split.dataset, "reg_header");
+    assert_eq!(single_split.split_seed, 42);
+    assert_eq!(single_split.split_hash, single_res.split_hash);
+
+    // 2. Numbered binary classification sweep writes split.json in each seed folder and
+    //    restores it on resume if removed.
+    let sweep_out = tmp.path().join("cls_sweep");
+    let mut sweep_cfg = build_classification_campaign(
+        &data,
+        &sweep_out,
+        ExecutionMode::Threads,
+        OutputConfig {
+            numbered_runs: Some(true),
+            save_predictions: Some(false),
+            ..OutputConfig::default()
+        },
+    );
+    sweep_cfg.experiments.truncate(1);
+    sweep_cfg.experiments[0].datasets = vec!["ds_header".into()];
+    sweep_cfg.experiments[0].max_depths = vec![Some(10)];
+    sweep_cfg.experiments[0].split_seeds = vec![42, 43];
+    let report = run_campaign(&sweep_cfg).expect("classification sweep");
+    assert_eq!(report.completed, 2);
+
+    for (idx, seed) in [(1usize, 42u64), (2usize, 43u64)] {
+        let seed_dir = sweep_out.join(format!("ds_header/slim/plus_sig2/run_{idx:03}_{seed}"));
+        let run_split =
+            StratifiedSplit::load_from_file(&seed_dir.join("split.json")).expect("seed split.json");
+        let shared_split =
+            StratifiedSplit::load_from_file(&sweep_out.join(format!("splits/ds_header_seed{seed}.json")))
+                .expect("shared cls split");
+        let result: RunResult =
+            serde_json::from_slice(&fs::read(seed_dir.join("result.json")).unwrap()).unwrap();
+        assert_eq!(run_split, shared_split);
+        assert_eq!(run_split.split_seed, seed);
+        assert_eq!(run_split.split_hash, result.split_hash);
+    }
+
+    // Deleting split.json from run_001_42 causes resume to repair only that run.
+    let first_split_path = sweep_out.join("ds_header/slim/plus_sig2/run_001_42/split.json");
+    fs::remove_file(&first_split_path).unwrap();
+    let repaired = run_campaign(&sweep_cfg).expect("resume after removing split.json");
+    assert_eq!(repaired.completed, 2);
+    assert_eq!(repaired.skipped_existing, 1);
+    let restored_split =
+        StratifiedSplit::load_from_file(&first_split_path).expect("restored split.json");
+    assert_eq!(restored_split.split_seed, 42);
+
+    // 3. Minimal profile still creates no per-run folders.
+    let min_out = tmp.path().join("cls_minimal");
+    let mut min_cfg = sweep_cfg.clone();
+    min_cfg.output_dir = min_out.clone();
+    min_cfg.output = OutputConfig {
+        numbered_runs: Some(true),
+        ..OutputConfig::with_profile(OutputProfile::Minimal)
+    };
+    let min_report = run_campaign(&min_cfg).expect("minimal numbered sweep");
+    assert_eq!(min_report.completed, 2);
+    assert!(!min_out.join("ds_header").exists());
+    assert!(!min_out.join("runs").exists());
 }

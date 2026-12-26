@@ -1952,6 +1952,11 @@ fn execute_single_run_inner(
     };
     if writes_any_per_run_file {
         fs::create_dir_all(&artifact_dir)?;
+        save_json_with_compact(
+            &artifact_dir.join(output::SPLIT),
+            &split,
+            resolved_output.compact_json,
+        )?;
     }
 
     if resolved_output.save_per_gen {

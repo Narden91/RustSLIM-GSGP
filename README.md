@@ -1,20 +1,72 @@
 # RustSLIM-GSGP
 
-Fit symbolic models for regression and binary classification with `slim_gsgp`. Train a model in Rust or run a JSON experiment with `slim_campaign`.
+[![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.2.0-orange?logo=rust)](Cargo.toml)
+[![Docs](https://img.shields.io/badge/docs-docs.rs-blue?logo=docs.rs)](https://docs.rs/slim_gsgp)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584?logo=rust)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
+[![Manuscript](https://img.shields.io/badge/manuscript-ACM%20TELO%20%28in%20prep%29-6f42c1)](#citation)
 
-[Install](docs/installation.md) · [Rust API](docs/rust.md) · [Command line](docs/cli.md) · [Example figures](docs/figures/captions.md) · [MIT license](LICENSE)
+Deterministic multi-threaded Rust library (`slim_gsgp`) and JSON experiment runner (`slim_campaign`) for symbolic regression and binary classification with Standard GP, Standard GSGP, and all six SLIM-GSGP variants.
 
-See [release reproduction and performance](docs/reproduction.md), [Rust operator, scaling, and budget studies](docs/rust-study.md), and [dataset redistribution terms](docs/redistribution.md).
+[Installation](#installation) · [Rust API](#fit-a-model-in-rust) · [Command Line](#run-an-experiment) · [Datasets](#datasets) · [Documentation](#documentation) · [Citation](#citation)
 
-## Fit a model in Rust
+## Highlights
 
-Use Rust 1.80 or later. For a project beside this checkout, add the crate from your application directory.
+- **Three evolutionary families**: Standard GP, Standard GSGP (four geometric semantic mutators plus topological DAG crossover), and all six SLIM-GSGP variants (`SLIM+SIG2`, `SLIM+SIG1`, `SLIM+ABS`, `SLIM*SIG2`, `SLIM*SIG1`, `SLIM*ABS`).
+- **Regression and binary classification**: Built-in `rmse`, `mse`, `mae`, `mae_int`, `r2`, `sigmoid_rmse`, and `balanced_sigmoid_rmse`, alongside stratified splits, optional feature scaling, minority encoding, SMOTE oversampling, and confusion matrices.
+- **Thread-count-invariant determinism**: Separates sequential `ChaCha8Rng` planning from Rayon parallel tiled evaluation (`TILE = 256`) and deterministic population assembly, with five runtime dependencies and runtime AVX2+FMA sigmoid / SSE4.1 `mae_int` kernels.
+- **Model inspection and Search Trajectory Networks (STNs)**: Exact IEEE-754-safe expression simplification, infix/LaTeX/DOT/tree formatters, leave-one-block-out (LOO) block ablation, and native Genotype, Phenotype, and Structural STNs.
+- **Reproducible experiment runner**: Validate, run, slice, and resume single experiments or multi-seed sweeps via `slim_campaign` with SHA-256 dataset and split hashes, generation histories, and reloadable models.
+
+## Installation
+
+Requires **Rust 1.80 or later** (Edition 2021).
+
+### Add `slim_gsgp` to a Rust project
+
+From an application beside a local checkout of this repository:
 
 ```sh
+# Includes the default `datasets` feature (16 embedded benchmark datasets)
+cargo add slim_gsgp --path ../RustSLIM-GSGP
+
+# Omit embedded datasets when supplying your own data
 cargo add slim_gsgp --path ../RustSLIM-GSGP --no-default-features
 ```
 
-Copy this example into `src/main.rs` and run `cargo run --release`. It uses four row sums as targets and prints a prediction for a new row. This small run demonstrates the API. Use a held-out test set to measure accuracy.
+Or add the dependency directly in `Cargo.toml`:
+
+```toml
+[dependencies]
+slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
+```
+
+Once `0.2.0` is published on crates.io:
+
+```sh
+cargo add slim_gsgp@0.2.0
+```
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `datasets` | Yes | Embeds 16 benchmark datasets under `slim_gsgp::datasets` (15 regression, 1 binary classification). Required by 7 Cargo examples; `examples/grokking.rs` builds without it. |
+| `--no-default-features` | No | Omits embedded datasets while keeping all solvers, CSV/TXT loaders, explainability, STN tools, and campaign runner. |
+
+### Build the CLI executable
+
+From the repository root:
+
+```sh
+cargo build --release --bin slim_campaign
+```
+
+Use `./target/release/slim_campaign` on Linux and macOS, or `.\target\release\slim_campaign.exe` on Windows. See [docs/installation.md](docs/installation.md) for full install options.
+
+## Fit a model in Rust
+
+### Minimal regression example
+
+Copy this snippet into `src/main.rs` and run `cargo run --release`. It trains without external data files and predicts on a new row. Use a held-out test set to measure generalization error.
 
 ```rust
 use slim_gsgp::{slim, Matrix, SlimConfig};
@@ -42,47 +94,119 @@ fn main() -> slim_gsgp::Result<()> {
 }
 ```
 
-Each row needs one target. Keep the same feature order at prediction time. The two `None` arguments omit validation data.
+Each row requires one target, and prediction inputs must keep the same column order. The two `None` arguments omit validation data. For a full train/validation/test split on a bundled dataset, see [examples/slim.rs](examples/slim.rs).
 
-For a real dataset, enable the default `datasets` feature. The [SLIM example](examples/slim.rs) splits the data, prints the model and scores the held-out test set.
+### Explain a SLIM model and build a Genotype STN
+
+Capture the elite trajectory during training, run exact leave-one-block-out ablation, and assemble a Search Trajectory Network in Rust:
+
+```rust
+use slim_gsgp::{
+    explain_slim_on_data, format_slim_tree, slim_with_trajectory, FitnessKind, FitnessMetric,
+    FormatOptions, LocationMode, Matrix, SlimConfig, StnBuilder,
+};
+
+fn main() -> slim_gsgp::Result<()> {
+    let x = Matrix::from_rows(&[
+        vec![1.0, 2.0],
+        vec![2.0, 1.0],
+        vec![3.0, 4.0],
+        vec![4.0, 3.0],
+    ])?;
+    let y = [3.0, 3.0, 7.0, 7.0];
+    let config = SlimConfig {
+        pop_size: 16,
+        n_iter: 10,
+        seed: 74,
+        ..SlimConfig::default()
+    };
+
+    let (model, trajectory) =
+        slim_with_trajectory(&x, &y, None, None, &config, "SLIM+SIG2", "seed74")?;
+    let opts = FormatOptions {
+        feature_names: Some(&["a", "b"]),
+        ..FormatOptions::default()
+    };
+    println!("{}", format_slim_tree(&model, &opts)?);
+
+    let report = explain_slim_on_data(
+        &model,
+        &x,
+        &y,
+        &FitnessMetric::Builtin(FitnessKind::Rmse),
+        true,
+        &opts,
+    )?;
+    println!("Full RMSE = {:?}", report.full_fitness);
+
+    let mut stn = StnBuilder::new(LocationMode::Genotype);
+    stn.add_trajectory(&trajectory)?;
+    let graph = stn.build()?;
+    println!("STN nodes = {}, edges = {}", graph.metrics.n_nodes, graph.metrics.n_edges);
+    Ok(())
+}
+```
+
+To execute JSON configs directly from Rust, call `run_from_config_file` or `run_from_config_str`. Run `cargo doc --no-deps --open` for the local API reference, or read [docs/rust.md](docs/rust.md).
 
 ## Run an experiment
 
 Run these commands from the repository root with the default features.
 
 ```sh
-# Predict concrete strength
+# Regression: concrete compressive strength
 cargo run --release -- config.json
 
-# Run binary classification
+# Binary classification: Wisconsin breast cancer (stratified split)
 cargo run --release -- configs/classification_slim.json
+
+# Binary classification: Hill-Valley benchmark
+cargo run --release -- configs/classification_telo.json
 ```
 
-The [starter configuration](config.json) saves metrics, generation history and the final model in `results/concrete_strength/slim/plus_sig2/run_001_42/`. Each new run gets the next number. Open `per_gen.csv` to follow evolution. For binary classification, see the [confusion matrices](docs/results.md#binary-classification-confusion-matrices) in `result.json`.
+The [starter configuration](config.json) writes metrics, generation history, and the final model under `results/concrete_strength/slim/plus_sig2/run_001_42/`. Open `per_gen.csv` to inspect evolution, `result.json` for scores and [binary classification confusion matrices](docs/results.md#binary-classification-confusion-matrices), or plot the saved SLIM model with `python scripts/plot_tree.py <run_dir>`.
 
-### Repeat a fit on one split
+### Repeat fits and run sweeps
 
-The [20-run example](configs/repeat_slim.json) uses 20 model seeds and the same test rows for every fit.
+Use [configs/repeat_slim.json](configs/repeat_slim.json) to compare 20 model seeds on one fixed split, or run a multi-algorithm sweep with [configs/regression_sweep.json](configs/regression_sweep.json) and [configs/classification_sweep.json](configs/classification_sweep.json):
 
 ```sh
+# Validate settings and count runs before executing
+cargo run --release -- inspect-config --config configs/regression_sweep.json
+
+# Run 20 repeated SLIM fits on one split (re-run the same command to resume)
 cargo run --release -- configs/repeat_slim.json
+
+# Check live progress of a sweep
+cargo run --release -- status --out-dir results/campaigns/repeat_slim
 ```
 
-Open `results/campaigns/repeat_slim/results.csv` to compare runs. The `artifact_dir` column locates each model under `results/`. Run the command again to resume. See [sweeps](docs/sweeps.md) to vary the split too.
+Open `results/campaigns/<campaign_name>/results.csv` to compare runs; the `artifact_dir` column points to each run folder under `results/`. See [docs/cli.md](docs/cli.md) and [docs/sweeps.md](docs/sweeps.md) for slicing flags (`--experiment`, `--dataset`, `--workers`, `--mode`).
 
-## Choose an algorithm
+## Algorithms
 
-| Algorithm | Model | Run from the repository root |
+| Algorithm | Model structure | Example from repository root |
 | --- | --- | --- |
-| [Genetic programming (GP)](examples/gp.rs) | An expression tree | `cargo run --release --example gp` |
-| [Geometric semantic genetic programming (GSGP)](examples/gsgp.rs) | A combination of trees built by semantic operators | `cargo run --release --example gsgp` |
-| [SLIM-GSGP](examples/slim.rs) | A tree with blocks that mutation can add or remove | `cargo run --release --example slim` |
+| [Standard GP](examples/gp.rs) | Single expression tree evolved with subtree crossover and mutation | `cargo run --release --example gp` |
+| [Standard GSGP](examples/gsgp.rs) | Semantic combination DAG built by geometric semantic crossover and mutation | `cargo run --release --example gsgp` |
+| [SLIM-GSGP](examples/slim.rs) | Base expression tree plus bounded delta blocks added (inflate) or removed (deflate) by mutation | `cargo run --release --example slim` |
 
-SLIM-GSGP starts with an expression tree. Inflation adds a block to the model, and deflation removes one. You can [inspect each block](docs/figures/model_blocks.pdf) and measure how much it changes prediction error.
+SLIM-GSGP keeps model size bounded while remaining inspectable. You can [inspect each block](docs/figures/model_blocks.pdf) and compute exact leave-one-block-out error changes via `explain_slim_on_data`.
+
+## Datasets
+
+Both regression and binary classification datasets live directly under `data/` and are ready to use from a repository checkout:
+
+| Task | Directory | Available files | Crate-embedded (`datasets` feature) | Example config |
+| --- | --- | --- | --- | --- |
+| Regression | [data/regression/](data/regression/) | 16 datasets (`airfoil`, `bike_sharing_day`, `bioavailability`, `boston`, `concrete_slump`, `concrete_strength`, `diabetes`, `efficiency_cooling`, `efficiency_heating`, `forest_fires`, `istanbul`, `ld50`, `liver`, `parkinson_total_UPDRS`, `ppb`, `resid_build_sale_price`) | 15 (all except `liver`) | [configs/regression_slim.json](configs/regression_slim.json) |
+| Binary classification | [data/classification/](data/classification/) | 19 datasets (`blood`, `breast_cancer`, `clima`, `eeg`, `fertility`, `gina`, `hill`, `ilpd`, `kc1`, `liver`, `musk1`, `ozone`, `pc1`, `pc3`, `qsar`, `retinopathy`, `scene`, `spam`, `spect`) | 1 (`breast_cancer`) | [configs/classification_slim.json](configs/classification_slim.json) |
+
+You can also pass any whitespace- or comma-delimited numeric `.csv` or `.txt` file with the target in the last column using `data_dir` + `dataset` (or `dataset_path`). See [data/README.md](data/README.md), [docs/datasets.md](docs/datasets.md), and [docs/redistribution.md](docs/redistribution.md) for format rules, splitting advice, and third-party source attributions.
 
 ## How inflation affects error and model size
 
-On the heating load dataset, the higher inflation probability gave lower median test error and larger models.
+On the heating load dataset, the higher inflation probability produced lower median test error and larger models.
 
 | Inflation probability | Median test RMSE (IQR) | Median blocks (IQR) |
 | ---: | ---: | ---: |
@@ -93,13 +217,36 @@ On the heating load dataset, the higher inflation probability gave lower median 
 
 Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show runs, thick lines show medians, and bands show interquartile ranges (IQR). The dotted line marks the error from predicting the training mean.
 
-[Reproduce the study](docs/plotting.md) · [Compare model sizes](docs/figures/size_by_generation.pdf) · [Inspect paired results](docs/figures/paired_test_rmse.pdf)
+[Reproduce the study](docs/plotting.md) · [Compare model sizes](docs/figures/size_by_generation.pdf) · [Inspect paired results](docs/figures/paired_test_rmse.pdf) · [Figure captions](docs/figures/captions.md)
 
-## Experiment guides
+## Documentation
 
-| Task | Guide |
+| Topic | Guide |
 | --- | --- |
-| Prepare a file or choose a benchmark | [Datasets](docs/datasets.md) |
-| Set the objective, split and model parameters | [Configuration](docs/configuration.md) |
-| Compare settings across runs | [Sweeps](docs/sweeps.md) |
-| Read metrics or repeat a run | [Results](docs/results.md) |
+| Install crate, features, and prebuilt binary | [docs/installation.md](docs/installation.md) |
+| Direct Rust solvers, observers, telemetry, and memory estimates | [docs/rust.md](docs/rust.md) |
+| CLI subcommands, overrides, and sweep slicing | [docs/cli.md](docs/cli.md) |
+| Single-run JSON configuration fields | [docs/configuration.md](docs/configuration.md) |
+| Multi-seed repeats and experiment sweeps | [docs/sweeps.md](docs/sweeps.md) |
+| Output layout, confusion matrices, tree plotting, and determinism | [docs/results.md](docs/results.md) |
+| Dataset formatting, split strategies, and Liver / TELO presets | [docs/datasets.md](docs/datasets.md) · [data/README.md](data/README.md) |
+| Study figures, release reproduction, and operator studies | [docs/plotting.md](docs/plotting.md) · [docs/reproduction.md](docs/reproduction.md) · [docs/rust-study.md](docs/rust-study.md) |
+| Third-party dataset attributions and redistribution terms | [docs/redistribution.md](docs/redistribution.md) |
+
+## Citation
+
+If you use `RustSLIM-GSGP` (`slim_gsgp`) in academic work, cite the software and accompanying manuscript (update the venue and DOI once published):
+
+```bibtex
+@software{nardone2026rustslimgsgp,
+  author  = {Nardone, Emanuele},
+  title   = {RustSlimGSGP: Deterministic Multi-Threaded SLIM-GSGP with Block Ablation and Search Trajectory Networks},
+  year    = {2026},
+  version = {0.2.0},
+  note    = {Rust crate \texttt{slim\_gsgp}; manuscript in preparation for ACM Trans. Evol. Learn. Optim.}
+}
+```
+
+## License
+
+Dual-notice [MIT License](LICENSE) (Copyright (c) 2026 Emanuele Nardone; Copyright (c) 2024 DALabNOVA). Benchmark datasets carry separate upstream terms documented in [docs/redistribution.md](docs/redistribution.md).

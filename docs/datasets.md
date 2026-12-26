@@ -19,9 +19,9 @@ For classification, include both classes. Use labels 0 and 1 or enable [minority
 
 ## Run a local SLIM_ACM_TELO experiment
 
-Place the cleaned `hill.txt` in `data/classification/`. Git ignores the local benchmark files.
+The cleaned classification files (including `hill.txt`) are available in `data/classification/`.
 Use tab-separated numbers without a header and put the binary label last. Remove any same-name CSV because it takes precedence.
-For a bundled dataset, use [breast_cancer](../configs/classification_slim.json).
+For a crate-embedded dataset, use [breast_cancer](../configs/classification_slim.json).
 
 The benchmark excludes incomplete rows, keeps one copy of each numeric row and excludes both labels when identical inputs have conflicting labels.
 These exclusions change class frequencies. Report results separately from runs on the original datasets.

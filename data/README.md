@@ -54,10 +54,10 @@ Saved indices refer to row positions. After editing a dataset, use a new split d
 Check that each row belongs to exactly one partition and that no group crosses the split.
 Save the dataset checksum and split hash with the [run results](../docs/results.md).
 
-## Local Liver experiments
+## Liver experiments
 
 Both Liver presets predict alcohol consumption. The [UCI Liver Disorders dataset](https://archive.ics.uci.edu/dataset/60/liver+disorders) provides no disease diagnosis.
-Git ignores the two local TXT files. To recreate them from `bupa.data`, set aside column seven, the original split selector.
+Both TXT files are included in `data/regression/liver.txt` and `data/classification/liver.txt`. To recreate them from `bupa.data`, set aside column seven, the original split selector.
 Keep the first occurrence of each distinct six-column row in source order. Removing four repeats leaves 341 observations.
 
 Keep the first five predictors in source order (`mcv`, `alkphos`, `sgpt`, `sgot`, `gammagt`).

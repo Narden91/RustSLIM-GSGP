@@ -731,6 +731,7 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
         p_xo: 0.0,
         mutator: GsgpMutatorKind::StandardTwoTrees,
         reconstruct: true,
+        clamp_semantics: true,
     };
     assert!(matches!(
         bad_gsgp.validate(),
@@ -742,6 +743,8 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
     bad_gp.algorithm = AlgorithmConfig::Gp {
         max_depth: 5,
         p_xo: 0.8,
+        parsimony_coefficient: 0.0,
+        lexicographic_parsimony: false,
     };
     assert!(matches!(
         bad_gp.validate(),
@@ -1005,6 +1008,7 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
         p_xo: 0.2,
         mutator: GsgpMutatorKind::ProductOneTree,
         reconstruct: true,
+        clamp_semantics: true,
     };
     assert!(reg_gsgp.to_slim_config().is_err());
     assert!(reg_gsgp.to_gp_config().is_err());
@@ -1025,6 +1029,8 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
     reg_gp.algorithm = AlgorithmConfig::Gp {
         max_depth: 6,
         p_xo: 0.75,
+        parsimony_coefficient: 0.0,
+        lexicographic_parsimony: false,
     };
     assert!(reg_gp.to_slim_config().is_err());
     assert!(reg_gp.to_gsgp_config().is_err());
@@ -1080,6 +1086,8 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
     cls_gp.algorithm = AlgorithmConfig::Gp {
         max_depth: 5,
         p_xo: 0.8,
+        parsimony_coefficient: 0.0,
+        lexicographic_parsimony: false,
     };
     let cls_gp_cfg = cls_gp.to_gp_config().unwrap();
     let cls_gp_elite = gp(&cx_tr, &cy_tr, Some(&cx_te), Some(&cy_te), &cls_gp_cfg).unwrap();
@@ -1386,6 +1394,7 @@ fn execution_params_hash_sensitivity_and_invariance() {
         p_xo: 0.0,
         mutator: GsgpMutatorKind::ProductTwoTrees,
         reconstruct: true,
+        clamp_semantics: true,
     };
     assert_ne!(
         gsgp_a.execution_params_hash().unwrap(),
@@ -1469,5 +1478,133 @@ fn config_document_detects_single_campaign_bom_and_errors() {
     assert!(matches!(
         ConfigDocument::from_json_str(invalid_single),
         Err(SlimError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn v03_config_fields_parsimony_clamp_early_stopping_validate_and_hash() {
+    use slim_gsgp::EarlyStoppingConfig;
+
+    // 1. Legacy JSON without v0.3.0 fields defaults cleanly.
+    let legacy_gp = r#"{
+        "dataset": "housing",
+        "data_dir": "data",
+        "output_dir": "out",
+        "objective": "rmse",
+        "algorithm": { "type": "gp", "max_depth": 10, "p_xo": 0.7 }
+    }"#;
+    let gp_parsed = SingleRunConfig::from_json_str(legacy_gp).unwrap();
+    assert_eq!(
+        gp_parsed.algorithm,
+        AlgorithmConfig::Gp {
+            max_depth: 10,
+            p_xo: 0.7,
+            parsimony_coefficient: 0.0,
+            lexicographic_parsimony: false,
+        }
+    );
+    assert_eq!(gp_parsed.early_stopping, EarlyStoppingConfig::default());
+
+    let legacy_gsgp = r#"{
+        "dataset": "housing",
+        "data_dir": "data",
+        "output_dir": "out",
+        "objective": "rmse",
+        "algorithm": { "type": "gsgp" }
+    }"#;
+    let gsgp_parsed = SingleRunConfig::from_json_str(legacy_gsgp).unwrap();
+    assert!(matches!(
+        gsgp_parsed.algorithm,
+        AlgorithmConfig::Gsgp {
+            clamp_semantics: true,
+            ..
+        }
+    ));
+
+    // 2. Converters propagate v0.3.0 fields.
+    let mut custom_gp = gp_parsed.clone();
+    custom_gp.algorithm = AlgorithmConfig::Gp {
+        max_depth: 8,
+        p_xo: 0.6,
+        parsimony_coefficient: 0.01,
+        lexicographic_parsimony: true,
+    };
+    custom_gp.early_stopping = EarlyStoppingConfig {
+        validation_fraction: Some(0.2),
+        patience: Some(3),
+        min_delta: 0.001,
+        target_fitness: Some(0.05),
+    };
+    let gp_cfg = custom_gp.to_gp_config().unwrap();
+    assert_eq!(gp_cfg.parsimony_coefficient, 0.01);
+    assert!(gp_cfg.lexicographic_parsimony);
+    assert_eq!(gp_cfg.early_stopping, custom_gp.early_stopping);
+
+    let mut custom_gsgp = gsgp_parsed.clone();
+    if let AlgorithmConfig::Gsgp {
+        clamp_semantics, ..
+    } = &mut custom_gsgp.algorithm
+    {
+        *clamp_semantics = false;
+    }
+    let gsgp_cfg = custom_gsgp.to_gsgp_config().unwrap();
+    assert!(!gsgp_cfg.clamp_semantics);
+
+    // 3. Invalid v0.3.0 config invariants rejected.
+    let mut bad_parsimony = custom_gp.clone();
+    if let AlgorithmConfig::Gp {
+        parsimony_coefficient,
+        ..
+    } = &mut bad_parsimony.algorithm
+    {
+        *parsimony_coefficient = -0.1;
+    }
+    assert!(matches!(
+        bad_parsimony.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut bad_val_norecon = custom_gsgp.clone();
+    if let AlgorithmConfig::Gsgp { reconstruct, .. } = &mut bad_val_norecon.algorithm {
+        *reconstruct = false;
+    }
+    bad_val_norecon.early_stopping.validation_fraction = Some(0.2);
+    assert!(matches!(
+        bad_val_norecon.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // 4. execution_params_hash reacts to all v0.3.0 fields.
+    let h_gp_base = gp_parsed.execution_params_hash().unwrap();
+    let mut gp_lex = gp_parsed.clone();
+    if let AlgorithmConfig::Gp {
+        lexicographic_parsimony,
+        ..
+    } = &mut gp_lex.algorithm
+    {
+        *lexicographic_parsimony = true;
+    }
+    assert_ne!(gp_lex.execution_params_hash().unwrap(), h_gp_base);
+
+    let mut gp_es = gp_parsed.clone();
+    gp_es.early_stopping.patience = Some(2);
+    assert_ne!(gp_es.execution_params_hash().unwrap(), h_gp_base);
+
+    assert_ne!(
+        gsgp_parsed.execution_params_hash().unwrap(),
+        custom_gsgp.execution_params_hash().unwrap()
+    );
+
+    // 5. Unknown fields inside early_stopping still rejected by deny_unknown_fields.
+    let bad_es_json = r#"{
+        "dataset": "housing",
+        "output_dir": "out",
+        "objective": "rmse",
+        "algorithm": {"type": "gp"},
+        "early_stopping": {"patience": 3, "bogus": 1}
+    }"#;
+    assert!(matches!(
+        SingleRunConfig::from_json_str(bad_es_json),
+        Err(SlimError::Serialization(_))
     ));
 }

@@ -7,8 +7,9 @@ use super::operators::{
 use crate::algorithms::common::FxHasher;
 use crate::fitness::evaluate_fitness;
 use crate::fs_io::{load_json, opt_f64_serde, save_json_atomic};
+use crate::functions::clamp_slice_in_place;
 use crate::tree::{EvalScratch, ExprNode};
-use crate::types::{FitnessMetric, Matrix, Result, SlimError};
+use crate::types::{FitnessMetric, Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::check_n_features;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
@@ -263,6 +264,8 @@ pub struct GsgpTree {
     pub test_fitness: Option<f64>,
     /// Expected number of input features (`x.n_cols()`), validated in [`Self::predict`] when `Some`.
     pub n_features: Option<usize>,
+    /// Whether intermediate DAG semantic operations clamp outputs to `[CLAMP_MIN, CLAMP_MAX]`.
+    pub clamped: bool,
 }
 
 impl GsgpTree {
@@ -280,6 +283,7 @@ impl GsgpTree {
             fitness: None,
             test_fitness: None,
             n_features,
+            clamped: false,
         }
     }
 
@@ -307,7 +311,7 @@ impl GsgpTree {
             ));
         };
         check_n_features(self.n_features, x)?;
-        predict_dag_with_stats(root, x, scratch).map(|(values, _)| values)
+        predict_dag_with_stats(root, x, scratch, self.clamped).map(|(values, _)| values)
     }
 
     /// Evaluates cached training or testing semantics against `y` and stores the fitness.
@@ -465,6 +469,8 @@ struct SerializedGsgpTree {
     test_fitness: Option<f64>,
     #[serde(default)]
     n_features: Option<usize>,
+    #[serde(default)]
+    clamped: bool,
 }
 
 impl Serialize for GsgpTree {
@@ -483,6 +489,7 @@ impl Serialize for GsgpTree {
             fitness: self.fitness,
             test_fitness: self.test_fitness,
             n_features: self.n_features,
+            clamped: self.clamped,
         };
         wire.serialize(serializer)
     }
@@ -511,6 +518,7 @@ impl<'de> Deserialize<'de> for GsgpTree {
             fitness: wire.fitness,
             test_fitness: wire.test_fitness,
             n_features: wire.n_features,
+            clamped: wire.clamped,
         })
     }
 }
@@ -657,6 +665,7 @@ fn predict_dag_with_stats(
     root: &Arc<GsgpNode>,
     x: &Matrix,
     scratch: &mut EvalScratch,
+    clamped: bool,
 ) -> Result<(Vec<f64>, usize)> {
     let DagPlan {
         order,
@@ -687,11 +696,17 @@ fn predict_dag_with_stats(
                         consumers[p1] = 0;
                         let mut buf = slots[p1].take().expect("parent evaluated");
                         apply_self_crossover_in_place(&mut buf, &r1_buf);
+                        if clamped {
+                            clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
+                        }
                         slots[id] = Some(buf);
                     } else {
                         let p = slots[p1].as_deref().expect("parent evaluated");
                         let mut out = pop_or_alloc(&mut recycled, n_rows);
                         geometric_crossover_semantics_into(p, p, &r1_buf, &mut out);
+                        if clamped {
+                            clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
+                        }
                         consumers[p1] -= 2;
                         slots[id] = Some(out);
                         live += 1;
@@ -701,6 +716,9 @@ fn predict_dag_with_stats(
                     let mut buf = slots[p1].take().expect("p1 evaluated");
                     let p2_sem = slots[p2].as_deref().expect("p2 evaluated");
                     apply_crossover_in_place(&mut buf, p2_sem, &r1_buf, true);
+                    if clamped {
+                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
+                    }
                     release_parent(p2, &mut consumers, &mut slots, &mut live, &mut recycled);
                     slots[id] = Some(buf);
                 } else if consumers[p2] == 1 {
@@ -708,6 +726,9 @@ fn predict_dag_with_stats(
                     let mut buf = slots[p2].take().expect("p2 evaluated");
                     let p1_sem = slots[p1].as_deref().expect("p1 evaluated");
                     apply_crossover_in_place(&mut buf, p1_sem, &r1_buf, false);
+                    if clamped {
+                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
+                    }
                     consumers[p1] -= 1;
                     slots[id] = Some(buf);
                 } else {
@@ -715,6 +736,9 @@ fn predict_dag_with_stats(
                     let p2_sem = slots[p2].as_deref().expect("p2 evaluated");
                     let mut out = pop_or_alloc(&mut recycled, n_rows);
                     geometric_crossover_semantics_into(p1_sem, p2_sem, &r1_buf, &mut out);
+                    if clamped {
+                        clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
+                    }
                     consumers[p1] -= 1;
                     consumers[p2] -= 1;
                     slots[id] = Some(out);
@@ -737,11 +761,17 @@ fn predict_dag_with_stats(
                     consumers[pid] = 0;
                     let mut buf = slots[pid].take().expect("parent evaluated");
                     apply_two_tree_in_place(&mut buf, &r1_buf, &r2_buf, *ms, *product);
+                    if clamped {
+                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
+                    }
                     slots[id] = Some(buf);
                 } else {
                     let p = slots[pid].as_deref().expect("parent evaluated");
                     let mut out = pop_or_alloc(&mut recycled, n_rows);
                     apply_two_tree_mutation_into(p, &r1_buf, &r2_buf, *ms, *product, &mut out);
+                    if clamped {
+                        clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
+                    }
                     consumers[pid] -= 1;
                     slots[id] = Some(out);
                     live += 1;
@@ -758,11 +788,17 @@ fn predict_dag_with_stats(
                     consumers[pid] = 0;
                     let mut buf = slots[pid].take().expect("parent evaluated");
                     apply_one_tree_in_place(&mut buf, &r1_buf, *ms, *product);
+                    if clamped {
+                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
+                    }
                     slots[id] = Some(buf);
                 } else {
                     let p = slots[pid].as_deref().expect("parent evaluated");
                     let mut out = pop_or_alloc(&mut recycled, n_rows);
                     apply_one_tree_mutation_into(p, &r1_buf, *ms, *product, &mut out);
+                    if clamped {
+                        clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
+                    }
                     consumers[pid] -= 1;
                     slots[id] = Some(out);
                     live += 1;
@@ -1051,7 +1087,7 @@ mod tests {
         // sigmoid(0.0) == 0.5 => exact average of x0 and x1 at every layer.
         let root = tree.structure.as_ref().unwrap();
         let mut scratch = EvalScratch::new();
-        let (preds, peak_live) = predict_dag_with_stats(root, &x, &mut scratch).unwrap();
+        let (preds, peak_live) = predict_dag_with_stats(root, &x, &mut scratch, false).unwrap();
         approx_eq_slice(&preds, &[1.5, -0.25, 0.5], 1e-12);
         // Evicting consumed intermediates keeps peak live memo entries O(width), not O(|DAG|).
         assert!(
@@ -1081,7 +1117,7 @@ mod tests {
             random_tree: ExprNode::Constant(1.5),
         });
         let mut scratch = EvalScratch::new();
-        let (preds, peak_live) = predict_dag_with_stats(&self_xo, &x, &mut scratch).unwrap();
+        let (preds, peak_live) = predict_dag_with_stats(&self_xo, &x, &mut scratch, false).unwrap();
         approx_eq_slice(&preds, &[3.0, -5.0], 1e-12);
         assert_eq!(peak_live, 1);
     }
@@ -1104,7 +1140,7 @@ mod tests {
         assert_eq!(node.as_ref(), node.as_ref());
 
         let mut scratch = EvalScratch::new();
-        let (preds, peak_live) = predict_dag_with_stats(&node, &x, &mut scratch).unwrap();
+        let (preds, peak_live) = predict_dag_with_stats(&node, &x, &mut scratch, false).unwrap();
         approx_eq_slice(&preds, &[2.0, -1.0], 1e-12);
         assert_eq!(peak_live, 1);
         drop(node);
@@ -1153,6 +1189,7 @@ mod tests {
             fitness: Some(f64::INFINITY),
             test_fitness: Some(f64::NAN),
             n_features: Some(3),
+            clamped: false,
         };
         let json = serde_json::to_string(&corrupt).unwrap();
         let restored: GsgpTree = serde_json::from_str(&json).unwrap();
@@ -1243,6 +1280,7 @@ mod tests {
             fitness: None,
             test_fitness: None,
             n_features: None,
+            clamped: false,
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_empty).is_err());
@@ -1262,6 +1300,7 @@ mod tests {
             fitness: None,
             test_fitness: None,
             n_features: None,
+            clamped: false,
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_cycle).is_err());
@@ -1276,6 +1315,7 @@ mod tests {
             fitness: None,
             test_fitness: None,
             n_features: None,
+            clamped: false,
         })
         .unwrap();
         assert!(serde_json::from_str::<GsgpTree>(&bad_root).is_err());
@@ -1352,7 +1392,7 @@ mod tests {
         });
 
         let mut scratch = EvalScratch::new();
-        let (dag_out, _) = predict_dag_with_stats(&m1, &x, &mut scratch).unwrap();
+        let (dag_out, _) = predict_dag_with_stats(&m1, &x, &mut scratch, false).unwrap();
 
         // Direct reference evaluation without buffer reuse.
         let s_b1 = b1_expr.eval(&x).unwrap();

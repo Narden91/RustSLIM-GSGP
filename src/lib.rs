@@ -66,6 +66,35 @@
 //! # Ok::<(), slim_gsgp::SlimError>(())
 //! ```
 //!
+//! # Statistical Analysis, Calibration, and GP Explainability
+//!
+//! Version `0.3.0` adds zero-dependency descriptive and paired inferential statistics ([`stats`]),
+//! proper binary scoring rules and Youden thresholding ([`log_loss_scores`], [`brier_score_scores`],
+//! [`optimal_threshold_youden`]), leakage-free validation early stopping ([`EarlyStoppingConfig`]),
+//! and full GP tree explainability ([`explain_gp`], [`explain_gp_on_data`]).
+//!
+//! ```rust
+//! use slim_gsgp::{
+//!     brier_score_scores, log_loss_scores, optimal_threshold_youden, summarize_sample,
+//!     wilcoxon_signed_rank,
+//! };
+//!
+//! let summary = summarize_sample(&[1.2, 1.5, 1.3, 1.6])?;
+//! assert_eq!(summary.n, 4);
+//! assert!(summary.ci95_low < summary.mean && summary.mean < summary.ci95_high);
+//!
+//! let w = wilcoxon_signed_rank(&[1.0, 2.0, 3.0, 4.0], &[1.5, 2.5, 3.5, 4.5])?;
+//! assert_eq!(w.n_nonzero, 4);
+//!
+//! let y = [0.0, 0.0, 1.0, 1.0];
+//! let scores = [-2.0, -0.5, 0.8, 2.5];
+//! assert!(log_loss_scores(&y, &scores, 1.0)?.is_finite());
+//! assert!(brier_score_scores(&y, &scores, 1.0)?.is_finite());
+//! let thr = optimal_threshold_youden(&y, &scores, 1.0)?;
+//! assert!((0.0..=1.0).contains(&thr));
+//! # Ok::<(), slim_gsgp::SlimError>(())
+//! ```
+//!
 //! # Config-Driven Runs
 //!
 //! Load and execute a single-run or multi-experiment JSON config file (see `configs/` and
@@ -109,6 +138,8 @@ pub mod logger;
 pub mod run_config;
 /// Tournament selection and `NaN`-safe elitist ranking.
 pub mod selection;
+/// Pure-Rust descriptive and inferential statistics for experiment and campaign analysis.
+pub mod stats;
 /// Genotype and Phenotype Search Trajectory Networks (STN) for SLIM-GSGP.
 pub mod stn;
 /// Expression trees, initialization strategies, genetic operators, and serialization.
@@ -120,32 +151,42 @@ pub mod utils;
 
 pub use algorithms::{
     estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, gp, gsgp, slim,
-    GenerationStats, MemoryBreakdown, RunStats,
+    split_train_validation, validate_early_stopping, EarlyStoppingConfig, GenerationStats,
+    MemoryBreakdown, RunStats, StopReason,
 };
 
 pub use campaign::{
     execute_single_run, run_campaign, run_campaign_filtered, run_from_config_file,
-    run_from_config_str, CampaignReport, ConfigRunOutput, RunResult,
+    run_from_config_str, summarize_campaign, summarize_campaign_to_dir, CampaignAnalysis,
+    CampaignReport, ConfigRunOutput, RunResult, CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
+};
+pub use classification::{
+    brier_score_scores, evaluate_binary_classification_at_threshold, log_loss_scores,
+    optimal_threshold_youden,
 };
 pub use experiment::{
     ArtifactIndex, DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary, RunMetricRow,
     SavedModelPaths, SavedStnPaths, EXPERIMENT_SCHEMA_VERSION,
 };
 pub use explain::{
-    explain_slim, explain_slim_on_data, format_slim_formula, format_slim_latex, format_slim_tree,
-    to_slim_dot, FormatOptions, SimplifyMode, SlimExplanation,
+    explain_gp, explain_gp_on_data, explain_slim, explain_slim_on_data, format_gp_formula,
+    format_gp_latex, format_gp_tree, format_slim_formula, format_slim_latex, format_slim_tree,
+    to_gp_dot, to_slim_dot, FormatOptions, GpComplexity, GpDataExplanation, GpExplanation,
+    GpFeatureUsage, SimplifyMode, SlimExplanation,
 };
 pub use fitness::{
     balanced_sigmoid_rmse, evaluate_fitness, mae, mae_int, mse, r2_score, rmse, sigmoid_rmse,
     signed_errors,
 };
 pub use gp::{
-    gp, gp_with_observer, gp_with_observer_and_stats, gp_with_stats, GpConfig,
-    GpGenerationSnapshot, GpIndividual, GpPopulation,
+    gp, gp_with_observer, gp_with_observer_and_stats, gp_with_stats,
+    gp_with_validation_and_observer_and_stats, GpConfig, GpGenerationSnapshot, GpIndividual,
+    GpPopulation,
 };
 pub use gsgp::{
-    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats, GsgpConfig,
-    GsgpGenerationSnapshot, GsgpMutator, GsgpNode, GsgpStructure, GsgpTree,
+    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats,
+    gsgp_with_validation_and_observer_and_stats, GsgpConfig, GsgpGenerationSnapshot, GsgpMutator,
+    GsgpNode, GsgpStructure, GsgpTree,
 };
 pub use run_config::{
     AlgorithmConfig, CampaignConfig, ConfigDocument, ExecutionConfig, ExecutionMode,
@@ -153,8 +194,13 @@ pub use run_config::{
     PreprocessingConfig, RunFilter, SingleRunConfig, SplitStrategy, TaskKind,
 };
 pub use slim::{
-    slim, slim_with_observer, slim_with_observer_and_stats, slim_with_stats, SlimBlock, SlimConfig,
-    SlimGenerationSnapshot, SlimIndividual, SlimPopulation,
+    slim, slim_with_observer, slim_with_observer_and_stats, slim_with_stats,
+    slim_with_validation_and_observer_and_stats, SlimBlock, SlimConfig, SlimGenerationSnapshot,
+    SlimIndividual, SlimPopulation,
+};
+pub use stats::{
+    holm_bonferroni, summarize_sample, wilcoxon_signed_rank, GroupMetricSummary,
+    PairwiseComparison, SampleSummary, WilcoxonResult,
 };
 pub use stn::{
     slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder, StnGraph, StnMetrics,

@@ -1,10 +1,13 @@
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use slim_gsgp::explain::{
-    explain_slim, explain_slim_on_data, format_expr_infix, format_expr_latex, format_expr_tree,
-    format_gp_formula, format_gp_latex, format_slim_formula, format_slim_latex, format_slim_tree,
-    simplify_expr, simplify_slim_block, to_slim_dot, FormatOptions, SimplifyMode, SlimExplanation,
+    explain_gp, explain_gp_on_data, explain_slim, explain_slim_on_data, format_expr_infix,
+    format_expr_latex, format_expr_tree, format_gp_formula, format_gp_latex, format_gp_tree,
+    format_slim_formula, format_slim_latex, format_slim_tree, simplify_expr, simplify_slim_block,
+    to_gp_dot, to_slim_dot, FeatureUsage, FormatOptions, GpDataExplanation, GpExplanation,
+    SimplifyMode, SlimExplanation,
 };
+use slim_gsgp::fitness::evaluate_fitness;
 use slim_gsgp::functions::sigmoid;
 use slim_gsgp::gp::GpIndividual;
 use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
@@ -1155,4 +1158,434 @@ fn test_explain_error_handling() {
         explain_slim_on_data(&oob_ind, &x, &y, &metric, true, &opts),
         Err(SlimError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn test_explain_gp_complexity_feature_usage_tree_and_dot() {
+    let x0 = ExprNode::Terminal(0);
+    let x1 = ExprNode::Terminal(1);
+    let x2 = ExprNode::Terminal(2);
+
+    // (x0 + (x1 - x1)) + (x2 * 0.0) => raw uses x0(1), x1(2), x2(1); algebraic simplifies to x0.
+    let intron_sub = bin(FunctionOp::Subtract, x1.clone(), x1.clone());
+    let intron_mul = bin(FunctionOp::Multiply, x2.clone(), ExprNode::Constant(0.0));
+    let tree = bin(
+        FunctionOp::Add,
+        bin(FunctionOp::Add, x0.clone(), intron_sub),
+        intron_mul,
+    );
+
+    let names = ["Cement", "Water", "Ash"];
+    let opts = FormatOptions {
+        feature_names: Some(&names),
+        simplify: SimplifyMode::Algebraic,
+        ..FormatOptions::default()
+    };
+
+    let exp_alg = explain_gp(&tree, SimplifyMode::Algebraic, &opts);
+    assert_eq!(exp_alg.simplified_formula, "Cement");
+    assert_eq!(exp_alg.simplified_latex, "\\mathrm{Cement}");
+    assert_eq!(exp_alg.complexity.nodes, 1);
+    assert_eq!(exp_alg.complexity.depth, 1);
+    assert_eq!(exp_alg.complexity.terminals, 1);
+    assert_eq!(exp_alg.complexity.constants, 0);
+    assert_eq!(exp_alg.complexity.active_features, 1);
+    assert!(exp_alg.tree_ascii.is_ascii());
+    assert_eq!(exp_alg.tree_ascii, "Cement");
+    assert!(exp_alg.dot.starts_with("digraph gp_tree {"));
+    assert!(exp_alg.dot.ends_with('}'));
+
+    // Features sorted by raw_count desc, then feature_index asc: x1(2), x0(1), x2(1).
+    assert_eq!(exp_alg.features.len(), 3);
+    assert_eq!(exp_alg.features[0].feature_index, 1);
+    assert_eq!(exp_alg.features[0].feature_name, "Water");
+    assert_eq!(exp_alg.features[0].raw_count, 2);
+    assert_eq!(exp_alg.features[0].effective_count, 0);
+    assert!((exp_alg.features[0].usage_share - 0.5).abs() < 1e-12);
+
+    assert_eq!(exp_alg.features[1].feature_index, 0);
+    assert_eq!(exp_alg.features[1].raw_count, 1);
+    assert_eq!(exp_alg.features[1].effective_count, 1);
+    assert!((exp_alg.features[1].usage_share - 0.25).abs() < 1e-12);
+
+    assert_eq!(exp_alg.features[2].feature_index, 2);
+    assert_eq!(exp_alg.features[2].raw_count, 1);
+    assert_eq!(exp_alg.features[2].effective_count, 0);
+    assert!((exp_alg.features[2].usage_share - 0.25).abs() < 1e-12);
+
+    let share_sum: f64 = exp_alg.features.iter().map(|f| f.usage_share).sum();
+    assert!((share_sum - 1.0).abs() < 1e-12);
+
+    // SimplifyMode::None preserves raw structure in complexity/simplified_formula,
+    // while effective_count still excludes algebraic introns.
+    let exp_none = explain_gp(&tree, SimplifyMode::None, &opts);
+    assert_eq!(exp_none.complexity.nodes, 9);
+    assert_eq!(exp_none.complexity.depth, 4);
+    assert_eq!(exp_none.complexity.terminals, 4);
+    assert_eq!(exp_none.complexity.constants, 1);
+    assert_eq!(exp_none.complexity.active_features, 3);
+    assert_eq!(exp_none.features, exp_alg.features);
+    assert!(exp_none.tree_ascii.is_ascii());
+    assert!(exp_none.tree_ascii.contains("|--"));
+    assert!(exp_none.tree_ascii.contains("\\--"));
+
+    // format_gp_tree & to_gp_dot respect opts.simplify and opts.unicode.
+    let div_tree = bin(
+        FunctionOp::Divide,
+        bin(FunctionOp::Add, x0, ExprNode::Constant(2.5)),
+        x1,
+    );
+    let unicode_opts = FormatOptions::default();
+    let ascii_opts = FormatOptions {
+        unicode: false,
+        ..FormatOptions::default()
+    };
+    assert_eq!(
+        format_gp_tree(&div_tree, &unicode_opts),
+        "⊘\n├── +\n│   ├── x0\n│   └── 2.5\n└── x1"
+    );
+    assert_eq!(
+        format_gp_tree(&div_tree, &ascii_opts),
+        "pdiv\n|-- +\n|   |-- x0\n|   \\-- 2.5\n\\-- x1"
+    );
+    let dot_u = to_gp_dot(&div_tree, &unicode_opts);
+    assert!(dot_u.starts_with("digraph gp_tree {"));
+    assert!(dot_u.ends_with('}'));
+    assert!(dot_u.contains("label=\"⊘\""));
+    assert!(dot_u.contains("n0 -> n1;"));
+    assert!(dot_u.contains("n0 -> n2;"));
+
+    // Adversarial DOT escaping and quote balance.
+    let adv_names = ["a<b>c", "d\"e\\f", "g{h}|i&j\nk"];
+    let adv_opts = FormatOptions {
+        feature_names: Some(&adv_names),
+        ..FormatOptions::default()
+    };
+    let adv_tree = bin(
+        FunctionOp::Add,
+        ExprNode::Terminal(0),
+        bin(
+            FunctionOp::Divide,
+            ExprNode::Terminal(1),
+            ExprNode::Terminal(2),
+        ),
+    );
+    let adv_dot = to_gp_dot(&adv_tree, &adv_opts);
+    assert!(adv_dot.contains("a\\<b\\>c"));
+    assert!(adv_dot.contains("d\\\"e\\\\f"));
+    assert!(adv_dot.contains("g\\{h\\}\\|i&j\\nk"));
+    for (line_no, line) in adv_dot.lines().enumerate() {
+        assert_eq!(
+            count_unescaped_quotes(line) % 2,
+            0,
+            "unbalanced quotes on GP DOT line {line_no}: {line}"
+        );
+    }
+
+    // JSON roundtrip and report rendering.
+    let report = exp_alg.format_report(true);
+    assert!(report.contains("GP Explanation"));
+    assert!(report.contains("Water"));
+    let parsed: GpExplanation = serde_json::from_str(&exp_alg.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(parsed, exp_alg);
+}
+
+#[test]
+fn test_explain_gp_on_data_and_error_handling() {
+    let x = Matrix::from_rows(&[
+        vec![1.0, 2.0, 3.0],
+        vec![2.0, -1.0, 0.5],
+        vec![-1.0, 4.0, 2.0],
+        vec![0.5, 0.5, -1.5],
+    ])
+    .unwrap();
+    let y = vec![3.0, 1.0, 3.0, 1.0];
+
+    // x0 + (x1 - x1) + 0.5
+    let tree = bin(
+        FunctionOp::Add,
+        bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            bin(
+                FunctionOp::Subtract,
+                ExprNode::Terminal(1),
+                ExprNode::Terminal(1),
+            ),
+        ),
+        ExprNode::Constant(0.5),
+    );
+    let opts = FormatOptions::default();
+
+    // 1. Predictions only (no targets, no metric).
+    let no_y = explain_gp_on_data(&tree, &x, None, None, SimplifyMode::Algebraic, &opts).unwrap();
+    assert_eq!(no_y.n_samples, 4);
+    assert!(no_y.metric_name.is_none());
+    assert!(no_y.minimization.is_none());
+    assert!(no_y.fitness.is_none());
+    // Predictions: [1.5, 2.5, -0.5, 1.0] -> min=-0.5, max=2.5, mean=1.125
+    assert!((no_y.prediction_min - (-0.5)).abs() < 1e-12);
+    assert!((no_y.prediction_max - 2.5).abs() < 1e-12);
+    assert!((no_y.prediction_mean - 1.125).abs() < 1e-12);
+    assert!(no_y.prediction_rms > 0.0);
+    assert!(no_y.prediction_std > 0.0);
+
+    // 2. With RMSE and R2 metrics: bit-exact fitness & correct direction metadata.
+    let preds = tree.eval(&x).unwrap();
+    let rmse_metric = FitnessMetric::from(FitnessKind::Rmse);
+    let exp_rmse = explain_gp_on_data(
+        &tree,
+        &x,
+        Some(&y),
+        Some(rmse_metric.clone()),
+        SimplifyMode::Algebraic,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(exp_rmse.metric_name.as_deref(), Some("rmse"));
+    assert_eq!(exp_rmse.minimization, Some(true));
+    assert_eq!(
+        exp_rmse.fitness.unwrap().to_bits(),
+        evaluate_fitness(&rmse_metric, &y, &preds).to_bits()
+    );
+
+    let r2_metric = FitnessMetric::from(FitnessKind::R2);
+    let exp_r2 = explain_gp_on_data(
+        &tree,
+        &x,
+        Some(&y),
+        Some(r2_metric.clone()),
+        SimplifyMode::Algebraic,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(exp_r2.metric_name.as_deref(), Some("r2"));
+    assert_eq!(exp_r2.minimization, Some(false));
+    assert_eq!(
+        exp_r2.fitness.unwrap().to_bits(),
+        evaluate_fitness(&r2_metric, &y, &preds).to_bits()
+    );
+
+    // Report and JSON roundtrip.
+    let report = exp_rmse.format_report(false);
+    assert!(report.contains("Predictions (n_samples=4):"));
+    assert!(report.contains("Evaluation: metric=rmse (minimize)"));
+    let roundtrip: GpDataExplanation =
+        serde_json::from_str(&exp_rmse.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(roundtrip.n_samples, exp_rmse.n_samples);
+    assert_eq!(roundtrip.metric_name, exp_rmse.metric_name);
+    assert_eq!(roundtrip.minimization, exp_rmse.minimization);
+    assert!((roundtrip.fitness.unwrap() - exp_rmse.fitness.unwrap()).abs() <= 1e-15);
+
+    let path = temp_json_path("gp_data");
+    exp_rmse.save_json(&path).unwrap();
+    let disk_json = fs::read_to_string(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    let from_disk: GpDataExplanation = serde_json::from_str(&disk_json).unwrap();
+    assert_eq!(from_disk, roundtrip);
+
+    // 3. Error cases.
+    let oob_tree = ExprNode::Terminal(9);
+    assert!(matches!(
+        explain_gp_on_data(&oob_tree, &x, None, None, SimplifyMode::Algebraic, &opts),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        explain_gp_on_data(
+            &tree,
+            &x,
+            Some(&[1.0, 2.0]),
+            None,
+            SimplifyMode::Algebraic,
+            &opts
+        ),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        explain_gp_on_data(
+            &tree,
+            &x,
+            None,
+            Some(rmse_metric),
+            SimplifyMode::Algebraic,
+            &opts
+        ),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        explain_gp_on_data(
+            &tree,
+            &x,
+            Some(&y),
+            Some(FitnessMetric::SigmoidRmse { sigma: 0.0 }),
+            SimplifyMode::Algebraic,
+            &opts
+        ),
+        Err(SlimError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn test_gp_depth_1000_stack_safety() {
+    let mut left_chain = ExprNode::Terminal(0);
+    for step in 0..1000usize {
+        let op = if step % 2 == 0 {
+            FunctionOp::Add
+        } else {
+            FunctionOp::Multiply
+        };
+        left_chain = bin(op, left_chain, ExprNode::Constant(1.5));
+    }
+    let opts = FormatOptions::default();
+    let tree_str = format_gp_tree(&left_chain, &opts);
+    let dot_str = to_gp_dot(&left_chain, &opts);
+    let exp = explain_gp(&left_chain, SimplifyMode::None, &opts);
+    assert!(tree_str.lines().count() > 1000);
+    assert!(dot_str.starts_with("digraph gp_tree {"));
+    assert!(dot_str.ends_with('}'));
+    assert_eq!(exp.complexity.depth, 1001);
+}
+
+#[test]
+fn test_slim_sig1_zero_body_degeneracy_and_effective_feature_counts() {
+    let x = Matrix::from_rows(&[
+        vec![1.0, 2.0, -1.0],
+        vec![2.0, -1.0, 0.5],
+        vec![3.0, 0.5, 2.0],
+        vec![-1.5, 3.0, -0.5],
+    ])
+    .unwrap();
+    let y = vec![1.5, 1.0, 4.0, -1.0];
+    let metric = FitnessMetric::from(FitnessKind::Rmse);
+    let opts = FormatOptions::default();
+
+    // Base: x0 + (x2 - x2) => x0 active, x2 is an algebraic intron.
+    let base = SlimBlock::Base(bin(
+        FunctionOp::Add,
+        ExprNode::Terminal(0),
+        bin(
+            FunctionOp::Subtract,
+            ExprNode::Terminal(2),
+            ExprNode::Terminal(2),
+        ),
+    ));
+    // Delta 1 (SIG1): tree = Sub(x0, x0) -> Constant(0.0) => 2*sigmoid(0) - 1 == 0 => DEGENERATE.
+    let sig1_zero_sub = SlimBlock::OneTreeDelta {
+        tree: bin(
+            FunctionOp::Subtract,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(0),
+        ),
+        ms: 0.75,
+        operator: SlimOperator::Sum,
+        sigmoid: true,
+    };
+    // Delta 2 (SIG1): tree = Constant(-0.0) => exact 0.0 => DEGENERATE.
+    let sig1_neg_zero = SlimBlock::OneTreeDelta {
+        tree: ExprNode::Constant(-0.0),
+        ms: 0.5,
+        operator: SlimOperator::Sum,
+        sigmoid: true,
+    };
+    // Delta 3 (SIG1): tree = Constant(1e-4) => non-zero constant => NON-DEGENERATE.
+    let sig1_small_nonzero = SlimBlock::OneTreeDelta {
+        tree: ExprNode::Constant(1e-4),
+        ms: 0.5,
+        operator: SlimOperator::Sum,
+        sigmoid: true,
+    };
+    // Delta 4 (SIG1): tree = x1 * 0.0 + x0 => x1 is an algebraic intron, x0 is effective.
+    let sig1_with_intron = SlimBlock::OneTreeDelta {
+        tree: bin(
+            FunctionOp::Add,
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(1),
+                ExprNode::Constant(0.0),
+            ),
+            ExprNode::Terminal(0),
+        ),
+        ms: 0.4,
+        operator: SlimOperator::Sum,
+        sigmoid: true,
+    };
+
+    let ind = SlimIndividual::try_from_blocks(
+        SlimVersion::PlusSig1,
+        vec![
+            base.clone(),
+            sig1_zero_sub,
+            sig1_neg_zero,
+            sig1_small_nonzero,
+            sig1_with_intron,
+        ],
+    )
+    .unwrap();
+
+    let exp = explain_slim_on_data(&ind, &x, &y, &metric, true, &opts).unwrap();
+    assert!(!exp.blocks[0].is_degenerate);
+    assert!(exp.blocks[1].is_degenerate);
+    assert!(exp.blocks[2].is_degenerate);
+    assert!(!exp.blocks[3].is_degenerate);
+    assert!(!exp.blocks[4].is_degenerate);
+
+    let c1 = exp.blocks[1].contribution.as_ref().unwrap();
+    assert_eq!(c1.step_output_rms.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(
+        c1.loo_fitness_degradation.unwrap().to_bits(),
+        0.0_f64.to_bits()
+    );
+    let c2 = exp.blocks[2].contribution.as_ref().unwrap();
+    assert_eq!(c2.step_output_rms.to_bits(), 0.0_f64.to_bits());
+    let c3 = exp.blocks[3].contribution.as_ref().unwrap();
+    assert!(c3.step_output_rms > 0.0);
+
+    // Also verify ABS with Constant(0.0) is NOT marked degenerate (1 - 2/(1+|0|) = -1 != 0).
+    let abs_zero = SlimBlock::OneTreeDelta {
+        tree: ExprNode::Constant(0.0),
+        ms: 0.5,
+        operator: SlimOperator::Sum,
+        sigmoid: false,
+    };
+    let abs_ind =
+        SlimIndividual::try_from_blocks(SlimVersion::PlusAbs, vec![base, abs_zero]).unwrap();
+    let abs_exp = explain_slim(&abs_ind, &opts).unwrap();
+    assert!(!abs_exp.blocks[1].is_degenerate);
+
+    // FeatureUsage effective_count vs total_count and usage_share over total_count.
+    // Raw counts: x0 -> 1 (base) + 2 (block 1) + 1 (block 4) = 4
+    //             x2 -> 2 (base) = 2
+    //             x1 -> 1 (block 4) = 1
+    // Total raw = 7; Effective counts: x0 = 2 (base + block 4), x2 = 0, x1 = 0.
+    let f0 = exp.features.iter().find(|f| f.feature_index == 0).unwrap();
+    let f2 = exp.features.iter().find(|f| f.feature_index == 2).unwrap();
+    let f1 = exp.features.iter().find(|f| f.feature_index == 1).unwrap();
+    assert_eq!(f0.total_count, 4);
+    assert_eq!(f0.effective_count, 2);
+    assert!((f0.usage_share - (4.0 / 7.0)).abs() < 1e-12);
+
+    assert_eq!(f2.total_count, 2);
+    assert_eq!(f2.effective_count, 0);
+    assert!((f2.usage_share - (2.0 / 7.0)).abs() < 1e-12);
+
+    assert_eq!(f1.total_count, 1);
+    assert_eq!(f1.effective_count, 0);
+    assert!((f1.usage_share - (1.0 / 7.0)).abs() < 1e-12);
+
+    let share_sum: f64 = exp.features.iter().map(|f| f.usage_share).sum();
+    assert!((share_sum - 1.0).abs() < 1e-12);
+
+    // Legacy v0.2.0 FeatureUsage JSON without effective_count deserializes cleanly via #[serde(default)].
+    let legacy_json = r#"{
+        "feature_index": 0,
+        "feature_name": "x0",
+        "base_count": 1,
+        "delta_count": 2,
+        "total_count": 3,
+        "blocks_present": [0, 1],
+        "usage_share": 1.0
+    }"#;
+    let legacy_fu: FeatureUsage = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_fu.effective_count, 0);
+    assert_eq!(legacy_fu.total_count, 3);
 }

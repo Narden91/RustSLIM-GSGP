@@ -1,6 +1,12 @@
 use slim_gsgp::fitness::rmse;
-use slim_gsgp::gsgp::{gsgp, GsgpConfig, GsgpMutator, GsgpTree};
-use slim_gsgp::{FitnessKind, FitnessMetric, InitializerKind, LogLevel, Matrix, SlimError};
+use slim_gsgp::gsgp::{
+    gsgp, gsgp_with_observer, gsgp_with_validation_and_observer_and_stats, GsgpConfig, GsgpMutator,
+    GsgpTree,
+};
+use slim_gsgp::{
+    EarlyStoppingConfig, FitnessKind, FitnessMetric, InitializerKind, LogLevel, Matrix, SlimError,
+    StopReason, CLAMP_MAX, CLAMP_MIN,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -634,4 +640,267 @@ fn test_gsgp_regressions_extreme_ms_depth_growth_predict_io_and_settings_schema(
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gsgp_semantic_clamping_prevents_prod_overflow_and_matches_all_evaluators() {
+    let (x_train, y_train, x_test, y_test) = synthetic_data();
+
+    // AUD-01: Aggressive multiplicative GSGP across 60 generations stays finite under default clamp_semantics=true.
+    let prod_cfg = GsgpConfig {
+        pop_size: 20,
+        n_iter: 60,
+        p_xo: 0.25,
+        mutator: GsgpMutator::ProductTwoTrees,
+        init_depth: 4,
+        ms_lower: 1.0,
+        ms_upper: 5.0,
+        reconstruct: true,
+        clamp_semantics: true,
+        seed: 2025,
+        ..GsgpConfig::default()
+    };
+    assert!(GsgpConfig::default().clamp_semantics);
+
+    let mut obs_last_preds: Option<Vec<f64>> = None;
+    let mut obs_last_fit: Option<f64> = None;
+    let elite_obs = gsgp_with_observer(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &prod_cfg,
+        |snap| {
+            obs_last_preds = snap.elite_test_predictions.map(|s| s.to_vec());
+            obs_last_fit = snap.elite_test_fitness;
+        },
+    )
+    .unwrap();
+
+    assert!(elite_obs.clamped);
+    assert!(elite_obs.fitness.unwrap().is_finite());
+    assert!(elite_obs.test_fitness.unwrap().is_finite());
+    assert!(elite_obs
+        .train_semantics
+        .iter()
+        .all(|v| v.is_finite() && (CLAMP_MIN..=CLAMP_MAX).contains(v)));
+
+    let direct_preds = elite_obs.predict(&x_test).unwrap();
+    assert!(direct_preds
+        .iter()
+        .all(|v| v.is_finite() && (CLAMP_MIN..=CLAMP_MAX).contains(v)));
+    let cached_preds = obs_last_preds.expect("observer test predictions present");
+    assert_slices_close(
+        &direct_preds,
+        &cached_preds,
+        1e-12,
+        "clamped eval_dag_cached vs predict",
+    );
+    assert!((obs_last_fit.unwrap() - elite_obs.test_fitness.unwrap()).abs() <= 1e-12);
+
+    // Non-reconstructed mode (eager_test) must match clamped reconstructed mode bit-for-bit.
+    let eager_elite = gsgp(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &GsgpConfig {
+            reconstruct: false,
+            ..prod_cfg.clone()
+        },
+    )
+    .unwrap();
+    assert_slices_close(
+        &direct_preds,
+        eager_elite.test_semantics.as_deref().unwrap(),
+        1e-12,
+        "clamped eager_test vs predict",
+    );
+
+    // Unclamped mode (`clamp_semantics: false`) also agrees across eval_dag_cached, predict, and eager_test.
+    let unclamp_cfg = GsgpConfig {
+        pop_size: 20,
+        n_iter: 10,
+        p_xo: 0.3,
+        mutator: GsgpMutator::ProductTwoTrees,
+        init_depth: 3,
+        ms_lower: 0.1,
+        ms_upper: 0.4,
+        reconstruct: true,
+        clamp_semantics: false,
+        seed: 77,
+        ..GsgpConfig::default()
+    };
+    let mut unclamp_obs_preds: Option<Vec<f64>> = None;
+    let unclamp_elite = gsgp_with_observer(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &unclamp_cfg,
+        |snap| {
+            unclamp_obs_preds = snap.elite_test_predictions.map(|s| s.to_vec());
+        },
+    )
+    .unwrap();
+    assert!(!unclamp_elite.clamped);
+    let unclamp_direct = unclamp_elite.predict(&x_test).unwrap();
+    assert_slices_close(
+        &unclamp_direct,
+        &unclamp_obs_preds.unwrap(),
+        1e-12,
+        "unclamped eval_dag_cached vs predict",
+    );
+
+    // Legacy JSON without `clamped` field must deserialize with `clamped == false`.
+    let mut val = serde_json::to_value(&elite_obs).unwrap();
+    val.as_object_mut().unwrap().remove("clamped");
+    let legacy_restored: GsgpTree = serde_json::from_value(val).unwrap();
+    assert!(!legacy_restored.clamped);
+
+    // Roundtrip of clamped=true tree preserves clamped=true and predictions.
+    let clamped_json = serde_json::to_string(&elite_obs).unwrap();
+    let clamped_restored: GsgpTree = serde_json::from_str(&clamped_json).unwrap();
+    assert!(clamped_restored.clamped);
+    assert_slices_close(
+        &clamped_restored.predict(&x_test).unwrap(),
+        &direct_preds,
+        1e-12,
+        "clamped roundtrip",
+    );
+}
+
+#[test]
+fn test_gsgp_early_stopping_gen0_validation_patience_and_reconstruct_guard() {
+    let (x_train, y_train, x_test, y_test) = synthetic_data();
+
+    // 1. Validation early stopping requires reconstruct = true.
+    let bad_frac = GsgpConfig {
+        pop_size: 8,
+        n_iter: 5,
+        init_depth: 3,
+        reconstruct: false,
+        early_stopping: EarlyStoppingConfig {
+            validation_fraction: Some(0.25),
+            ..EarlyStoppingConfig::default()
+        },
+        ..GsgpConfig::default()
+    };
+    assert!(matches!(
+        gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &bad_frac),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let bad_val_data = GsgpConfig {
+        early_stopping: EarlyStoppingConfig::default(),
+        ..bad_frac
+    };
+    assert!(matches!(
+        gsgp_with_validation_and_observer_and_stats(
+            &x_train,
+            &y_train,
+            Some((&x_test, &y_test)),
+            None,
+            None,
+            &bad_val_data,
+            |_, _| std::ops::ControlFlow::Continue(()),
+        ),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // 2. Generation-0 target_fitness stop.
+    let gen0_cfg = GsgpConfig {
+        pop_size: 10,
+        n_iter: 10,
+        init_depth: 3,
+        reconstruct: true,
+        early_stopping: EarlyStoppingConfig {
+            target_fitness: Some(1e6),
+            ..EarlyStoppingConfig::default()
+        },
+        ..GsgpConfig::default()
+    };
+    let mut seen_gens = Vec::new();
+    let (gen0_elite, gen0_stats) = gsgp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &gen0_cfg,
+        |snap, _| {
+            seen_gens.push(snap.generation);
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(gen0_stats.stop_reason, StopReason::TargetReached);
+    assert_eq!(gen0_stats.generations.len(), 1);
+    assert_eq!(gen0_stats.best_generation, 0);
+    assert_eq!(seen_gens, vec![0]);
+    assert!(gen0_elite.test_fitness.unwrap().is_finite());
+
+    // 3. Internal validation_fraction + patience stops before n_iter, matches across n_jobs,
+    //    and returns best validation elite.
+    let val_cfg = GsgpConfig {
+        pop_size: 12,
+        n_iter: 20,
+        init_depth: 3,
+        reconstruct: true,
+        n_jobs: 1,
+        seed: 99,
+        early_stopping: EarlyStoppingConfig {
+            validation_fraction: Some(0.25),
+            patience: Some(2),
+            min_delta: 1e6,
+            target_fitness: None,
+        },
+        ..GsgpConfig::default()
+    };
+    let mut last_snap_preds = None;
+    let (val_elite_1t, val_stats_1t) = gsgp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &val_cfg,
+        |snap, _| {
+            last_snap_preds = snap.elite_test_predictions.map(|s| s.to_vec());
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(val_stats_1t.stop_reason, StopReason::PatienceExhausted);
+    assert_eq!(val_stats_1t.generations.len(), 3);
+    assert!(val_stats_1t.best_validation_fitness.is_some());
+    assert!(val_stats_1t.best_generation <= 2);
+
+    let (val_elite_4t, val_stats_4t) = gsgp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &GsgpConfig {
+            n_jobs: 4,
+            ..val_cfg
+        },
+        |_, _| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(
+        val_stats_1t.best_validation_fitness,
+        val_stats_4t.best_validation_fitness
+    );
+    assert_eq!(
+        val_elite_1t.predict(&x_test).unwrap(),
+        val_elite_4t.predict(&x_test).unwrap()
+    );
+    assert_slices_close(
+        &val_elite_1t.predict(&x_test).unwrap(),
+        &last_snap_preds.unwrap(),
+        1e-12,
+        "gsgp best_val_elite matches last snapshot predictions",
+    );
 }

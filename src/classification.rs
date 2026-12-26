@@ -546,6 +546,137 @@ pub fn balanced_sigmoid_rmse_scores(y_true: &[f64], raw_scores: &[f64], sigma: f
     Ok((0.5 * (mse_pos + mse_neg)).sqrt())
 }
 
+#[inline]
+fn softplus_stable(x: f64) -> f64 {
+    if x.is_infinite() {
+        if x > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+/// Computes mean binary cross-entropy (log-loss) at scale `sigma` using numerically stable
+/// `softplus` branching without `0.0 * Inf` `NaN` artifacts.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, inputs are empty
+/// or mismatched in length, `y_true` contains values outside `{0.0, 1.0}`, or `raw_scores`
+/// contains non-finite values.
+pub fn log_loss_scores(y_true: &[f64], raw_scores: &[f64], sigma: f64) -> Result<f64> {
+    validate_sigma(sigma)?;
+    let _ = validate_scores_match(y_true, raw_scores, false)?;
+
+    let mut total = 0.0_f64;
+    for (&y, &s) in y_true.iter().zip(raw_scores.iter()) {
+        let z = sigma * s;
+        total += if y == 1.0 {
+            softplus_stable(-z)
+        } else {
+            softplus_stable(z)
+        };
+    }
+    Ok(total / (y_true.len() as f64))
+}
+
+/// Computes mean Brier score `mean((sigmoid(sigma * s_i) - y_i)^2)` at scale `sigma`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, inputs are empty
+/// or mismatched in length, `y_true` contains values outside `{0.0, 1.0}`, or `raw_scores`
+/// contains non-finite values.
+pub fn brier_score_scores(y_true: &[f64], raw_scores: &[f64], sigma: f64) -> Result<f64> {
+    validate_sigma(sigma)?;
+    let _ = validate_scores_match(y_true, raw_scores, false)?;
+
+    let mut sum_sq = 0.0_f64;
+    for (&y, &s) in y_true.iter().zip(raw_scores.iter()) {
+        let p = sigmoid(sigma * s);
+        let d = p - y;
+        sum_sq += d * d;
+    }
+    Ok(sum_sq / (y_true.len() as f64))
+}
+
+/// Finds the deterministic probability threshold in `[0.0, 1.0]` maximizing Youden's
+/// `J = TPR - FPR` under strict `sigmoid(sigma * score) > threshold` classification.
+///
+/// Scans `[0.0, 1.0]` endpoints and all sorted unique predicted probabilities, breaking ties
+/// by closest distance to `0.5` and then by the smaller threshold. Callers must pass only
+/// training or validation data (never test data) to avoid threshold-selection leakage.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, inputs are empty
+/// or mismatched in length, `raw_scores` contains non-finite values, or `y_true` does not
+/// contain both binary classes `{0.0, 1.0}`.
+pub fn optimal_threshold_youden(y_true: &[f64], raw_scores: &[f64], sigma: f64) -> Result<f64> {
+    validate_sigma(sigma)?;
+    let (n_neg, n_pos) = validate_scores_match(y_true, raw_scores, true)?;
+
+    let mut pairs: Vec<(f64, bool)> = raw_scores
+        .iter()
+        .zip(y_true.iter())
+        .map(|(&s, &y)| (sigmoid(sigma * s), y == 1.0))
+        .collect();
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_j_num = i128::MIN;
+    let mut best_t = 0.5_f64;
+
+    let mut consider = |tp: usize, fp: usize, t: f64| {
+        let j_num = (tp as i128) * (n_neg as i128) - (fp as i128) * (n_pos as i128);
+        let dist = (t - 0.5).abs();
+        let best_dist = (best_t - 0.5).abs();
+        let better = if j_num != best_j_num {
+            j_num > best_j_num
+        } else {
+            match dist.total_cmp(&best_dist) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => t.total_cmp(&best_t) == std::cmp::Ordering::Less,
+            }
+        };
+        if better {
+            best_j_num = j_num;
+            best_t = t;
+        }
+    };
+
+    if pairs[0].0 > 0.0 {
+        consider(n_pos, n_neg, 0.0);
+    }
+
+    let mut remaining_tp = n_pos;
+    let mut remaining_fp = n_neg;
+    let mut idx = 0usize;
+    while idx < pairs.len() {
+        let group_p = pairs[idx].0;
+        while idx < pairs.len() && pairs[idx].0 == group_p {
+            if pairs[idx].1 {
+                remaining_tp -= 1;
+            } else {
+                remaining_fp -= 1;
+            }
+            idx += 1;
+        }
+        consider(remaining_tp, remaining_fp, group_p);
+    }
+
+    if pairs.last().is_some_and(|&(p, _)| p < 1.0) {
+        consider(0, 0, 1.0);
+    }
+
+    Ok(best_t)
+}
+
 /// Full suite of thresholded, ranking, and sigmoid-loss binary classification metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BinaryMetrics {
@@ -579,7 +710,7 @@ pub struct BinaryMetrics {
     /// Positive predictive value (`tp / (tp + fp)`).
     #[serde(with = "crate::fs_io::f64_serde")]
     pub precision: f64,
-    /// Confusion matrix under strict `score > 0.0` thresholding.
+    /// Confusion matrix under strict `score > 0.0` thresholding (or `prob > threshold` when custom).
     pub confusion: ConfusionMatrix,
     /// Ordinary sigmoid RMSE evaluated at scale `sigma`.
     #[serde(with = "crate::fs_io::f64_serde")]
@@ -587,6 +718,12 @@ pub struct BinaryMetrics {
     /// Class-balanced sigmoid RMSE evaluated at scale `sigma`.
     #[serde(with = "crate::fs_io::f64_serde")]
     pub balanced_rmse: f64,
+    /// Mean binary cross-entropy (log-loss) evaluated at scale `sigma`.
+    #[serde(with = "crate::fs_io::f64_serde")]
+    pub log_loss: f64,
+    /// Mean Brier score evaluated at scale `sigma`.
+    #[serde(with = "crate::fs_io::f64_serde")]
+    pub brier_score: f64,
 }
 
 /// Returns `true` when all predictions fall in one class. Zero sensitivity alone does not
@@ -603,6 +740,55 @@ pub struct ClassificationDiagnostics {
     /// Fraction of instances whose scaled score saturates the sigmoid (`|sigma * score| > 10.0`).
     #[serde(with = "crate::fs_io::f64_serde")]
     pub sigmoid_saturation_share: f64,
+}
+
+fn build_binary_metrics_and_diagnostics(
+    y_true: &[f64],
+    raw_scores: &[f64],
+    sigma: f64,
+    confusion: ConfusionMatrix,
+    saturated: usize,
+) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
+    let sensitivity = confusion.sensitivity();
+    let specificity = confusion.specificity();
+    let precision = confusion.precision();
+    let accuracy = confusion.accuracy();
+    let balanced_accuracy = confusion.balanced_accuracy();
+    let f1 = confusion.f1();
+    let macro_f1 = confusion.macro_f1();
+    let mcc = confusion.mcc();
+
+    let roc_auc = roc_auc_score(y_true, raw_scores)?;
+    let average_precision = average_precision_score(y_true, raw_scores)?;
+    let ordinary_rmse = ordinary_sigmoid_rmse_scores(y_true, raw_scores, sigma)?;
+    let balanced_rmse = balanced_sigmoid_rmse_scores(y_true, raw_scores, sigma)?;
+    let log_loss = log_loss_scores(y_true, raw_scores, sigma)?;
+    let brier_score = brier_score_scores(y_true, raw_scores, sigma)?;
+
+    let metrics = BinaryMetrics {
+        balanced_accuracy,
+        accuracy,
+        roc_auc,
+        average_precision,
+        f1,
+        macro_f1,
+        mcc,
+        sensitivity,
+        specificity,
+        precision,
+        confusion,
+        ordinary_rmse,
+        balanced_rmse,
+        log_loss,
+        brier_score,
+    };
+
+    let diagnostics = ClassificationDiagnostics {
+        single_class: predicts_one_class(&confusion),
+        sigmoid_saturation_share: (saturated as f64) / (raw_scores.len() as f64),
+    };
+
+    Ok((metrics, diagnostics))
 }
 
 fn evaluate_binary_classification_finite(
@@ -631,42 +817,53 @@ fn evaluate_binary_classification_finite(
     }
 
     let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
-    let sensitivity = confusion.sensitivity();
-    let specificity = confusion.specificity();
-    let precision = confusion.precision();
-    let accuracy = confusion.accuracy();
-    let balanced_accuracy = confusion.balanced_accuracy();
-    let f1 = confusion.f1();
-    let macro_f1 = confusion.macro_f1();
-    let mcc = confusion.mcc();
+    build_binary_metrics_and_diagnostics(y_true, raw_scores, sigma, confusion, saturated)
+}
 
-    let roc_auc = roc_auc_score(y_true, raw_scores)?;
-    let average_precision = average_precision_score(y_true, raw_scores)?;
-    let ordinary_rmse = ordinary_sigmoid_rmse_scores(y_true, raw_scores, sigma)?;
-    let balanced_rmse = balanced_sigmoid_rmse_scores(y_true, raw_scores, sigma)?;
+/// Evaluates all binary classification metrics and diagnostics using strict
+/// `sigmoid(sigma * score) > threshold` classification.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, `threshold` is
+/// non-finite or outside `[0.0, 1.0]`, lengths mismatch, `raw_scores` contains non-finite
+/// values, or `y_true` is not a two-class `{0.0, 1.0}` slice.
+pub fn evaluate_binary_classification_at_threshold(
+    y_true: &[f64],
+    raw_scores: &[f64],
+    sigma: f64,
+    threshold: f64,
+) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
+    validate_sigma(sigma)?;
+    let _ = validate_scores_match(y_true, raw_scores, true)?;
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(SlimError::InvalidInput(format!(
+            "threshold must be finite and in [0.0, 1.0], got {threshold}"
+        )));
+    }
 
-    let metrics = BinaryMetrics {
-        balanced_accuracy,
-        accuracy,
-        roc_auc,
-        average_precision,
-        f1,
-        macro_f1,
-        mcc,
-        sensitivity,
-        specificity,
-        precision,
-        confusion,
-        ordinary_rmse,
-        balanced_rmse,
-    };
+    let mut tp = 0usize;
+    let mut tn = 0usize;
+    let mut fp = 0usize;
+    let mut fn_ = 0usize;
+    let mut saturated = 0usize;
 
-    let diagnostics = ClassificationDiagnostics {
-        single_class: predicts_one_class(&confusion),
-        sigmoid_saturation_share: (saturated as f64) / (raw_scores.len() as f64),
-    };
+    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
+        let pred_pos = sigmoid(sigma * score) > threshold;
+        let true_pos = y == 1.0;
+        match (true_pos, pred_pos) {
+            (true, true) => tp += 1,
+            (false, false) => tn += 1,
+            (false, true) => fp += 1,
+            (true, false) => fn_ += 1,
+        }
+        if (sigma * score).abs() > 10.0 {
+            saturated += 1;
+        }
+    }
 
-    Ok((metrics, diagnostics))
+    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
+    build_binary_metrics_and_diagnostics(y_true, raw_scores, sigma, confusion, saturated)
 }
 
 /// Evaluates all binary classification metrics and diagnostics from raw scores at scale `sigma`.
@@ -758,6 +955,8 @@ pub fn evaluate_binary_classification_allow_nonfinite(
         confusion,
         ordinary_rmse: f64::NAN,
         balanced_rmse: f64::NAN,
+        log_loss: f64::NAN,
+        brier_score: f64::NAN,
     };
 
     let diagnostics = ClassificationDiagnostics {
@@ -861,6 +1060,8 @@ pub struct RunValidationInput<'a> {
     pub last_generation: Option<usize>,
     /// Optional expected final generation count.
     pub expected_generations: Option<usize>,
+    /// Whether the run terminated via early stopping (`0 <= last_generation <= expected_generations`).
+    pub early_stopped: bool,
 }
 
 /// Result of [`validate_run_metrics`] summarizing Section 9 validity and any invariant failures.
@@ -886,6 +1087,8 @@ fn check_metrics_finite(prefix: &str, m: &BinaryMetrics, failures: &mut Vec<Stri
         ("precision", m.precision),
         ("ordinary_rmse", m.ordinary_rmse),
         ("balanced_rmse", m.balanced_rmse),
+        ("log_loss", m.log_loss),
+        ("brier_score", m.brier_score),
     ];
     for (field, val) in metric_fields {
         if !val.is_finite() {
@@ -920,7 +1123,8 @@ fn check_scores_finite(name: &str, scores: &[f64], failures: &mut Vec<String>) {
 /// 3. `|balanced_accuracy - 0.5 * (sensitivity + specificity)| <= 1e-12`.
 /// 4. `saved_predictions` matches strict `score > 0.0` at every index.
 /// 5. If `reloaded_predictions` is `Some(rp)`, `rp == saved_predictions`.
-/// 6. If `expected_generations` is `Some(exp)`, `last_generation == Some(exp)`.
+/// 6. If `expected_generations` is `Some(exp)`, `last_generation == Some(exp)` when
+///    `early_stopped == false`, or `last_generation <= Some(exp)` when `early_stopped == true`.
 #[must_use]
 pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationReport {
     let mut failures = Vec::new();
@@ -991,9 +1195,17 @@ pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationRepo
         }
     }
 
-    // 6. If expected_generations is Some(exp), last_generation == Some(exp).
+    // 6. If expected_generations is Some(exp), check last_generation against exp (or <= exp on early stop).
     if let Some(exp) = input.expected_generations {
-        if input.last_generation != Some(exp) {
+        if input.early_stopped {
+            match input.last_generation {
+                Some(last) if last <= exp => {}
+                _ => failures.push(format!(
+                    "last_generation ({:?}) must be <= expected_generations ({exp}) for early-stopped run",
+                    input.last_generation
+                )),
+            }
+        } else if input.last_generation != Some(exp) {
             failures.push(format!(
                 "last_generation ({:?}) does not equal expected_generations ({exp})",
                 input.last_generation
@@ -1011,11 +1223,11 @@ pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationRepo
 /// metrics/scores and per-generation log invariants for full Section 9 coverage.
 ///
 /// Additional checks when supplied:
-/// - `train_metrics`: all 12 scalar fields are finite.
+/// - `train_metrics`: all 14 scalar fields are finite.
 /// - `train_scores`: every score is finite.
 /// - `per_gen_finite`: must be `Some(true)`.
 /// - `per_gen_row_count`: when `test_input.expected_generations` is `Some(exp)`, must equal
-///   `exp + 1` (covering generations `0..=exp`).
+///   `exp + 1` (or `last_generation + 1` when `test_input.early_stopped` is `true`).
 #[must_use]
 pub fn validate_full_run_metrics(
     test_input: &RunValidationInput<'_>,
@@ -1040,11 +1252,20 @@ pub fn validate_full_run_metrics(
         }
     }
     if let (Some(row_count), Some(exp)) = (per_gen_row_count, test_input.expected_generations) {
-        let expected_rows = exp.saturating_add(1);
-        if row_count != expected_rows {
-            report.failures.push(format!(
-                "per_gen_row_count ({row_count}) does not equal expected_generations + 1 ({expected_rows})"
-            ));
+        let expected_rows = if test_input.early_stopped {
+            test_input
+                .last_generation
+                .filter(|&lg| lg <= exp)
+                .map(|lg| lg.saturating_add(1))
+        } else {
+            Some(exp.saturating_add(1))
+        };
+        if let Some(expected_rows) = expected_rows {
+            if row_count != expected_rows {
+                report.failures.push(format!(
+                    "per_gen_row_count ({row_count}) does not equal expected rows ({expected_rows})"
+                ));
+            }
         }
     }
 
@@ -1078,7 +1299,8 @@ fn check_regression_metrics_finite(
 /// - `test_preds.len() == n_test` and every prediction in `test_preds` (and optional `train_preds`)
 ///   is finite.
 /// - If `reloaded_preds` is `Some(rp)`, it matches `test_preds` bit-for-bit (`to_bits`).
-/// - If `expected_generations` is `Some(exp)`, `last_generation == Some(exp)`.
+/// - If `expected_generations` is `Some(exp)`, `last_generation == Some(exp)` when
+///   `early_stopped == false`, or `last_generation <= Some(exp)` when `early_stopped == true`.
 /// - If `per_gen_finite` is `Some(flag)`, `flag` is `true`.
 /// - If `expected_per_gen_rows` is `Some(exp)`, `per_gen_row_count == Some(exp)`.
 #[allow(clippy::too_many_arguments)]
@@ -1095,6 +1317,7 @@ pub fn validate_regression_run_metrics(
     per_gen_finite: Option<bool>,
     per_gen_row_count: Option<usize>,
     expected_per_gen_rows: Option<usize>,
+    early_stopped: bool,
 ) -> RunValidationReport {
     let mut failures = Vec::new();
 
@@ -1142,7 +1365,13 @@ pub fn validate_regression_run_metrics(
     }
 
     if let Some(exp) = expected_generations {
-        if last_generation != Some(exp) {
+        if early_stopped {
+            if !last_generation.is_some_and(|lg| lg <= exp) {
+                failures.push(format!(
+                    "last_generation ({last_generation:?}) must be <= expected_generations ({exp}) for early-stopped run"
+                ));
+            }
+        } else if last_generation != Some(exp) {
             failures.push(format!(
                 "last_generation ({last_generation:?}) does not equal expected_generations ({exp})"
             ));

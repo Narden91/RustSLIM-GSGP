@@ -1,8 +1,9 @@
 use slim_gsgp::classification::{
-    average_precision_score, balanced_sigmoid_rmse_scores, count_expr_features, count_gp_features,
-    count_slim_features, derive_model_seed_31bit, encode_minority_as_one,
+    average_precision_score, balanced_sigmoid_rmse_scores, brier_score_scores, count_expr_features,
+    count_gp_features, count_slim_features, derive_model_seed_31bit, encode_minority_as_one,
     evaluate_binary_classification, evaluate_binary_classification_allow_nonfinite,
-    evaluate_regression_allow_nonfinite, fit_resample_smote, ordinary_sigmoid_rmse_scores,
+    evaluate_binary_classification_at_threshold, evaluate_regression_allow_nonfinite,
+    fit_resample_smote, log_loss_scores, optimal_threshold_youden, ordinary_sigmoid_rmse_scores,
     predict_binary_from_scores, random_train_test_split, roc_auc_score, sha256_bytes, sha256_hex,
     stratified_train_test_split, validate_full_run_metrics, validate_regression_run_metrics,
     validate_run_metrics, BinaryMetrics, ClassificationDiagnostics, ConfusionMatrix,
@@ -326,6 +327,7 @@ fn validate_run_metrics_passes_valid_run_and_catches_all_six_failure_modes() {
         reloaded_predictions: Some(&saved_preds),
         last_generation: Some(50),
         expected_generations: Some(50),
+        early_stopped: false,
     };
     let ok_report = validate_run_metrics(&base_input);
     assert!(
@@ -476,6 +478,8 @@ fn evaluate_allow_nonfinite_and_validate_full_run_metrics_cover_invalid_metrics_
     assert!(nf_metrics.average_precision.is_nan());
     assert!(nf_metrics.ordinary_rmse.is_nan());
     assert!(nf_metrics.balanced_rmse.is_nan());
+    assert!(nf_metrics.log_loss.is_nan());
+    assert!(nf_metrics.brier_score.is_nan());
     assert!(!nf_diag.single_class);
     assert!(nf_diag.sigmoid_saturation_share.is_nan());
 
@@ -486,6 +490,8 @@ fn evaluate_allow_nonfinite_and_validate_full_run_metrics_cover_invalid_metrics_
     assert!(m_back.average_precision.is_nan());
     assert!(m_back.ordinary_rmse.is_nan());
     assert!(m_back.balanced_rmse.is_nan());
+    assert!(m_back.log_loss.is_nan());
+    assert!(m_back.brier_score.is_nan());
     assert_eq!(m_back.balanced_accuracy, 1.0);
 
     let d_json = serde_json::to_string(&nf_diag).unwrap();
@@ -507,6 +513,7 @@ fn evaluate_allow_nonfinite_and_validate_full_run_metrics_cover_invalid_metrics_
         reloaded_predictions: Some(&saved_preds),
         last_generation: Some(10),
         expected_generations: Some(10),
+        early_stopped: false,
     });
     assert!(!nf_report.valid);
     assert!(nf_report.failures.iter().any(|f| f.contains("roc_auc")));
@@ -524,6 +531,7 @@ fn evaluate_allow_nonfinite_and_validate_full_run_metrics_cover_invalid_metrics_
         reloaded_predictions: Some(&finite_preds),
         last_generation: Some(50),
         expected_generations: Some(50),
+        early_stopped: false,
     };
     let full_ok = validate_full_run_metrics(
         &test_input,
@@ -1191,6 +1199,7 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
         Some(true),
         Some(51),
         Some(51),
+        false,
     );
     assert!(ok.valid, "unexpected failures: {:?}", ok.failures);
     assert!(ok.failures.is_empty());
@@ -1211,6 +1220,7 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
         None,
         None,
         None,
+        false,
     );
     assert!(!bit_mismatch.valid);
     assert!(bit_mismatch
@@ -1222,7 +1232,7 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
     let const_m = evaluate_regression_allow_nonfinite(&[2.0, 2.0, 2.0, 2.0], &y_pred).unwrap();
     assert!(const_m.r2.is_infinite());
     let const_rep = validate_regression_run_metrics(
-        &const_m, None, &y_pred, None, 4, None, None, None, None, None, None,
+        &const_m, None, &y_pred, None, 4, None, None, None, None, None, None, false,
     );
     assert!(!const_rep.valid);
     assert!(const_rep.failures.iter().any(|f| f.contains("'r2'")));
@@ -1244,6 +1254,7 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
         Some(false),
         Some(10),
         Some(11),
+        false,
     );
     assert!(!multi.valid);
     assert!(multi.failures.iter().any(|f| f.contains("metric 'rmse'")));
@@ -1273,4 +1284,222 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
         .failures
         .iter()
         .any(|f| f.contains("per_gen_row_count")));
+}
+
+#[test]
+fn log_loss_and_brier_score_handle_extremes_and_overflow_without_nan() {
+    let y = [0.0, 1.0];
+    // Large finite scores |z| == 1e12 stay finite without Inf or NaN.
+    let ll_extreme_right = log_loss_scores(&y, &[-1e12, 1e12], 1.0).unwrap();
+    assert_eq!(ll_extreme_right, 0.0);
+
+    let ll_extreme_wrong = log_loss_scores(&y, &[1e12, -1e12], 1.0).unwrap();
+    assert!(ll_extreme_wrong.is_finite());
+    assert!((ll_extreme_wrong - 1e12).abs() <= 1e-3);
+
+    // Overflowing sigma * s avoids 0.0 * Inf = NaN:
+    // right-sign overflow yields 0.0; wrong-sign overflow yields +Inf (never NaN).
+    let ll_overflow_right = log_loss_scores(&y, &[-1e300, 1e300], 1e20).unwrap();
+    assert_eq!(ll_overflow_right, 0.0);
+    let ll_overflow_wrong = log_loss_scores(&y, &[1e300, -1e300], 1e20).unwrap();
+    assert!(!ll_overflow_wrong.is_nan());
+    assert_eq!(ll_overflow_wrong, f64::INFINITY);
+
+    // Exact analytical check on moderate values:
+    // y=[0,1], scores=[0, 0] -> p=0.5, log_loss = ln(2), brier = 0.25.
+    let ll_mid = log_loss_scores(&y, &[0.0, 0.0], 2.0).unwrap();
+    assert!((ll_mid - std::f64::consts::LN_2).abs() < 1e-15);
+    let bs_mid = brier_score_scores(&y, &[0.0, 0.0], 2.0).unwrap();
+    assert!((bs_mid - 0.25).abs() < 1e-15);
+
+    // Brier score matches squared ordinary_sigmoid_rmse_scores.
+    let y4 = [0.0, 0.0, 1.0, 1.0];
+    let s4 = [-1.5, 0.2, -0.3, 2.1];
+    let bs4 = brier_score_scores(&y4, &s4, 1.5).unwrap();
+    let ord4 = ordinary_sigmoid_rmse_scores(&y4, &s4, 1.5).unwrap();
+    assert!((bs4 - ord4 * ord4).abs() < 1e-15);
+
+    // Single-class targets are allowed for log_loss and brier_score (matching ordinary_sigmoid_rmse_scores).
+    assert!(log_loss_scores(&[0.0, 0.0], &[-1.0, -2.0], 1.0).is_ok());
+    assert!(brier_score_scores(&[1.0, 1.0], &[1.0, 2.0], 1.0).is_ok());
+
+    // Error preconditions.
+    assert!(matches!(
+        log_loss_scores(&[], &[], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        brier_score_scores(&[0.0, 1.0], &[0.0], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        log_loss_scores(&[0.0, 1.0], &[0.0, f64::NAN], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        brier_score_scores(&[0.0, 1.0], &[0.0, 1.0], 0.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+
+    // BinaryMetrics populated by evaluate_binary_classification matches helpers.
+    let (metrics, _) = evaluate_binary_classification(&y4, &s4, 1.5).unwrap();
+    assert_eq!(
+        metrics.log_loss.to_bits(),
+        log_loss_scores(&y4, &s4, 1.5).unwrap().to_bits()
+    );
+    assert_eq!(metrics.brier_score.to_bits(), bs4.to_bits());
+}
+
+#[test]
+fn optimal_threshold_youden_and_threshold_evaluator_preserve_strict_gt_and_beat_default() {
+    // Imbalanced scores shifted negative: fixed 0.5 (score > 0.0) misses positives (TPR=0),
+    // while Youden's J threshold separates them cleanly.
+    let y_imb = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let s_imb = [-4.0, -3.5, -3.0, -2.8, -2.5, -2.2, -1.0, -0.5, -0.2];
+
+    let (m_default, _) = evaluate_binary_classification(&y_imb, &s_imb, 1.0).unwrap();
+    assert_eq!(m_default.sensitivity, 0.0);
+    assert!((m_default.balanced_accuracy - 0.5).abs() < 1e-15);
+
+    let thr = optimal_threshold_youden(&y_imb, &s_imb, 1.0).unwrap();
+    let (m_opt, _) = evaluate_binary_classification_at_threshold(&y_imb, &s_imb, 1.0, thr).unwrap();
+    assert!((m_opt.balanced_accuracy - 1.0).abs() < 1e-15);
+    assert!((m_opt.sensitivity - 1.0).abs() < 1e-15);
+    assert!((m_opt.specificity - 1.0).abs() < 1e-15);
+    assert!(m_opt.balanced_accuracy > m_default.balanced_accuracy);
+
+    // At threshold = 0.5, score == 0.0 -> sigmoid(0.0) == 0.5 -> strict `prob > 0.5` is false (class 0).
+    let y_edge = [0.0, 0.0, 1.0, 1.0];
+    let s_edge = [-1.0, 0.0, 0.0, 1.0];
+    let (m_half, _) =
+        evaluate_binary_classification_at_threshold(&y_edge, &s_edge, 1.0, 0.5).unwrap();
+    let (m_std, _) = evaluate_binary_classification(&y_edge, &s_edge, 1.0).unwrap();
+    assert_eq!(m_half.confusion, m_std.confusion);
+    assert_eq!(
+        m_half.confusion,
+        ConfusionMatrix {
+            tp: 1,
+            tn: 2,
+            fp: 0,
+            fn_: 1,
+        }
+    );
+
+    // Constant predictions tie-break closest to 0.5.
+    let thr_const = optimal_threshold_youden(&y_edge, &[0.0; 4], 1.0).unwrap();
+    assert_eq!(thr_const, 0.5);
+
+    // Preconditions: empty, length mismatch, single class, non-binary labels, non-finite scores/sigma/threshold.
+    assert!(matches!(
+        optimal_threshold_youden(&[], &[], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        optimal_threshold_youden(&[0.0, 1.0], &[0.0], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        optimal_threshold_youden(&[0.0, 0.0], &[0.1, 0.2], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        optimal_threshold_youden(&[0.0, 0.5], &[0.1, 0.2], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        optimal_threshold_youden(&[0.0, 1.0], &[0.1, f64::INFINITY], 1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        optimal_threshold_youden(&[0.0, 1.0], &[0.1, 0.2], -1.0),
+        Err(SlimError::InvalidInput(_))
+    ));
+    for bad_t in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            evaluate_binary_classification_at_threshold(&y_edge, &s_edge, 1.0, bad_t),
+            Err(SlimError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn validate_run_metrics_supports_early_stopped_runs_including_gen0() {
+    let y = [0.0, 0.0, 1.0, 1.0];
+    let scores = [-1.5, -0.5, 0.5, 2.0];
+    let preds = predict_binary_from_scores(&scores);
+    let (metrics, _) = evaluate_binary_classification(&y, &scores, 1.0).unwrap();
+
+    // Gen-0 stop with early_stopped=true passes both binary and regression validators.
+    let gen0_input = RunValidationInput {
+        metrics: &metrics,
+        raw_scores: &scores,
+        saved_predictions: &preds,
+        n_test: 4,
+        reloaded_predictions: Some(&preds),
+        last_generation: Some(0),
+        expected_generations: Some(50),
+        early_stopped: true,
+    };
+    let gen0_bin = validate_full_run_metrics(
+        &gen0_input,
+        Some(&metrics),
+        Some(&scores),
+        Some(true),
+        Some(1),
+    );
+    assert!(gen0_bin.valid, "{:?}", gen0_bin.failures);
+
+    // Truncated run with early_stopped=false still fails at gen 0.
+    let trunc_bin = validate_full_run_metrics(
+        &RunValidationInput {
+            early_stopped: false,
+            ..gen0_input
+        },
+        Some(&metrics),
+        Some(&scores),
+        Some(true),
+        Some(1),
+    );
+    assert!(!trunc_bin.valid);
+
+    // Early-stopped run past expected_generations still fails.
+    let over_bin = validate_run_metrics(&RunValidationInput {
+        last_generation: Some(51),
+        ..gen0_input
+    });
+    assert!(!over_bin.valid);
+
+    // Regression validator: gen-0 early stop passes when early_stopped=true, fails when false.
+    let reg_m = evaluate_regression_allow_nonfinite(&y, &scores).unwrap();
+    let reg_ok = validate_regression_run_metrics(
+        &reg_m,
+        Some(&reg_m),
+        &scores,
+        Some(&scores),
+        4,
+        Some(&scores),
+        Some(0),
+        Some(50),
+        Some(true),
+        Some(1),
+        Some(1),
+        true,
+    );
+    assert!(reg_ok.valid, "{:?}", reg_ok.failures);
+
+    let reg_trunc = validate_regression_run_metrics(
+        &reg_m,
+        Some(&reg_m),
+        &scores,
+        Some(&scores),
+        4,
+        Some(&scores),
+        Some(0),
+        Some(50),
+        Some(true),
+        Some(1),
+        Some(1),
+        false,
+    );
+    assert!(!reg_trunc.valid);
 }

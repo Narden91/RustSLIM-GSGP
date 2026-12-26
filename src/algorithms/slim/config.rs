@@ -1,5 +1,5 @@
 use super::block::MAX_DELTA_DEPTH_OVERHEAD;
-use crate::algorithms::common::effective_elites;
+use crate::algorithms::common::{effective_elites, validate_early_stopping, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
@@ -75,6 +75,8 @@ pub struct SlimConfig {
     pub tournament_size: usize,
     /// Whether to evaluate elite test fitness when `x_test` and `y_test` are supplied.
     pub test_elite: bool,
+    /// Early-stopping and internal validation-split configuration.
+    pub early_stopping: EarlyStoppingConfig,
 }
 
 impl Default for SlimConfig {
@@ -107,6 +109,7 @@ impl Default for SlimConfig {
             n_jobs: 1,
             tournament_size: 2,
             test_elite: true,
+            early_stopping: EarlyStoppingConfig::default(),
         }
     }
 }
@@ -124,6 +127,7 @@ pub(super) struct SlimSettingsExtra {
     pub(super) reconstruct: bool,
     pub(super) test_elite: bool,
     pub(super) fitness_sigma: Option<f64>,
+    pub(super) early_stopping: EarlyStoppingConfig,
 }
 
 impl SlimConfig {
@@ -173,6 +177,17 @@ impl SlimConfig {
                 }
             }
         }
+        if self.early_stopping.validation_fraction.is_some() && !self.reconstruct {
+            return Err(SlimError::InvalidConfig(
+                "early_stopping.validation_fraction requires reconstruct = true".into(),
+            ));
+        }
+        validate_early_stopping(
+            &self.early_stopping,
+            x_train.n_rows(),
+            y_train,
+            self.fitness_function.is_binary_classification(),
+        )?;
         Ok(())
     }
 
@@ -211,6 +226,7 @@ impl SlimConfig {
                 reconstruct: self.reconstruct,
                 test_elite,
                 fitness_sigma: self.fitness_function.sigma(),
+                early_stopping: self.early_stopping.clone(),
             },
         }
     }

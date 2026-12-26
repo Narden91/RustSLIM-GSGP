@@ -1,5 +1,8 @@
+use slim_gsgp::algorithms::{EarlyStoppingConfig, StopReason};
 use slim_gsgp::fitness::{r2_score, rmse};
-use slim_gsgp::gp::{gp, GpConfig, GpIndividual};
+use slim_gsgp::gp::{
+    gp, gp_with_stats, gp_with_validation_and_observer_and_stats, GpConfig, GpIndividual,
+};
 use slim_gsgp::tree::ExprNode;
 use slim_gsgp::{FitnessKind, FitnessMetric, FunctionOp, LogLevel, Matrix, SlimError};
 use std::fs;
@@ -504,4 +507,227 @@ fn test_gp_regressions_constant_r2_depth2_predict_io_and_settings_schema() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gp_early_stopping_gen0_target_and_validation_patience_parity() {
+    let x_train = Matrix::from_rows(&[
+        vec![1.0, 2.0],
+        vec![2.0, 1.0],
+        vec![3.0, 4.0],
+        vec![4.0, 3.0],
+        vec![5.0, 6.0],
+        vec![6.0, 5.0],
+        vec![7.0, 8.0],
+        vec![8.0, 7.0],
+    ])
+    .unwrap();
+    let y_train: Vec<f64> = (0..x_train.n_rows())
+        .map(|r| x_train.get(r, 0) + x_train.get(r, 1))
+        .collect();
+    let x_val = Matrix::from_rows(&[vec![1.5, 2.5], vec![3.5, 4.5]]).unwrap();
+    let y_val = vec![4.0, 8.0];
+    let x_test = Matrix::from_rows(&[vec![2.0, 3.0], vec![4.0, 5.0]]).unwrap();
+    let y_test = vec![5.0, 9.0];
+
+    // 1. Target fitness satisfied at generation 0 stops immediately without evolving generation 1.
+    let target_cfg = GpConfig {
+        pop_size: 12,
+        n_iter: 10,
+        init_depth: 3,
+        max_depth: Some(6),
+        early_stopping: EarlyStoppingConfig {
+            target_fitness: Some(1e6),
+            ..EarlyStoppingConfig::default()
+        },
+        seed: 19,
+        ..GpConfig::default()
+    };
+    let mut seen_gens = Vec::new();
+    let (gen0_elite, gen0_stats) = gp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &target_cfg,
+        |snap, _| {
+            seen_gens.push(snap.generation);
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(gen0_stats.stop_reason, StopReason::TargetReached);
+    assert_eq!(gen0_stats.best_generation, 0);
+    assert!(gen0_stats.best_validation_fitness.is_none());
+    assert_eq!(gen0_stats.generations.len(), 1);
+    assert_eq!(gen0_stats.generations[0].generation, 0);
+    assert_eq!(seen_gens, vec![0]);
+    assert!(gen0_elite.test_fitness.is_some());
+
+    // 2. Explicit validation_data + patience stops early, matches n_jobs=1 vs 4, and syncs observer.
+    let val_cfg_1 = GpConfig {
+        pop_size: 16,
+        n_iter: 20,
+        init_depth: 2,
+        max_depth: Some(4),
+        prob_const: 1.0,
+        tree_constants: vec![1.0],
+        tree_functions: vec![FunctionOp::Add],
+        early_stopping: EarlyStoppingConfig {
+            patience: Some(2),
+            min_delta: 0.0,
+            ..EarlyStoppingConfig::default()
+        },
+        seed: 42,
+        n_jobs: 1,
+        ..GpConfig::default()
+    };
+    let val_cfg_4 = GpConfig {
+        n_jobs: 4,
+        ..val_cfg_1.clone()
+    };
+    let mut last_snap_expr = None;
+    let (e1, s1) = gp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        Some((&x_val, &y_val)),
+        Some(&x_test),
+        Some(&y_test),
+        &val_cfg_1,
+        |snap, _| {
+            last_snap_expr = Some(snap.elite.expr.clone());
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    let (e4, s4) = gp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        Some((&x_val, &y_val)),
+        Some(&x_test),
+        Some(&y_test),
+        &val_cfg_4,
+        |_, _| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(s1.stop_reason, StopReason::PatienceExhausted);
+    assert!(s1.generations.len() <= val_cfg_1.n_iter);
+    assert!(s1.best_validation_fitness.is_some());
+    assert_eq!(last_snap_expr.as_ref(), Some(&e1.expr));
+    assert_eq!(e1.expr, e4.expr);
+    assert_eq!(
+        e1.test_fitness.unwrap().to_bits(),
+        e4.test_fitness.unwrap().to_bits()
+    );
+    assert_eq!(s1.best_generation, s4.best_generation);
+    assert_eq!(
+        s1.best_validation_fitness.unwrap().to_bits(),
+        s4.best_validation_fitness.unwrap().to_bits()
+    );
+
+    // 3. Internal validation_fraction + strict 2-class / minimum-row error checks.
+    let split_cfg = GpConfig {
+        early_stopping: EarlyStoppingConfig {
+            validation_fraction: Some(0.25),
+            patience: Some(2),
+            ..EarlyStoppingConfig::default()
+        },
+        ..val_cfg_1.clone()
+    };
+    let (es_elite, es_stats) = gp_with_stats(&x_train, &y_train, None, None, &split_cfg).unwrap();
+    assert_eq!(es_stats.stop_reason, StopReason::PatienceExhausted);
+    assert!(es_stats.best_validation_fitness.is_some());
+    assert_eq!(es_elite.n_features, Some(2));
+
+    let y_cls_bad = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let cls_cfg = GpConfig {
+        fitness_function: FitnessMetric::SigmoidRmse { sigma: 1.0 },
+        minimization: true,
+        ..split_cfg
+    };
+    assert!(matches!(
+        gp(&x_train, &y_cls_bad, None, None, &cls_cfg),
+        Err(SlimError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn test_gp_parsimony_pressure_sign_and_lexicographic_tie_break_and_default_identity() {
+    let x_train = Matrix::from_rows(&[
+        vec![1.0, 0.5],
+        vec![2.0, 1.5],
+        vec![3.0, 0.0],
+        vec![4.0, 2.0],
+        vec![5.0, 1.0],
+        vec![6.0, 3.0],
+        vec![7.0, 2.5],
+        vec![8.0, 4.0],
+    ])
+    .unwrap();
+    let y_train: Vec<f64> = (0..x_train.n_rows())
+        .map(|r| 2.0 * x_train.get(r, 0) + x_train.get(r, 1))
+        .collect();
+
+    // 1. Maximization (R2) with positive parsimony_coefficient penalizes size and keeps raw R2.
+    let base_r2 = GpConfig {
+        pop_size: 40,
+        n_iter: 12,
+        init_depth: 4,
+        max_depth: Some(10),
+        prob_const: 0.2,
+        minimization: false,
+        fitness_function: FitnessMetric::from(FitnessKind::R2),
+        seed: 7,
+        ..GpConfig::default()
+    };
+    let pen_r2 = GpConfig {
+        parsimony_coefficient: 0.05,
+        ..base_r2.clone()
+    };
+    let (elite_base, stats_base) = gp_with_stats(&x_train, &y_train, None, None, &base_r2).unwrap();
+    let (elite_pen, stats_pen) = gp_with_stats(&x_train, &y_train, None, None, &pen_r2).unwrap();
+    let raw_r2 = r2_score(&y_train, &elite_pen.predict(&x_train).unwrap());
+    assert!((elite_pen.fitness.unwrap() - raw_r2).abs() < 1e-12);
+    assert!(
+        stats_pen.generations.last().unwrap().pop_nodes
+            <= stats_base.generations.last().unwrap().pop_nodes,
+        "positive parsimony under R2 maximization must not encourage larger trees"
+    );
+    assert!(elite_base.fitness.is_some());
+
+    // 2. Lexicographic parsimony prefers smaller trees on near-tied zero-error populations.
+    let y_zero = vec![0.0; x_train.n_rows()];
+    let lex_off = GpConfig {
+        pop_size: 30,
+        n_iter: 8,
+        init_depth: 3,
+        max_depth: Some(6),
+        prob_const: 1.0,
+        tree_constants: vec![0.0],
+        tree_functions: vec![FunctionOp::Add],
+        elitism: false,
+        seed: 31,
+        ..GpConfig::default()
+    };
+    let lex_on = GpConfig {
+        lexicographic_parsimony: true,
+        ..lex_off.clone()
+    };
+    let (_, s_off) = gp_with_stats(&x_train, &y_zero, None, None, &lex_off).unwrap();
+    let (_, s_on) = gp_with_stats(&x_train, &y_zero, None, None, &lex_on).unwrap();
+    assert!(
+        s_on.generations.last().unwrap().pop_nodes <= s_off.generations.last().unwrap().pop_nodes
+    );
+
+    // 3. Default early_stopping & zero parsimony produce bit-exact results to gp().
+    let plain = gp(&x_train, &y_train, None, None, &base_r2).unwrap();
+    assert_eq!(plain.expr, elite_base.expr);
+    assert_eq!(
+        plain.fitness.unwrap().to_bits(),
+        elite_base.fitness.unwrap().to_bits()
+    );
+    assert_eq!(stats_base.stop_reason, StopReason::Completed);
+    assert_eq!(stats_base.best_generation, base_r2.n_iter);
+    assert!(stats_base.best_validation_fitness.is_none());
 }

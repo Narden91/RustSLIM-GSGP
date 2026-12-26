@@ -7,11 +7,12 @@
 //! - `run`: execute or resume a campaign or single run (auto-detected from the JSON document).
 //! - `run-single`: execute a single validated run from a `SingleRunConfig` JSON file.
 //! - `status`: summarize campaign progress from `manifest.json` and `attempts.jsonl`.
+//! - `analyze`: compute descriptive summaries and paired Wilcoxon + Holm-Bonferroni analysis.
 //! - `worker`: internal persistent JSON-line worker loop used in multiprocess mode.
 
 use slim_gsgp::campaign::{
-    load_campaign_status, run_worker_stdio, AttemptStatus, CampaignRunnerOptions,
-    SingleRunExecutionOptions, TaskMetrics,
+    load_campaign_status, run_worker_stdio, summarize_campaign_to_dir, AttemptStatus,
+    CampaignRunnerOptions, SingleRunExecutionOptions, TaskMetrics,
 };
 use slim_gsgp::{
     execute_single_run, run_campaign_filtered, AlgorithmConfig, CampaignConfig, ConfigDocument,
@@ -44,6 +45,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             print_global_help();
             Ok(ExitCode::SUCCESS)
         }
+        "-V" | "--version" => {
+            println!("slim_campaign {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
         "init-config" => cmd_init_config(rest),
         "inspect-config" => cmd_inspect_config(rest),
         "run" => cmd_run(rest, None),
@@ -52,6 +57,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         }
         "run-single" => cmd_run_single(rest),
         "status" => cmd_status(rest),
+        "analyze" => cmd_analyze(rest),
         "worker" => cmd_worker(rest),
         other => Err(format!(
             "unknown subcommand '{other}'; run with --help to see available subcommands"
@@ -67,6 +73,7 @@ slim_campaign - RustSLIM-GSGP regression and classification campaign CLI
 USAGE:
     slim_campaign <config.json> [OPTIONS]
     slim_campaign <SUBCOMMAND> [OPTIONS]
+    slim_campaign --version
 
 SUBCOMMANDS:
     init-config      Write a template single-run or sweep campaign JSON configuration
@@ -74,6 +81,7 @@ SUBCOMMANDS:
     run              Execute a single run or execute/resume a multi-experiment campaign
     run-single       Execute one validated run from a SingleRunConfig JSON file
     status           Report campaign progress from manifest.json and attempts.jsonl
+    analyze          Summarize completed campaign runs and run paired Wilcoxon comparisons
     worker           Run persistent stdin/stdout JSON-line worker loop (internal)
 
 Run `slim_campaign <SUBCOMMAND> --help` for subcommand options."
@@ -686,6 +694,92 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_analyze(args: &[String]) -> Result<ExitCode, String> {
+    let mut campaign_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(raw_arg) = iter.next() {
+        let (flag, inline) = split_flag(raw_arg);
+        match flag {
+            "-h" | "--help" => {
+                println!(
+                    "\
+USAGE:
+    slim_campaign analyze <campaign_dir> [--out-dir <path>]"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--campaign-dir" => {
+                if campaign_dir.is_some() {
+                    return Err("specify only one campaign directory".to_string());
+                }
+                campaign_dir = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            "--out-dir" => {
+                out_dir = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            other if !other.starts_with('-') && inline.is_none() => {
+                if other.is_empty() {
+                    return Err("campaign_dir must be non-empty".to_string());
+                }
+                if campaign_dir.is_some() {
+                    return Err("specify only one campaign directory".to_string());
+                }
+                campaign_dir = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("unknown option '{other}' for analyze")),
+        }
+    }
+
+    let campaign_dir = require_arg(campaign_dir, "<campaign_dir>")?;
+    let target_out_dir = out_dir.unwrap_or_else(|| campaign_dir.clone());
+    let analysis =
+        summarize_campaign_to_dir(&campaign_dir, &target_out_dir).map_err(|e| e.to_string())?;
+
+    println!("task: {}", analysis.task);
+    println!(
+        "primary_metric: {} (higher_is_better={})",
+        analysis.primary_metric, analysis.higher_is_better
+    );
+    println!("groups: {}", analysis.groups.len());
+    for g in &analysis.groups {
+        println!(
+            "  {}: n={}, median={:.6}, iqr={:.6}, mean={:.6}, std={:.6}, ci95=[{:.6}, {:.6}]",
+            g.group,
+            g.summary.n,
+            g.summary.median,
+            g.summary.iqr,
+            g.summary.mean,
+            g.summary.std_sample,
+            g.summary.ci95_low,
+            g.summary.ci95_high
+        );
+    }
+    println!("pairwise_comparisons: {}", analysis.pairwise.len());
+    for cmp in &analysis.pairwise {
+        println!(
+            "  {} vs {}: n_pairs={}, w={:.4}, p={:.4e}, p_adj={:.4e}, r_rb={:.4}, sig_05={}",
+            cmp.group_a,
+            cmp.group_b,
+            cmp.n_pairs,
+            cmp.wilcoxon.w_stat,
+            cmp.wilcoxon.p_value,
+            cmp.p_adjusted,
+            cmp.wilcoxon.rank_biserial,
+            cmp.significant_05
+        );
+    }
+    println!(
+        "analysis_json: {}",
+        target_out_dir.join("analysis.json").display()
+    );
+    println!(
+        "analysis_csv: {}",
+        target_out_dir.join("analysis.csv").display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_worker(args: &[String]) -> Result<ExitCode, String> {
     if let Some(first) = args.first() {
         if first == "-h" || first == "--help" {
@@ -728,18 +822,12 @@ mod tests {
         let empty_args: Vec<String> = Vec::new();
         let (flag, inline) = split_flag("--dataset=housing");
         let mut iter = empty_args.iter();
-        assert_eq!(
-            next_flag_value(flag, inline, &mut iter).unwrap(),
-            "housing"
-        );
+        assert_eq!(next_flag_value(flag, inline, &mut iter).unwrap(), "housing");
 
         let two_token = to_args(&["--dataset", "housing"]);
         let mut iter = two_token.iter();
         let (flag, inline) = split_flag(iter.next().unwrap());
-        assert_eq!(
-            next_flag_value(flag, inline, &mut iter).unwrap(),
-            "housing"
-        );
+        assert_eq!(next_flag_value(flag, inline, &mut iter).unwrap(), "housing");
     }
 
     #[test]

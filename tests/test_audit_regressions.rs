@@ -114,6 +114,8 @@ fn def_001_intermediate_non_finite_per_gen_marks_run_invalid_metrics() {
             algorithm: AlgorithmConfig::Gp {
                 max_depth: 4,
                 p_xo: 0.5,
+                parsimony_coefficient: 0.0,
+                lexicographic_parsimony: false,
             },
             output: OutputConfig::with_profile(OutputProfile::Standard),
             ..SingleRunConfig::regression_template("const_target", &data_dir, &try_out)
@@ -430,14 +432,12 @@ fn def_003_filtered_slice_matches_unfiltered_split_hash_when_minority_encoding_d
     let full_report = run_campaign(&make_cfg(&out_full)).expect("run full campaign");
     assert_eq!(full_report.completed, 2);
 
-    let slice_split = StratifiedSplit::load_from_file(
-        &out_slice.join("splits").join("bin_minor0_seed42.json"),
-    )
-    .expect("load slice split");
-    let full_split = StratifiedSplit::load_from_file(
-        &out_full.join("splits").join("bin_minor0_seed42.json"),
-    )
-    .expect("load full split");
+    let slice_split =
+        StratifiedSplit::load_from_file(&out_slice.join("splits").join("bin_minor0_seed42.json"))
+            .expect("load slice split");
+    let full_split =
+        StratifiedSplit::load_from_file(&out_full.join("splits").join("bin_minor0_seed42.json"))
+            .expect("load full split");
     assert_eq!(slice_split.split_hash, full_split.split_hash);
     assert_eq!(slice_split, full_split);
 }

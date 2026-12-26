@@ -358,7 +358,7 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
     let (summary_json, summary_csv) = exp.save_metrics_summary("study", &summary).unwrap();
     let loaded_summary: MetricsSummary =
         serde_json::from_str(&fs::read_to_string(&summary_json).unwrap()).unwrap();
-    assert_eq!(loaded_summary, summary);
+    assert_metrics_summary_eq(&loaded_summary, &summary);
 
     let summary_text = fs::read_to_string(&summary_csv).unwrap();
     let summary_lines: Vec<&str> = summary_text.lines().collect();
@@ -443,7 +443,7 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
         loaded_manifest.summary_names().collect::<Vec<_>>(),
         ["study"]
     );
-    assert_eq!(reader.load_metrics_summary("study").unwrap(), summary);
+    assert_metrics_summary_eq(&reader.load_metrics_summary("study").unwrap(), &summary);
     assert!(reader.load_metrics_summary("../study").is_err());
     let mut unsupported = manifest.clone();
     unsupported.schema_version += 1;
@@ -578,4 +578,101 @@ fn metrics_summary_rejects_empty_and_direction_mismatch() {
         MetricsSummary::from_trajectories(&[min_traj, max_traj], "rmse", None, None),
         Err(SlimError::InvalidInput(_))
     ));
+}
+
+fn assert_opt_f64_eq(lhs: Option<f64>, rhs: Option<f64>) {
+    match (lhs, rhs) {
+        (None, None) => {}
+        (Some(a), Some(b)) if a.is_nan() && b.is_nan() => {}
+        (Some(a), Some(b)) => assert_eq!(a, b),
+        _ => panic!("mismatched Option<f64>: {lhs:?} vs {rhs:?}"),
+    }
+}
+
+fn assert_f64_nan_eq(lhs: f64, rhs: f64) {
+    if lhs.is_nan() && rhs.is_nan() {
+        return;
+    }
+    assert_eq!(lhs, rhs);
+}
+
+fn assert_metrics_summary_eq(lhs: &MetricsSummary, rhs: &MetricsSummary) {
+    assert_eq!(lhs.metric_name, rhs.metric_name);
+    assert_eq!(lhs.minimization, rhs.minimization);
+    assert_opt_f64_eq(lhs.baseline_train, rhs.baseline_train);
+    assert_opt_f64_eq(lhs.baseline_test, rhs.baseline_test);
+    assert_eq!(lhs.runs, rhs.runs);
+    assert_eq!(lhs.group_stats.len(), rhs.group_stats.len());
+    for (g_l, g_r) in lhs.group_stats.iter().zip(rhs.group_stats.iter()) {
+        assert_eq!(g_l.group, g_r.group);
+        assert_eq!(g_l.metric, g_r.metric);
+        assert_eq!(g_l.summary.n, g_r.summary.n);
+        assert_f64_nan_eq(g_l.summary.min, g_r.summary.min);
+        assert_f64_nan_eq(g_l.summary.median, g_r.summary.median);
+        assert_f64_nan_eq(g_l.summary.max, g_r.summary.max);
+        assert_f64_nan_eq(g_l.summary.mean, g_r.summary.mean);
+        assert_f64_nan_eq(g_l.summary.std_sample, g_r.summary.std_sample);
+        assert_f64_nan_eq(g_l.summary.iqr, g_r.summary.iqr);
+        assert_f64_nan_eq(g_l.summary.ci95_low, g_r.summary.ci95_low);
+        assert_f64_nan_eq(g_l.summary.ci95_high, g_r.summary.ci95_high);
+    }
+}
+
+#[test]
+fn metrics_summary_computes_deterministic_group_stats_and_legacy_serde_compat() {
+    let base = Arc::new(SlimBlock::Base(ExprNode::Terminal(0)));
+    let make_traj = |group: &str, seed: u64, train: f64, test: Option<f64>| RunTrajectory {
+        run_label: format!("{group}_s{seed}"),
+        group: group.to_string(),
+        version: SlimVersion::PlusSig2,
+        seed,
+        minimization: true,
+        total_generations: 1,
+        events: vec![make_event(0, 1, vec![Arc::clone(&base)], train, test)],
+    };
+
+    let trajs = vec![
+        make_traj("B", 1, 10.0, Some(11.0)),
+        make_traj("A", 1, 2.0, Some(3.0)),
+        make_traj("B", 2, 14.0, Some(15.0)),
+        make_traj("A", 2, 4.0, Some(5.0)),
+        make_traj("A", 3, 6.0, None),
+    ];
+
+    let summary = MetricsSummary::from_trajectories(&trajs, "rmse", None, None).unwrap();
+    // Deterministic BTreeMap group order: A (train, test), then B (train, test).
+    assert_eq!(summary.group_stats.len(), 4);
+    assert_eq!(summary.group_stats[0].group, "A");
+    assert_eq!(summary.group_stats[0].metric, "rmse");
+    assert_eq!(summary.group_stats[0].summary.n, 3);
+    assert!((summary.group_stats[0].summary.mean - 4.0).abs() < 1e-14);
+    assert!((summary.group_stats[0].summary.std_sample - 2.0).abs() < 1e-14);
+    assert!(summary.group_stats[0].summary.ci95_low.is_finite());
+
+    assert_eq!(summary.group_stats[1].group, "A");
+    assert_eq!(summary.group_stats[1].metric, "test_rmse");
+    assert_eq!(summary.group_stats[1].summary.n, 2);
+    assert!((summary.group_stats[1].summary.mean - 4.0).abs() < 1e-14);
+
+    assert_eq!(summary.group_stats[2].group, "B");
+    assert_eq!(summary.group_stats[2].metric, "rmse");
+    assert_eq!(summary.group_stats[2].summary.n, 2);
+    assert!((summary.group_stats[2].summary.mean - 12.0).abs() < 1e-14);
+
+    // JSON roundtrip preserves finite group_stats cleanly.
+    let roundtrip: MetricsSummary =
+        serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+    assert_metrics_summary_eq(&roundtrip, &summary);
+
+    // Legacy v0.2.0 JSON without group_stats deserializes cleanly with empty group_stats.
+    let legacy_json = json!({
+        "metric_name": "rmse",
+        "minimization": true,
+        "baseline_train": null,
+        "baseline_test": null,
+        "runs": []
+    })
+    .to_string();
+    let legacy: MetricsSummary = serde_json::from_str(&legacy_json).unwrap();
+    assert!(legacy.group_stats.is_empty());
 }

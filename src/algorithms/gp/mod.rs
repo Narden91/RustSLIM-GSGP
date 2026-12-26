@@ -8,7 +8,7 @@ mod population;
 pub use config::GpConfig;
 pub use engine::{
     gp, gp_pedigree, gp_with_observer, gp_with_observer_and_stats, gp_with_stats,
-    GpGenerationSnapshot, Pedigree,
+    gp_with_validation_and_observer_and_stats, GpGenerationSnapshot, Pedigree,
 };
 pub use individual::GpIndividual;
 pub use population::GpPopulation;

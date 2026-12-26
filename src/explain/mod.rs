@@ -8,10 +8,11 @@
 //!   Unicode/ASCII trees for [`ExprNode`](crate::tree::ExprNode),
 //!   [`GpIndividual`](crate::algorithms::gp::GpIndividual), and
 //!   [`SlimIndividual`](crate::algorithms::slim::SlimIndividual).
-//! - Graphviz DOT export ([`to_slim_dot`]) for SLIM block structures and optional expanded
-//!   inner expression trees.
+//! - Graphviz DOT export ([`to_slim_dot`], [`to_gp_dot`]) for SLIM block structures and
+//!   GP expression trees.
 //! - Quantitative structural complexity, feature usage, cumulative block trajectory, and
-//!   exact leave-one-block-out ablation ([`explain_slim`], [`explain_slim_on_data`]).
+//!   exact leave-one-block-out ablation ([`explain_slim`], [`explain_slim_on_data`],
+//!   [`explain_gp`], [`explain_gp_on_data`]).
 //!
 //! # Numerical Conventions
 //!
@@ -28,7 +29,10 @@ mod slim;
 use serde::{Deserialize, Serialize};
 
 pub use expr::{format_expr_infix, format_expr_latex, format_expr_tree, simplify_expr};
-pub use gp::{format_gp_formula, format_gp_latex};
+pub use gp::{
+    explain_gp, explain_gp_on_data, format_gp_formula, format_gp_latex, format_gp_tree, to_gp_dot,
+    GpComplexity, GpDataExplanation, GpExplanation, GpFeatureUsage,
+};
 pub use slim::{
     explain_slim, explain_slim_on_data, format_slim_formula, format_slim_latex, format_slim_tree,
     simplify_slim_block, to_slim_dot, BlockContribution, BlockExplanation, FeatureUsage,
@@ -75,4 +79,10 @@ impl Default for FormatOptions<'_> {
             unicode: true,
         }
     }
+}
+
+pub(super) fn escape_dot_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    crate::stn::export::write_dot_escaped(s, &mut out, true);
+    out
 }

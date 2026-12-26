@@ -5,14 +5,13 @@ use super::expr::{
     format_expr_latex_raw, format_float, format_float_latex, has_top_level_add_sub, simplify_expr,
     write_expr_tree_indented,
 };
-use super::{FormatOptions, SimplifyMode};
+use super::{escape_dot_label, FormatOptions, SimplifyMode};
 use crate::algorithms::slim::{
     accumulate_slice_in_place, aggregate_slim_semantics, SlimBlock, SlimIndividual,
 };
 use crate::fitness::evaluate_fitness;
 use crate::fs_io::save_json_atomic;
 use crate::functions::clamp_slice_in_place;
-use crate::stn::export::write_dot_escaped;
 use crate::tree::{ExprKey, ExprNode};
 use crate::types::{
     FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN,
@@ -70,6 +69,9 @@ pub struct FeatureUsage {
     pub delta_count: usize,
     /// Total terminal occurrences (`base_count + delta_count`).
     pub total_count: usize,
+    /// Number of terminal occurrences remaining after [`SimplifyMode::Algebraic`] simplification.
+    #[serde(default)]
+    pub effective_count: usize,
     /// Sorted block indices in which this feature appears at least once.
     pub blocks_present: Vec<usize>,
     /// Share of all feature-terminal occurrences across the model.
@@ -120,7 +122,8 @@ pub struct BlockExplanation {
     pub raw_expr_nodes: usize,
     /// Sum of inner expression-tree node counts after [`SimplifyMode::Algebraic`].
     pub simplified_expr_nodes: usize,
-    /// `true` when `ms == 0.0` or a `TwoTreeDelta` block has algebraically identical inner trees.
+    /// `true` when `ms == 0.0`, a `TwoTreeDelta` block has algebraically identical inner trees,
+    /// or a `OneTreeDelta` sigmoid block simplifies algebraically to `0.0`.
     pub is_degenerate: bool,
     /// Sorted unique feature column indices referenced in this block.
     pub features: Vec<usize>,
@@ -281,12 +284,13 @@ impl SlimExplanation {
             for f in &self.features {
                 let _ = writeln!(
                     out,
-                    "  {} (x{}): total={} (base={}, delta={}), share={:.1}%, blocks={:?}",
+                    "  {} (x{}): total={} (base={}, delta={}, effective={}), share={:.1}%, blocks={:?}",
                     f.feature_name,
                     f.feature_index,
                     f.total_count,
                     f.base_count,
                     f.delta_count,
+                    f.effective_count,
                     f.usage_share * 100.0,
                     f.blocks_present,
                 );
@@ -432,6 +436,12 @@ fn is_block_degenerate(raw: &SlimBlock, alg_simplified: &SlimBlock) -> bool {
         (SlimBlock::TwoTreeDelta { ms, .. }, SlimBlock::TwoTreeDelta { tree1, tree2, .. }) => {
             *ms == 0.0 || ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2)
         }
+        (
+            SlimBlock::OneTreeDelta {
+                ms, sigmoid: true, ..
+            },
+            SlimBlock::OneTreeDelta { tree, .. },
+        ) => *ms == 0.0 || matches!(tree, ExprNode::Constant(c) if *c == 0.0),
         (SlimBlock::OneTreeDelta { ms, .. }, _) => *ms == 0.0,
         _ => false,
     }
@@ -851,12 +861,6 @@ pub fn format_slim_tree(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Resul
     Ok(out)
 }
 
-fn escape_dot_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    write_dot_escaped(s, &mut out, true);
-    out
-}
-
 fn write_dot_expr_tree(
     out: &mut String,
     parent_id: &str,
@@ -1047,8 +1051,8 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
     let mut total_raw_expr_nodes = 0usize;
     let mut total_simplified_expr_nodes = 0usize;
 
-    // feature_index -> (base_count, delta_count, blocks_present)
-    let mut feature_acc: BTreeMap<usize, (usize, usize, Vec<usize>)> = BTreeMap::new();
+    // feature_index -> (base_count, delta_count, effective_count, blocks_present)
+    let mut feature_acc: BTreeMap<usize, (usize, usize, usize, Vec<usize>)> = BTreeMap::new();
 
     for (idx, raw_block) in blocks.iter().enumerate() {
         let alg_block = simplify_slim_block(raw_block, SimplifyMode::Algebraic);
@@ -1061,15 +1065,19 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
             total_simplified_expr_nodes.saturating_add(simplified_expr_nodes);
 
         let local_features = block_feature_counts(raw_block);
+        let alg_features = block_feature_counts(&alg_block);
         let block_feat_indices: Vec<usize> = local_features.keys().copied().collect();
         for (feat_idx, count) in local_features {
-            let entry = feature_acc.entry(feat_idx).or_insert((0, 0, Vec::new()));
+            let entry = feature_acc.entry(feat_idx).or_insert((0, 0, 0, Vec::new()));
             if idx == 0 {
                 entry.0 = entry.0.saturating_add(count);
             } else {
                 entry.1 = entry.1.saturating_add(count);
             }
-            entry.2.push(idx);
+            entry.2 = entry
+                .2
+                .saturating_add(alg_features.get(&feat_idx).copied().unwrap_or(0));
+            entry.3.push(idx);
         }
 
         append_joined_block_infix(
@@ -1100,14 +1108,14 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
     }
 
     let unique_features: Vec<usize> = feature_acc.keys().copied().collect();
-    let grand_total_features: usize = feature_acc.values().fold(0usize, |acc, (b, d, _)| {
+    let grand_total_features: usize = feature_acc.values().fold(0usize, |acc, (b, d, _, _)| {
         acc.saturating_add(*b).saturating_add(*d)
     });
 
     let mut features: Vec<FeatureUsage> = feature_acc
         .into_iter()
         .map(
-            |(feature_index, (base_count, delta_count, blocks_present))| {
+            |(feature_index, (base_count, delta_count, effective_count, blocks_present))| {
                 let total_count = base_count.saturating_add(delta_count);
                 let usage_share = if grand_total_features == 0 {
                     0.0
@@ -1120,6 +1128,7 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
                     base_count,
                     delta_count,
                     total_count,
+                    effective_count,
                     blocks_present,
                     usage_share,
                 }

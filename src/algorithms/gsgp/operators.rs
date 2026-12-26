@@ -1,6 +1,16 @@
 use crate::fitness::{PreparedMetric, TiledFitnessAcc};
+use crate::types::{CLAMP_MAX, CLAMP_MIN};
 
 const FUSED_TILE: usize = 256;
+
+#[inline(always)]
+fn maybe_clamp<const CLAMP: bool>(v: f64) -> f64 {
+    if CLAMP {
+        v.clamp(CLAMP_MIN, CLAMP_MAX)
+    } else {
+        v
+    }
+}
 
 fn assert_same_len(op_name: &str, expected: usize, actual: usize, label: &str) {
     assert_eq!(
@@ -425,6 +435,7 @@ pub(super) fn apply_crossover_and_eval(
     random_tree_logistic: &[f64],
     y_true: &[f64],
     metric: &PreparedMetric<'_>,
+    clamp: bool,
 ) -> (Vec<f64>, f64) {
     let len = parent1.len();
     assert_same_len("apply_crossover_and_eval", len, parent2.len(), "parent2");
@@ -434,18 +445,31 @@ pub(super) fn apply_crossover_and_eval(
         random_tree_logistic.len(),
         "random_tree_logistic",
     );
-    eval_tiled_output(len, y_true, metric, |start, end, out| {
-        out.extend(
-            parent1[start..end]
-                .iter()
-                .zip(&parent2[start..end])
-                .zip(&random_tree_logistic[start..end])
-                .map(|((&p1, &p2), &r)| mix_crossover(p1, p2, r)),
-        );
-    })
+    if clamp {
+        eval_tiled_output(len, y_true, metric, |start, end, out| {
+            out.extend(
+                parent1[start..end]
+                    .iter()
+                    .zip(&parent2[start..end])
+                    .zip(&random_tree_logistic[start..end])
+                    .map(|((&p1, &p2), &r)| maybe_clamp::<true>(mix_crossover(p1, p2, r))),
+            );
+        })
+    } else {
+        eval_tiled_output(len, y_true, metric, |start, end, out| {
+            out.extend(
+                parent1[start..end]
+                    .iter()
+                    .zip(&parent2[start..end])
+                    .zip(&random_tree_logistic[start..end])
+                    .map(|((&p1, &p2), &r)| maybe_clamp::<false>(mix_crossover(p1, p2, r))),
+            );
+        })
+    }
 }
 
 /// Computes two-tree geometric mutation semantics and evaluates training fitness in one L1-tiled pass.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(super) fn apply_two_tree_and_eval(
     parent: &[f64],
@@ -455,6 +479,7 @@ pub(super) fn apply_two_tree_and_eval(
     product: bool,
     y_true: &[f64],
     metric: &PreparedMetric<'_>,
+    clamp: bool,
 ) -> (Vec<f64>, f64) {
     let len = parent.len();
     assert_same_len(
@@ -469,26 +494,45 @@ pub(super) fn apply_two_tree_and_eval(
         r2_logistic.len(),
         "r2_logistic",
     );
-    if product {
-        eval_tiled_output(len, y_true, metric, |start, end, out| {
+    match (product, clamp) {
+        (true, true) => eval_tiled_output(len, y_true, metric, |start, end, out| {
             out.extend(
                 parent[start..end]
                     .iter()
                     .zip(&r1_logistic[start..end])
                     .zip(&r2_logistic[start..end])
-                    .map(|((&p, &r1), &r2)| prod_two_tree_step(p, r1, r2, ms)),
+                    .map(|((&p, &r1), &r2)| maybe_clamp::<true>(prod_two_tree_step(p, r1, r2, ms))),
             );
-        })
-    } else {
-        eval_tiled_output(len, y_true, metric, |start, end, out| {
+        }),
+        (true, false) => eval_tiled_output(len, y_true, metric, |start, end, out| {
             out.extend(
                 parent[start..end]
                     .iter()
                     .zip(&r1_logistic[start..end])
                     .zip(&r2_logistic[start..end])
-                    .map(|((&p, &r1), &r2)| std_two_tree_step(p, r1, r2, ms)),
+                    .map(|((&p, &r1), &r2)| {
+                        maybe_clamp::<false>(prod_two_tree_step(p, r1, r2, ms))
+                    }),
             );
-        })
+        }),
+        (false, true) => eval_tiled_output(len, y_true, metric, |start, end, out| {
+            out.extend(
+                parent[start..end]
+                    .iter()
+                    .zip(&r1_logistic[start..end])
+                    .zip(&r2_logistic[start..end])
+                    .map(|((&p, &r1), &r2)| maybe_clamp::<true>(std_two_tree_step(p, r1, r2, ms))),
+            );
+        }),
+        (false, false) => eval_tiled_output(len, y_true, metric, |start, end, out| {
+            out.extend(
+                parent[start..end]
+                    .iter()
+                    .zip(&r1_logistic[start..end])
+                    .zip(&r2_logistic[start..end])
+                    .map(|((&p, &r1), &r2)| maybe_clamp::<false>(std_two_tree_step(p, r1, r2, ms))),
+            );
+        }),
     }
 }
 
@@ -501,27 +545,43 @@ pub(super) fn apply_one_tree_and_eval(
     product: bool,
     y_true: &[f64],
     metric: &PreparedMetric<'_>,
+    clamp: bool,
 ) -> (Vec<f64>, f64) {
     let len = parent.len();
     assert_same_len("apply_one_tree_and_eval", len, r1.len(), "r1");
-    if product {
-        eval_tiled_output(len, y_true, metric, |start, end, out| {
+    match (product, clamp) {
+        (true, true) => eval_tiled_output(len, y_true, metric, |start, end, out| {
             out.extend(
                 parent[start..end]
                     .iter()
                     .zip(&r1[start..end])
-                    .map(|(&p, &r)| prod_one_tree_step(p, r, ms)),
+                    .map(|(&p, &r)| maybe_clamp::<true>(prod_one_tree_step(p, r, ms))),
             );
-        })
-    } else {
-        eval_tiled_output(len, y_true, metric, |start, end, out| {
+        }),
+        (true, false) => eval_tiled_output(len, y_true, metric, |start, end, out| {
             out.extend(
                 parent[start..end]
                     .iter()
                     .zip(&r1[start..end])
-                    .map(|(&p, &r)| std_one_tree_step(p, r, ms)),
+                    .map(|(&p, &r)| maybe_clamp::<false>(prod_one_tree_step(p, r, ms))),
             );
-        })
+        }),
+        (false, true) => eval_tiled_output(len, y_true, metric, |start, end, out| {
+            out.extend(
+                parent[start..end]
+                    .iter()
+                    .zip(&r1[start..end])
+                    .map(|(&p, &r)| maybe_clamp::<true>(std_one_tree_step(p, r, ms))),
+            );
+        }),
+        (false, false) => eval_tiled_output(len, y_true, metric, |start, end, out| {
+            out.extend(
+                parent[start..end]
+                    .iter()
+                    .zip(&r1[start..end])
+                    .map(|(&p, &r)| maybe_clamp::<false>(std_one_tree_step(p, r, ms))),
+            );
+        }),
     }
 }
 
@@ -737,7 +797,7 @@ mod tests {
             let prep = PreparedMetric::prepare(metric, &y);
 
             let ref_xo = geometric_crossover_semantics(&p1, &p2, &r1);
-            let (fused_xo, fit_xo) = apply_crossover_and_eval(&p1, &p2, &r1, &y, &prep);
+            let (fused_xo, fit_xo) = apply_crossover_and_eval(&p1, &p2, &r1, &y, &prep, false);
             assert_bit_exact(&fused_xo, &ref_xo);
             assert_eq!(
                 fit_xo.to_bits(),
@@ -747,7 +807,7 @@ mod tests {
             for product in [false, true] {
                 let ref_2 = apply_two_tree_mutation(&p1, &r1, &r2, ms, product);
                 let (fused_2, fit_2) =
-                    apply_two_tree_and_eval(&p1, &r1, &r2, ms, product, &y, &prep);
+                    apply_two_tree_and_eval(&p1, &r1, &r2, ms, product, &y, &prep, false);
                 assert_bit_exact(&fused_2, &ref_2);
                 assert_eq!(
                     fit_2.to_bits(),
@@ -759,7 +819,8 @@ mod tests {
                 assert_bit_exact(&ip_2, &ref_2);
 
                 let ref_1 = apply_one_tree_mutation(&p1, &r1, ms, product);
-                let (fused_1, fit_1) = apply_one_tree_and_eval(&p1, &r1, ms, product, &y, &prep);
+                let (fused_1, fit_1) =
+                    apply_one_tree_and_eval(&p1, &r1, ms, product, &y, &prep, false);
                 assert_bit_exact(&fused_1, &ref_1);
                 assert_eq!(
                     fit_1.to_bits(),

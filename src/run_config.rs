@@ -8,6 +8,7 @@
 //! cross-experiment deduplication; [`ConfigDocument`] loads either document type from a file or
 //! JSON string.
 
+use crate::algorithms::common::{validate_early_stopping_bounds, EarlyStoppingConfig};
 use crate::algorithms::gp::GpConfig;
 use crate::algorithms::gsgp::{GsgpConfig, GsgpMutator};
 use crate::algorithms::slim::SlimConfig;
@@ -999,6 +1000,9 @@ pub enum AlgorithmConfig {
         /// Retain reconstructable expression DAG for prediction and reload checks (default: `true`).
         #[serde(default = "default_true")]
         reconstruct: bool,
+        /// Clamp intermediate GSGP semantic vectors to `[CLAMP_MIN, CLAMP_MAX]` (default: `true`).
+        #[serde(default = "default_true")]
+        clamp_semantics: bool,
     },
     /// Standard tree-based GP algorithm hyperparameters.
     Gp {
@@ -1008,6 +1012,12 @@ pub enum AlgorithmConfig {
         /// Subtree crossover probability in `[0.0, 1.0]` (default: `0.8`).
         #[serde(default = "default_gp_p_xo")]
         p_xo: f64,
+        /// Linear parsimony pressure coefficient (`>= 0.0`, default: `0.0`).
+        #[serde(default)]
+        parsimony_coefficient: f64,
+        /// Break tournament ties within `1e-12` by smaller node count (default: `false`).
+        #[serde(default)]
+        lexicographic_parsimony: bool,
     },
 }
 
@@ -1036,6 +1046,7 @@ impl AlgorithmConfig {
             p_xo: 0.0,
             mutator: GsgpMutatorKind::StandardTwoTrees,
             reconstruct: true,
+            clamp_semantics: true,
         }
     }
 
@@ -1045,6 +1056,8 @@ impl AlgorithmConfig {
         Self::Gp {
             max_depth: default_gp_max_depth(),
             p_xo: default_gp_p_xo(),
+            parsimony_coefficient: 0.0,
+            lexicographic_parsimony: false,
         }
     }
 
@@ -1602,6 +1615,9 @@ pub struct SingleRunConfig {
     /// Artifact persistence profile and overrides.
     #[serde(default)]
     pub output: OutputConfig,
+    /// Early-stopping and internal validation-split configuration.
+    #[serde(default)]
+    pub early_stopping: EarlyStoppingConfig,
 }
 
 #[derive(Serialize)]
@@ -1628,6 +1644,13 @@ struct CanonicalExecutionParams<'a> {
     gsgp_mutator: Option<&'static str>,
     copy_parent: Option<bool>,
     reconstruct: bool,
+    clamp_semantics: Option<bool>,
+    parsimony_coefficient: Option<f64>,
+    lexicographic_parsimony: Option<bool>,
+    early_stopping_validation_fraction: Option<f64>,
+    early_stopping_patience: Option<usize>,
+    early_stopping_min_delta: f64,
+    early_stopping_target_fitness: Option<f64>,
 }
 
 impl SingleRunConfig {
@@ -1666,6 +1689,7 @@ impl SingleRunConfig {
             algorithm: AlgorithmConfig::slim_default(),
             preprocessing: PreprocessingConfig::default(),
             output: OutputConfig::default(),
+            early_stopping: EarlyStoppingConfig::default(),
         }
     }
 
@@ -1705,6 +1729,7 @@ impl SingleRunConfig {
             algorithm: AlgorithmConfig::slim_default(),
             preprocessing: PreprocessingConfig::classification_default(),
             output: OutputConfig::default(),
+            early_stopping: EarlyStoppingConfig::default(),
         }
     }
 
@@ -1806,7 +1831,12 @@ impl SingleRunConfig {
                 validate_ms_bounds(*ms_lower, *ms_upper)?;
                 validate_probability("algorithm.p_xo", *p_xo)?;
             }
-            AlgorithmConfig::Gp { max_depth, p_xo } => {
+            AlgorithmConfig::Gp {
+                max_depth,
+                p_xo,
+                parsimony_coefficient,
+                ..
+            } => {
                 validate_probability("algorithm.p_xo", *p_xo)?;
                 if *max_depth < self.init_depth {
                     return Err(SlimError::InvalidConfig(format!(
@@ -1814,7 +1844,18 @@ impl SingleRunConfig {
                         self.init_depth
                     )));
                 }
+                if !parsimony_coefficient.is_finite() || *parsimony_coefficient < 0.0 {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "algorithm.parsimony_coefficient must be finite and >= 0.0, got {parsimony_coefficient}"
+                    )));
+                }
             }
+        }
+        validate_early_stopping_bounds(&self.early_stopping)?;
+        if self.early_stopping.validation_fraction.is_some() && !self.algorithm.reconstruct() {
+            return Err(SlimError::InvalidConfig(
+                "early_stopping.validation_fraction requires algorithm.reconstruct = true".into(),
+            ));
         }
 
         Ok(())
@@ -1940,40 +1981,78 @@ impl SingleRunConfig {
             .map(|&c| normalize_finite_f64("tree_constants", c))
             .collect::<Result<Vec<_>>>()?;
 
-        let (allow_shallow_max_depth, ms_lower, p_xo, gsgp_mutator, copy_parent) =
-            match &self.algorithm {
-                AlgorithmConfig::Slim {
-                    allow_shallow_max_depth,
-                    ms_lower,
-                    copy_parent,
-                    ..
-                } => (
-                    Some(*allow_shallow_max_depth),
-                    Some(normalize_finite_f64("ms_lower", *ms_lower)?),
-                    None,
-                    None,
-                    Some(*copy_parent),
-                ),
-                AlgorithmConfig::Gsgp {
-                    ms_lower,
-                    p_xo,
-                    mutator,
-                    ..
-                } => (
-                    None,
-                    Some(normalize_finite_f64("ms_lower", *ms_lower)?),
-                    Some(normalize_finite_f64("p_xo", *p_xo)?),
-                    Some(mutator.as_str()),
-                    None,
-                ),
-                AlgorithmConfig::Gp { p_xo, .. } => (
-                    None,
-                    None,
-                    Some(normalize_finite_f64("p_xo", *p_xo)?),
-                    None,
-                    None,
-                ),
-            };
+        let (
+            allow_shallow_max_depth,
+            ms_lower,
+            p_xo,
+            gsgp_mutator,
+            copy_parent,
+            clamp_semantics,
+            parsimony_coefficient,
+            lexicographic_parsimony,
+        ) = match &self.algorithm {
+            AlgorithmConfig::Slim {
+                allow_shallow_max_depth,
+                ms_lower,
+                copy_parent,
+                ..
+            } => (
+                Some(*allow_shallow_max_depth),
+                Some(normalize_finite_f64("ms_lower", *ms_lower)?),
+                None,
+                None,
+                Some(*copy_parent),
+                None,
+                None,
+                None,
+            ),
+            AlgorithmConfig::Gsgp {
+                ms_lower,
+                p_xo,
+                mutator,
+                clamp_semantics,
+                ..
+            } => (
+                None,
+                Some(normalize_finite_f64("ms_lower", *ms_lower)?),
+                Some(normalize_finite_f64("p_xo", *p_xo)?),
+                Some(mutator.as_str()),
+                None,
+                Some(*clamp_semantics),
+                None,
+                None,
+            ),
+            AlgorithmConfig::Gp {
+                p_xo,
+                parsimony_coefficient,
+                lexicographic_parsimony,
+                ..
+            } => (
+                None,
+                None,
+                Some(normalize_finite_f64("p_xo", *p_xo)?),
+                None,
+                None,
+                None,
+                Some(normalize_finite_f64(
+                    "parsimony_coefficient",
+                    *parsimony_coefficient,
+                )?),
+                Some(*lexicographic_parsimony),
+            ),
+        };
+        let early_stopping_validation_fraction = self
+            .early_stopping
+            .validation_fraction
+            .map(|v| normalize_finite_f64("early_stopping.validation_fraction", v))
+            .transpose()?;
+        let early_stopping_min_delta =
+            normalize_finite_f64("early_stopping.min_delta", self.early_stopping.min_delta)?;
+        let early_stopping_target_fitness = self
+            .early_stopping
+            .target_fitness
+            .map(|v| normalize_finite_f64("early_stopping.target_fitness", v))
+            .transpose()?;
 
         let payload = CanonicalExecutionParams {
             key_canonical: &key_canonical,
@@ -1998,6 +2077,13 @@ impl SingleRunConfig {
             gsgp_mutator,
             copy_parent,
             reconstruct: self.algorithm.reconstruct(),
+            clamp_semantics,
+            parsimony_coefficient,
+            lexicographic_parsimony,
+            early_stopping_validation_fraction,
+            early_stopping_patience: self.early_stopping.patience,
+            early_stopping_min_delta,
+            early_stopping_target_fitness,
         };
         let canonical = serde_json::to_string(&payload)?;
         Ok(sha256_hex(canonical.as_bytes()))
@@ -2060,6 +2146,7 @@ impl SingleRunConfig {
             n_jobs: self.n_jobs,
             tournament_size: self.tournament_size,
             test_elite: true,
+            early_stopping: self.early_stopping.clone(),
         })
     }
 
@@ -2079,6 +2166,7 @@ impl SingleRunConfig {
             p_xo,
             mutator,
             reconstruct,
+            clamp_semantics,
         } = &self.algorithm
         else {
             return Err(SlimError::InvalidConfig(format!(
@@ -2114,6 +2202,8 @@ impl SingleRunConfig {
             n_jobs: self.n_jobs,
             tournament_size: self.tournament_size,
             test_elite: true,
+            clamp_semantics: *clamp_semantics,
+            early_stopping: self.early_stopping.clone(),
         })
     }
 
@@ -2127,7 +2217,13 @@ impl SingleRunConfig {
     /// Returns [`SlimError::InvalidConfig`] if `self.algorithm` is not [`AlgorithmConfig::Gp`]
     /// or validation fails.
     pub fn to_gp_config(&self) -> Result<GpConfig> {
-        let AlgorithmConfig::Gp { max_depth, p_xo } = &self.algorithm else {
+        let AlgorithmConfig::Gp {
+            max_depth,
+            p_xo,
+            parsimony_coefficient,
+            lexicographic_parsimony,
+        } = &self.algorithm
+        else {
             return Err(SlimError::InvalidConfig(format!(
                 "to_gp_config requires algorithm 'gp', got '{}'",
                 self.algorithm.method()
@@ -2158,6 +2254,9 @@ impl SingleRunConfig {
             tree_constants: self.tree_constants.clone(),
             tournament_size: self.tournament_size,
             test_elite: true,
+            early_stopping: self.early_stopping.clone(),
+            parsimony_coefficient: *parsimony_coefficient,
+            lexicographic_parsimony: *lexicographic_parsimony,
         })
     }
 
@@ -2353,6 +2452,9 @@ pub struct EvolutionaryDefaults {
     /// Allows SLIM `max_depth >= init_depth` instead of requiring `init_depth + 6` (default: `false`).
     #[serde(default)]
     pub allow_shallow_max_depth: bool,
+    /// Default early-stopping and internal validation-split configuration.
+    #[serde(default)]
+    pub early_stopping: EarlyStoppingConfig,
 }
 
 impl Default for EvolutionaryDefaults {
@@ -2380,6 +2482,7 @@ impl Default for EvolutionaryDefaults {
             reconstruct_slim: true,
             reconstruct_gsgp: true,
             allow_shallow_max_depth: false,
+            early_stopping: EarlyStoppingConfig::default(),
         }
     }
 }
@@ -2419,6 +2522,7 @@ impl EvolutionaryDefaults {
                 self.default_gp_max_depth
             )));
         }
+        validate_early_stopping_bounds(&self.early_stopping)?;
         Ok(())
     }
 }
@@ -2982,6 +3086,7 @@ impl<'a> CampaignExpandState<'a> {
                     p_xo: d.gsgp_p_xo,
                     mutator: d.gsgp_mutator,
                     reconstruct: params.reconstruct,
+                    clamp_semantics: true,
                 }
             }
             MethodKind::Gp => {
@@ -2991,6 +3096,8 @@ impl<'a> CampaignExpandState<'a> {
                 AlgorithmConfig::Gp {
                     max_depth,
                     p_xo: d.gp_p_xo,
+                    parsimony_coefficient: 0.0,
+                    lexicographic_parsimony: false,
                 }
             }
         };
@@ -3026,6 +3133,7 @@ impl<'a> CampaignExpandState<'a> {
             algorithm,
             preprocessing,
             output: self.campaign.output.clone(),
+            early_stopping: d.early_stopping.clone(),
         })
     }
 
@@ -3460,6 +3568,14 @@ impl CampaignConfig {
         let mut total_grid = 0usize;
         for exp in &self.experiments {
             exp.validate(self.task, &self.defaults)?;
+            if self.defaults.early_stopping.validation_fraction.is_some()
+                && !exp.effective_reconstruct(&self.defaults)
+            {
+                return Err(SlimError::InvalidConfig(format!(
+                    "experiment '{}': defaults.early_stopping.validation_fraction requires reconstruct = true",
+                    exp.id
+                )));
+            }
             if !seen_ids.insert(exp.id.as_str()) {
                 return Err(SlimError::InvalidConfig(format!(
                     "duplicate experiment id '{}'",

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::fs_io::push_csv_escaped;
 use crate::run_config::{MethodKind, ResolvedOutputConfig, RunKey, TaskKind};
+use crate::stats::PairwiseComparison;
 use crate::types::{Result, SlimError, SlimVersion};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -34,12 +35,13 @@ impl ResolvedOutputConfig {
         self,
         dir: &Path,
         task: TaskKind,
-        n_iter: usize,
+        expected_last_gen: usize,
     ) -> Result<bool> {
         Ok((!self.writes_run_files() || dir.join(SPLIT).is_file())
             && (!self.save_predictions || dir.join(PREDICTIONS).is_file())
             && (!self.save_model || dir.join(MODEL).is_file())
-            && (!self.save_per_gen || complete_history(dir, task, n_iter, self.per_gen_stride)?))
+            && (!self.save_per_gen
+                || complete_history(dir, task, expected_last_gen, self.per_gen_stride)?))
     }
 }
 
@@ -57,7 +59,12 @@ pub(super) fn per_gen_header(task: TaskKind) -> &'static str {
 }
 
 // A completed fit may have used a different stride. Check the requested rows before skipping it.
-fn complete_history(dir: &Path, task: TaskKind, n_iter: usize, stride: usize) -> io::Result<bool> {
+fn complete_history(
+    dir: &Path,
+    task: TaskKind,
+    expected_last_gen: usize,
+    stride: usize,
+) -> io::Result<bool> {
     let file = match File::open(dir.join(PER_GEN)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -72,7 +79,10 @@ fn complete_history(dir: &Path, task: TaskKind, n_iter: usize, stride: usize) ->
     }
     let columns = header.split(',').count();
     let stride = stride.max(1);
-    for generation in (0..n_iter).step_by(stride).chain(std::iter::once(n_iter)) {
+    for generation in (0..expected_last_gen)
+        .step_by(stride)
+        .chain(std::iter::once(expected_last_gen))
+    {
         line.clear();
         reader.read_line(&mut line)?;
         let mut fields = line.trim_end().split(',');
@@ -282,7 +292,8 @@ pub(super) fn format_results_csv(task: TaskKind, rows: &[ManifestRow], numbered:
                  init_depth,p_inflate,ms_upper,split_seed,model_seed,status,\
                  train_balanced_accuracy,test_balanced_accuracy,test_accuracy,test_roc_auc,\
                  test_average_precision,test_f1,test_mcc,test_ordinary_rmse,test_balanced_rmse,\
-                 single_class,train_saturation_share,nodes_count,depth,train_secs,total_secs"
+                 test_log_loss,test_brier_score,single_class,train_saturation_share,\
+                 nodes_count,depth,train_secs,total_secs"
         }
         TaskKind::Regression => {
             "run_id,experiments,dataset,method,variant,objective,max_depth,init_depth,\
@@ -354,7 +365,7 @@ fn push_summary(out: &mut String, task: TaskKind, summary: Option<&SummaryMetric
     }) else {
         out.push_str(match task {
             TaskKind::Regression => ",,,,,,,,",
-            TaskKind::BinaryClassification => ",,,,,,,,,,,,,,,",
+            TaskKind::BinaryClassification => ",,,,,,,,,,,,,,,,,",
         });
         return;
     };
@@ -384,6 +395,8 @@ fn push_summary(out: &mut String, task: TaskKind, summary: Option<&SummaryMetric
             test_mcc,
             test_ordinary_rmse,
             test_balanced_rmse,
+            test_log_loss,
+            test_brier_score,
             single_class,
             train_saturation_share,
         } => {
@@ -396,6 +409,8 @@ fn push_summary(out: &mut String, task: TaskKind, summary: Option<&SummaryMetric
             score(*test_mcc);
             score(*test_ordinary_rmse);
             score(*test_balanced_rmse);
+            score(*test_log_loss);
+            score(*test_brier_score);
             let _ = write!(out, ",{single_class},");
             push_csv_f64(out, *train_saturation_share, None);
         }
@@ -406,12 +421,43 @@ fn push_summary(out: &mut String, task: TaskKind, summary: Option<&SummaryMetric
     push_csv_f64(out, summary.total_secs, Some(6));
 }
 
+pub(super) fn format_analysis_csv(pairwise: &[PairwiseComparison]) -> String {
+    let mut out = String::with_capacity(pairwise.len().saturating_mul(120).saturating_add(160));
+    out.push_str(
+        "group_a,group_b,metric,higher_is_better,n_pairs,n_nonzero,w_stat,p_value,p_adjusted,rank_biserial,median_diff,significant_05\n",
+    );
+    for cmp in pairwise {
+        push_csv_escaped(&mut out, &cmp.group_a);
+        out.push(',');
+        push_csv_escaped(&mut out, &cmp.group_b);
+        out.push(',');
+        push_csv_escaped(&mut out, &cmp.metric);
+        let _ = write!(
+            out,
+            ",{},{},{},",
+            cmp.higher_is_better, cmp.n_pairs, cmp.wilcoxon.n_nonzero
+        );
+        push_csv_f64(&mut out, cmp.wilcoxon.w_stat, None);
+        out.push(',');
+        push_csv_f64(&mut out, cmp.wilcoxon.p_value, None);
+        out.push(',');
+        push_csv_f64(&mut out, cmp.p_adjusted, None);
+        out.push(',');
+        push_csv_f64(&mut out, cmp.wilcoxon.rank_biserial, None);
+        out.push(',');
+        push_csv_f64(&mut out, cmp.wilcoxon.median_diff, None);
+        let _ = writeln!(out, ",{}", cmp.significant_05);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
         AttemptStatus, EnvironmentInfo, ModelSummary, StageTimingsSecs, CAMPAIGN_SCHEMA_VERSION,
     };
     use super::*;
+    use crate::algorithms::common::StopReason;
     use crate::classification::{
         BinaryMetrics, ClassificationDiagnostics, ConfusionMatrix, RegressionMetrics,
         RunValidationReport,
@@ -463,6 +509,8 @@ mod tests {
             },
             ordinary_rmse: 0.5,
             balanced_rmse: 0.5,
+            log_loss: 0.5,
+            brier_score: 0.25,
         }
     }
 
@@ -504,6 +552,11 @@ mod tests {
             },
             timings_secs: StageTimingsSecs::default(),
             environment: EnvironmentInfo::collect(1),
+            early_stopped: false,
+            stop_reason: StopReason::Completed,
+            best_generation: None,
+            validation_fitness: None,
+            last_generation: None,
         }
     }
 

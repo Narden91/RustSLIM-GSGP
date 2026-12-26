@@ -34,7 +34,7 @@ cargo run --release -- configs/classification_telo.json
 ```
 
 The example preserves labels 0 and 1 and reserves 30% of rows for a stratified test set.
-It uses seed 42 for both the split and the model. Find results under `results/slim/hill/`.
+It uses seed 42 for both the split and the model. Find results under `results/hill/slim/plus_sig2/run_001_42/`.
 Open `result.json` for the [training and test confusion matrices](results.md#binary-classification-confusion-matrices). Open `per_gen.csv` for [generation history](results.md#generation-history).
 
 To try another TXT file, change `dataset` to its file stem. The example uses a random stratified split.

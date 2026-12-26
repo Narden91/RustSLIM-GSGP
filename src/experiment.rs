@@ -13,6 +13,7 @@ use crate::explain::{format_slim_tree, to_slim_dot, FormatOptions, SlimExplanati
 use crate::fs_io::{
     load_json, push_csv_escaped, save_json_atomic, write_atomic, write_atomic_with,
 };
+use crate::stats::{summarize_sample, GroupMetricSummary};
 use crate::stn::{classify_transition, RunTrajectory, StnGraph, TransitionKind};
 use crate::types::{Result, SlimError};
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,9 @@ pub struct MetricsSummary {
     pub baseline_test: Option<f64>,
     /// Per-run metric rows in the exact order provided.
     pub runs: Vec<RunMetricRow>,
+    /// Per-group descriptive and inferential summary statistics across finite runs.
+    #[serde(default)]
+    pub group_stats: Vec<GroupMetricSummary>,
 }
 
 impl MetricsSummary {
@@ -220,14 +224,55 @@ impl MetricsSummary {
             });
         }
 
+        let metric_name = metric_name.into();
+        let group_stats = compute_group_stats(&runs, &metric_name)?;
+
         Ok(Self {
-            metric_name: metric_name.into(),
+            metric_name,
             minimization,
             baseline_train,
             baseline_test,
             runs,
+            group_stats,
         })
     }
+}
+
+fn compute_group_stats(
+    runs: &[RunMetricRow],
+    metric_name: &str,
+) -> Result<Vec<GroupMetricSummary>> {
+    let mut grouped: BTreeMap<&str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    for row in runs {
+        let entry = grouped.entry(row.group.as_str()).or_default();
+        if row.train_fitness.is_finite() {
+            entry.0.push(row.train_fitness);
+        }
+        if let Some(test_fitness) = row.test_fitness {
+            if test_fitness.is_finite() {
+                entry.1.push(test_fitness);
+            }
+        }
+    }
+
+    let mut stats = Vec::new();
+    for (group, (train_vals, test_vals)) in grouped {
+        if !train_vals.is_empty() {
+            stats.push(GroupMetricSummary {
+                group: group.to_string(),
+                metric: metric_name.to_string(),
+                summary: summarize_sample(&train_vals)?,
+            });
+        }
+        if !test_vals.is_empty() {
+            stats.push(GroupMetricSummary {
+                group: group.to_string(),
+                metric: format!("test_{metric_name}"),
+                summary: summarize_sample(&test_vals)?,
+            });
+        }
+    }
+    Ok(stats)
 }
 
 /// Filesystem paths created by [`ExperimentDir::save_slim_model`].

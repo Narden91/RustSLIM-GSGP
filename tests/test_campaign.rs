@@ -1,15 +1,16 @@
 use slim_gsgp::campaign::{
-    load_campaign_status, prepare_or_load_split, run_campaign_with_options,
+    load_campaign_status, load_dataset, prepare_or_load_split, run_campaign_with_options,
     run_from_config_file_with_options, run_from_config_str, run_from_config_str_with_options,
-    AttemptRecord, AttemptStatus, CampaignManifest, CampaignRunnerOptions, ExperimentRunMap,
+    summarize_campaign, AttemptRecord, AttemptStatus, CampaignAnalysis, CampaignManifest,
+    CampaignRunnerOptions, ExperimentRunMap, SummaryMetricsRow, SummaryTaskMetrics,
 };
-use slim_gsgp::classification::StratifiedSplit;
+use slim_gsgp::classification::{sha256_hex, StratifiedSplit};
 use slim_gsgp::run_config::{EvolutionaryDefaults, ExperimentGridSpec, RUN_CONFIG_SCHEMA_VERSION};
 use slim_gsgp::{
-    run_campaign, AlgorithmConfig, CampaignConfig, ConfigRunOutput, ExecutionConfig, ExecutionMode,
-    ImbalanceTreatment, MethodKind, ObjectiveKind, OutputConfig, OutputProfile,
-    PreprocessingConfig, RunResult, SingleRunConfig, SlimError, SlimVersion, SplitStrategy,
-    TaskKind,
+    execute_single_run, run_campaign, AlgorithmConfig, CampaignConfig, ConfigRunOutput,
+    EarlyStoppingConfig, ExecutionConfig, ExecutionMode, ImbalanceTreatment, MethodKind,
+    ObjectiveKind, OutputConfig, OutputProfile, PreprocessingConfig, RunResult, SingleRunConfig,
+    SlimError, SlimVersion, SplitStrategy, StopReason, TaskKind,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -506,7 +507,7 @@ fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
     assert_eq!(exp_map.experiments.len(), 5);
     assert_eq!(exp_map.experiments["CLS_SLIM_DEPTHS"].len(), 4);
 
-    // Classification results.csv has 30 columns and 8 completed rows.
+    // Classification results.csv has 32 columns and 8 completed rows.
     let results_csv = report
         .results_csv_path
         .as_ref()
@@ -519,12 +520,12 @@ fn classification_multiprocess_end_to_end_all_methods_and_artifacts() {
         "run_id,experiments,dataset,method,variant,objective,imbalance,sigma,max_depth,init_depth,\
          p_inflate,ms_upper,split_seed,model_seed,status,train_balanced_accuracy,\
          test_balanced_accuracy,test_accuracy,test_roc_auc,test_average_precision,test_f1,\
-         test_mcc,test_ordinary_rmse,test_balanced_rmse,single_class,train_saturation_share,\
-         nodes_count,depth,train_secs,total_secs"
+         test_mcc,test_ordinary_rmse,test_balanced_rmse,test_log_loss,test_brier_score,\
+         single_class,train_saturation_share,nodes_count,depth,train_secs,total_secs"
     );
     for line in &csv_lines[1..] {
         let cols: Vec<&str> = line.split(',').collect();
-        assert_eq!(cols.len(), 30);
+        assert_eq!(cols.len(), 32);
         assert_eq!(cols[14], "COMPLETED");
         assert!(cols[16].parse::<f64>().unwrap().is_finite());
         assert!(cols[18].parse::<f64>().unwrap().is_finite());
@@ -2033,10 +2034,9 @@ fn split_json_written_in_run_seed_folder_and_repaired_on_resume() {
     let single_dir = single_out.join("reg_header/slim/plus_sig2/run_001_42");
     let single_split =
         StratifiedSplit::load_from_file(&single_dir.join("split.json")).expect("run split.json");
-    let shared_reg_split = StratifiedSplit::load_from_file(
-        &single_out.join("splits/reg_header_random_seed42.json"),
-    )
-    .expect("shared reg split");
+    let shared_reg_split =
+        StratifiedSplit::load_from_file(&single_out.join("splits/reg_header_random_seed42.json"))
+            .expect("shared reg split");
     assert_eq!(single_split, shared_reg_split);
     assert_eq!(single_split.dataset, "reg_header");
     assert_eq!(single_split.split_seed, 42);
@@ -2066,9 +2066,10 @@ fn split_json_written_in_run_seed_folder_and_repaired_on_resume() {
         let seed_dir = sweep_out.join(format!("ds_header/slim/plus_sig2/run_{idx:03}_{seed}"));
         let run_split =
             StratifiedSplit::load_from_file(&seed_dir.join("split.json")).expect("seed split.json");
-        let shared_split =
-            StratifiedSplit::load_from_file(&sweep_out.join(format!("splits/ds_header_seed{seed}.json")))
-                .expect("shared cls split");
+        let shared_split = StratifiedSplit::load_from_file(
+            &sweep_out.join(format!("splits/ds_header_seed{seed}.json")),
+        )
+        .expect("shared cls split");
         let result: RunResult =
             serde_json::from_slice(&fs::read(seed_dir.join("result.json")).unwrap()).unwrap();
         assert_eq!(run_split, shared_split);
@@ -2098,4 +2099,495 @@ fn split_json_written_in_run_seed_folder_and_repaired_on_resume() {
     assert_eq!(min_report.completed, 2);
     assert!(!min_out.join("ds_header").exists());
     assert!(!min_out.join("runs").exists());
+}
+
+#[test]
+fn cli_version_and_analyze_and_summarize_campaign_work_across_minimal_and_derived_seeds() {
+    let bin = worker_bin();
+    for flag in ["--version", "-V"] {
+        let out = Command::new(&bin)
+            .arg(flag)
+            .output()
+            .expect("run slim_campaign --version");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), "slim_campaign 0.3.0");
+    }
+
+    let tmp = TempDir::new("analyze_minimal");
+    let data = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data);
+    let out_dir = tmp.path().join("out");
+
+    // Multi-method Minimal campaign with empty model_seeds (auto-derived per method/variant)
+    // and two datasets x two split_seeds => 4 paired observations per method pair.
+    let cfg = CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "analyze_reg_minimal".into(),
+        description: "Test paired analysis with derived model_seeds on Minimal profile".into(),
+        task: TaskKind::Regression,
+        data_dir: data.clone(),
+        output_dir: out_dir.clone(),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::default(),
+        execution: ExecutionConfig {
+            mode: ExecutionMode::Threads,
+            workers: 2,
+            worker_timeout_secs: None,
+            resume: false,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults: EvolutionaryDefaults {
+            pop_size: 8,
+            n_iter: 4,
+            default_slim_max_depth: Some(9),
+            default_gp_max_depth: 5,
+            ..EvolutionaryDefaults::default()
+        },
+        output: OutputConfig::with_profile(OutputProfile::Minimal),
+        experiments: vec![
+            ExperimentGridSpec {
+                id: "SLIM".into(),
+                description: String::new(),
+                datasets: vec!["reg_header".into(), "reg_noheader".into()],
+                method: MethodKind::Slim,
+                slim_variants: vec![SlimVersion::PlusSig2],
+                objectives: vec![ObjectiveKind::Rmse],
+                imbalance_treatments: Vec::new(),
+                sigmas: Vec::new(),
+                max_depths: Vec::new(),
+                init_depths: vec![3],
+                clamp_init_depth_to_max: false,
+                p_inflates: Vec::new(),
+                ms_uppers: Vec::new(),
+                split_seeds: vec![42, 43],
+                model_seeds: Vec::new(),
+                pop_size_override: None,
+                n_iter_override: None,
+                reconstruct_override: None,
+                preprocessing_override: None,
+            },
+            ExperimentGridSpec {
+                id: "GSGP".into(),
+                description: String::new(),
+                datasets: vec!["reg_header".into(), "reg_noheader".into()],
+                method: MethodKind::Gsgp,
+                slim_variants: Vec::new(),
+                objectives: vec![ObjectiveKind::Rmse],
+                imbalance_treatments: Vec::new(),
+                sigmas: Vec::new(),
+                max_depths: Vec::new(),
+                init_depths: vec![3],
+                clamp_init_depth_to_max: false,
+                p_inflates: Vec::new(),
+                ms_uppers: Vec::new(),
+                split_seeds: vec![42, 43],
+                model_seeds: Vec::new(),
+                pop_size_override: None,
+                n_iter_override: None,
+                reconstruct_override: None,
+                preprocessing_override: None,
+            },
+            ExperimentGridSpec {
+                id: "GP".into(),
+                description: String::new(),
+                datasets: vec!["reg_header".into(), "reg_noheader".into()],
+                method: MethodKind::Gp,
+                slim_variants: Vec::new(),
+                objectives: vec![ObjectiveKind::Rmse],
+                imbalance_treatments: Vec::new(),
+                sigmas: Vec::new(),
+                max_depths: Vec::new(),
+                init_depths: vec![3],
+                clamp_init_depth_to_max: false,
+                p_inflates: Vec::new(),
+                ms_uppers: Vec::new(),
+                split_seeds: vec![42, 43],
+                model_seeds: Vec::new(),
+                pop_size_override: None,
+                n_iter_override: None,
+                reconstruct_override: None,
+                preprocessing_override: None,
+            },
+        ],
+    };
+
+    let report = run_campaign(&cfg).expect("minimal campaign completes");
+    assert_eq!(report.completed, 12);
+    assert!(!out_dir.join("runs").exists());
+    assert!(out_dir.join("analysis.json").is_file());
+    assert!(out_dir.join("analysis.csv").is_file());
+
+    let analysis: CampaignAnalysis =
+        serde_json::from_slice(&fs::read(out_dir.join("analysis.json")).unwrap()).unwrap();
+    assert_eq!(analysis.task, TaskKind::Regression);
+    assert_eq!(analysis.primary_metric, "test_rmse");
+    assert!(!analysis.higher_is_better);
+    assert_eq!(analysis.groups.len(), 3);
+    assert_eq!(analysis.pairwise.len(), 3);
+    for g in &analysis.groups {
+        assert_eq!(g.summary.n, 4);
+    }
+    for p in &analysis.pairwise {
+        assert_eq!(p.n_pairs, 4);
+        assert!(p.p_adjusted >= p.wilcoxon.p_value - 1e-15);
+    }
+
+    // Inject a non-Completed row into manifest.json and verify summarize_campaign skips it.
+    let mut manifest: CampaignManifest =
+        serde_json::from_slice(&fs::read(&report.manifest_path).unwrap()).unwrap();
+    let mut failed_row = manifest.rows[0].clone();
+    failed_row.run_id = "bogus_failed".into();
+    failed_row.status = AttemptStatus::Failed;
+    failed_row.key.split_seed = 999;
+    manifest.rows.push(failed_row);
+    fs::write(
+        &report.manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Run `slim_campaign analyze` writing to a separate --out-dir.
+    let custom_out = tmp.path().join("custom_analysis");
+    let cli_analyze = Command::new(&bin)
+        .args([
+            "analyze",
+            out_dir.to_str().unwrap(),
+            "--out-dir",
+            custom_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run slim_campaign analyze");
+    assert!(
+        cli_analyze.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_analyze.stderr)
+    );
+    let reanalyzed = summarize_campaign(&out_dir).unwrap();
+    assert_eq!(reanalyzed.groups.len(), 3);
+    for g in &reanalyzed.groups {
+        assert_eq!(g.summary.n, 4);
+    }
+    let csv = fs::read_to_string(custom_out.join("analysis.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[0],
+        "group_a,group_b,metric,higher_is_better,n_pairs,n_nonzero,w_stat,p_value,p_adjusted,rank_biserial,median_diff,significant_05"
+    );
+}
+
+#[test]
+fn campaign_early_stopping_smote_reconstruct_false_gen0_and_resume_work_end_to_end() {
+    let tmp = TempDir::new("early_stop_e2e");
+    let data = tmp.path().join("data");
+    write_synthetic_classification_datasets(&data);
+    write_synthetic_regression_datasets(&data);
+
+    // 1. Pre-SMOTE validation split + StandardScaler + strided per_gen + resume.
+    let cls_out = tmp.path().join("cls_smote_es");
+    let mut cls_cfg = SingleRunConfig::classification_template("ds_header", &data, &cls_out);
+    cls_cfg.pop_size = 10;
+    cls_cfg.n_iter = 10;
+    cls_cfg.init_depth = 3;
+    cls_cfg.algorithm = AlgorithmConfig::Slim {
+        version: SlimVersion::PlusSig2,
+        max_depth: Some(9),
+        allow_shallow_max_depth: false,
+        p_inflate: 0.3,
+        ms_lower: 0.0,
+        ms_upper: 1.0,
+        copy_parent: true,
+        reconstruct: true,
+    };
+    cls_cfg.preprocessing = PreprocessingConfig {
+        scale_features: true,
+        encode_minority_as_one: true,
+        imbalance_treatment: ImbalanceTreatment::Smote,
+        smote_k_neighbors: 3,
+    };
+    cls_cfg.early_stopping = EarlyStoppingConfig {
+        validation_fraction: Some(0.25),
+        patience: Some(2),
+        min_delta: 1e6,
+        target_fitness: None,
+    };
+    cls_cfg.output = OutputConfig {
+        per_gen_stride: Some(2),
+        ..OutputConfig::with_profile(OutputProfile::Full)
+    };
+
+    let res = execute_single_run(
+        &cls_cfg,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .expect("SMOTE + validation early-stopping run succeeds");
+    assert_eq!(res.status, AttemptStatus::Completed, "{:?}", res.validation);
+    assert!(res.early_stopped);
+    assert_eq!(res.stop_reason, StopReason::PatienceExhausted);
+    assert!(res.validation_fitness.is_some());
+    assert!(res.best_generation.is_some());
+    assert_eq!(res.last_generation, Some(2));
+
+    let run_dir = cls_out.join("runs").join("ds_header").join(&res.run_id);
+    let per_gen_text = fs::read_to_string(run_dir.join("per_gen.csv")).unwrap();
+    let per_gen_lines: Vec<&str> = per_gen_text.lines().collect();
+    // gens 0, 2 -> 2 data rows + 1 header
+    assert_eq!(per_gen_lines.len(), 3);
+
+    // Verify exact parity with manual pre-SMOTE split -> StandardScaler -> SMOTE -> SLIM.
+    let raw_ds = load_dataset(&data.join("ds_header.csv")).unwrap();
+    let (enc_y, _) = slim_gsgp::classification::encode_minority_as_one(&raw_ds.y).unwrap();
+    let split =
+        StratifiedSplit::load_from_file(&cls_out.join("splits/ds_header_seed42.json")).unwrap();
+    let x_tr_raw = raw_ds.x.select_rows(&split.train_indices).unwrap();
+    let y_tr_raw: Vec<f64> = split.train_indices.iter().map(|&i| enc_y[i]).collect();
+    let x_te_raw = raw_ds.x.select_rows(&split.test_indices).unwrap();
+    let key = cls_cfg.to_run_key().unwrap();
+    let ((x_sub_raw, y_sub), (x_val_raw, y_val)) = slim_gsgp::split_train_validation(
+        &x_tr_raw,
+        &y_tr_raw,
+        0.25,
+        key.model_seed ^ 0x5641_4c49_445f_5350,
+        true,
+    )
+    .unwrap();
+    let scaler = slim_gsgp::classification::StandardScaler::fit(&x_sub_raw).unwrap();
+    let x_sub_sc = scaler.transform(&x_sub_raw).unwrap();
+    let x_val_sc = scaler.transform(&x_val_raw).unwrap();
+    let x_te_sc = scaler.transform(&x_te_raw).unwrap();
+    let (x_smote, y_smote) = slim_gsgp::classification::fit_resample_smote(
+        &x_sub_sc,
+        &y_sub,
+        slim_gsgp::classification::SmoteConfig {
+            k_neighbors: 3,
+            seed: key.model_seed,
+        },
+    )
+    .unwrap();
+    let mut manual_cfg = cls_cfg.to_slim_config().unwrap();
+    manual_cfg.early_stopping.validation_fraction = None;
+    let (manual_elite, manual_stats) = slim_gsgp::slim_with_validation_and_observer_and_stats(
+        &x_smote,
+        &y_smote,
+        Some((&x_val_sc, &y_val)),
+        Some(&x_te_sc),
+        None,
+        &manual_cfg,
+        false,
+        |_, _| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(manual_stats.best_validation_fitness, res.validation_fitness);
+    assert_eq!(
+        manual_elite.predict(&x_te_sc).unwrap().len(),
+        x_te_sc.n_rows()
+    );
+
+    // 2. Campaign resume skips completed early-stopped runs (including gen-0 stops)
+    //    and rejects truncated non-early-stopped runs.
+    let camp_out = tmp.path().join("camp_es_resume");
+    let camp_cfg = CampaignConfig {
+        schema_version: RUN_CONFIG_SCHEMA_VERSION,
+        campaign_name: "es_resume_test".into(),
+        description: String::new(),
+        task: TaskKind::Regression,
+        data_dir: data.clone(),
+        output_dir: camp_out.clone(),
+        splits_dir: None,
+        split_strategy: None,
+        preprocessing: PreprocessingConfig::default(),
+        execution: ExecutionConfig {
+            mode: ExecutionMode::Threads,
+            workers: 1,
+            worker_timeout_secs: None,
+            resume: true,
+            max_retries: 0,
+            enforce_single_thread_workers: true,
+        },
+        defaults: EvolutionaryDefaults {
+            pop_size: 8,
+            n_iter: 10,
+            default_gp_max_depth: 5,
+            early_stopping: EarlyStoppingConfig {
+                validation_fraction: None,
+                patience: None,
+                min_delta: 0.0,
+                target_fitness: Some(1e6), // Triggers gen-0 stop!
+            },
+            ..EvolutionaryDefaults::default()
+        },
+        output: OutputConfig {
+            per_gen_stride: Some(3),
+            ..OutputConfig::with_profile(OutputProfile::Standard)
+        },
+        experiments: vec![ExperimentGridSpec {
+            id: "GEN0_GP".into(),
+            description: String::new(),
+            datasets: vec!["reg_header".into()],
+            method: MethodKind::Gp,
+            slim_variants: Vec::new(),
+            objectives: vec![ObjectiveKind::Rmse],
+            imbalance_treatments: Vec::new(),
+            sigmas: Vec::new(),
+            max_depths: vec![Some(5)],
+            init_depths: vec![3],
+            clamp_init_depth_to_max: false,
+            p_inflates: Vec::new(),
+            ms_uppers: Vec::new(),
+            split_seeds: vec![42],
+            model_seeds: Vec::new(),
+            pop_size_override: None,
+            n_iter_override: None,
+            reconstruct_override: None,
+            preprocessing_override: None,
+        }],
+    };
+    let rep1 = run_campaign(&camp_cfg).expect("gen-0 early stop campaign");
+    assert_eq!(rep1.completed, 1);
+    assert_eq!(rep1.skipped_existing, 0);
+
+    let rep2 = run_campaign(&camp_cfg).expect("resume gen-0 early stop campaign");
+    assert_eq!(rep2.completed, 1);
+    assert_eq!(rep2.skipped_existing, 1);
+
+    // 3. reconstruct = false + patience/target_fitness (without validation_fraction) captures last_test_scores!
+    let norecon_out = tmp.path().join("norecon_es");
+    let mut norecon_cfg = SingleRunConfig::regression_template("reg_header", &data, &norecon_out);
+    norecon_cfg.pop_size = 8;
+    norecon_cfg.n_iter = 6;
+    norecon_cfg.init_depth = 3;
+    norecon_cfg.algorithm = AlgorithmConfig::Gsgp {
+        ms_lower: 0.0,
+        ms_upper: 1.0,
+        p_xo: 0.0,
+        mutator: slim_gsgp::run_config::GsgpMutatorKind::StandardTwoTrees,
+        reconstruct: false,
+        clamp_semantics: true,
+    };
+    norecon_cfg.early_stopping = EarlyStoppingConfig {
+        validation_fraction: None,
+        patience: Some(2),
+        min_delta: 1e6,
+        target_fitness: None,
+    };
+    let norecon_res = execute_single_run(
+        &norecon_cfg,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .expect("reconstruct=false early stopping succeeds");
+    assert_eq!(
+        norecon_res.status,
+        AttemptStatus::Completed,
+        "{:?}",
+        norecon_res.validation
+    );
+    assert!(norecon_res.early_stopped);
+    assert_eq!(norecon_res.last_generation, Some(2));
+
+    // validation_fraction + reconstruct = false is rejected as InvalidConfig.
+    norecon_cfg.early_stopping.validation_fraction = Some(0.2);
+    assert!(matches!(
+        execute_single_run(
+            &norecon_cfg,
+            &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+            None,
+        ),
+        Err(SlimError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn legacy_v020_result_json_and_dataset_digest_parity() {
+    let tmp = TempDir::new("legacy_and_digest");
+    let csv_path = tmp.path().join("sample.csv");
+    let raw_bytes = b"\xef\xbb\xbfx0,x1,y\n1.0,2.0,3.0\n4.0,5.0,6.0\n";
+    fs::write(&csv_path, raw_bytes).unwrap();
+
+    // Single-read DatasetCache digest matches direct SHA-256 of file bytes.
+    let ds = load_dataset(&csv_path).unwrap();
+    assert_eq!(ds.n_samples(), 2);
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("sample.csv"), raw_bytes).unwrap();
+    let out = tmp.path().join("out");
+    let mut cfg = SingleRunConfig::regression_template("sample", &data, &out);
+    cfg.pop_size = 6;
+    cfg.n_iter = 2;
+    cfg.init_depth = 2;
+    cfg.algorithm = AlgorithmConfig::Gp {
+        max_depth: 4,
+        p_xo: 0.5,
+        parsimony_coefficient: 0.0,
+        lexicographic_parsimony: false,
+    };
+    cfg.test_fraction = 0.5;
+    let res = execute_single_run(
+        &cfg,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.dataset_sha256, sha256_hex(raw_bytes));
+
+    // Legacy v0.2.0 SummaryMetricsRow JSON without test_log_loss / test_brier_score deserializes with NaN defaults.
+    let legacy_summary_json = r#"{
+        "metrics": {
+            "task": "binary_classification",
+            "train_balanced_accuracy": 0.8,
+            "test_balanced_accuracy": 0.75,
+            "test_accuracy": 0.78,
+            "test_roc_auc": 0.85,
+            "test_average_precision": 0.82,
+            "test_f1": 0.74,
+            "test_mcc": 0.55,
+            "test_ordinary_rmse": 0.35,
+            "test_balanced_rmse": 0.37,
+            "single_class": false,
+            "train_saturation_share": 0.02
+        },
+        "nodes_count": 11,
+        "depth": 4,
+        "train_secs": 0.1,
+        "total_secs": 0.15
+    }"#;
+    let summary_row: SummaryMetricsRow = serde_json::from_str(legacy_summary_json).unwrap();
+    match summary_row.metrics {
+        SummaryTaskMetrics::BinaryClassification {
+            test_log_loss,
+            test_brier_score,
+            test_balanced_accuracy,
+            ..
+        } => {
+            assert_eq!(test_balanced_accuracy, 0.75);
+            assert!(test_log_loss.is_nan());
+            assert!(test_brier_score.is_nan());
+        }
+        other => panic!("expected BinaryClassification, got {other:?}"),
+    }
+
+    // Legacy v0.2.0 RunResult JSON without early_stopped/stop_reason/best_generation/validation_fitness deserializes cleanly.
+    let result_json_path = out
+        .join("runs")
+        .join("sample")
+        .join(&res.run_id)
+        .join("result.json");
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&fs::read(result_json_path).unwrap()).unwrap();
+    let obj = val.as_object_mut().unwrap();
+    obj.remove("early_stopped");
+    obj.remove("stop_reason");
+    obj.remove("best_generation");
+    obj.remove("validation_fitness");
+    obj.remove("last_generation");
+    let legacy_res: RunResult = serde_json::from_value(val).unwrap();
+    assert!(!legacy_res.early_stopped);
+    assert_eq!(legacy_res.stop_reason, StopReason::Completed);
+    assert_eq!(legacy_res.best_generation, None);
+    assert_eq!(legacy_res.validation_fitness, None);
+    assert_eq!(legacy_res.last_generation, None);
 }

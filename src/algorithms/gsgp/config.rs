@@ -1,7 +1,8 @@
+use crate::algorithms::common::{validate_early_stopping, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
-    Result,
+    Result, SlimError,
 };
 use crate::utils::{
     validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
@@ -103,6 +104,10 @@ pub struct GsgpConfig {
     pub tournament_size: usize,
     /// Whether to evaluate the elite on `(x_test, y_test)` when test data are provided.
     pub test_elite: bool,
+    /// Whether to clamp intermediate GSGP semantic vectors to `[CLAMP_MIN, CLAMP_MAX]`.
+    pub clamp_semantics: bool,
+    /// Early-stopping and internal validation-split configuration.
+    pub early_stopping: EarlyStoppingConfig,
 }
 
 impl Default for GsgpConfig {
@@ -132,6 +137,8 @@ impl Default for GsgpConfig {
             n_jobs: 1,
             tournament_size: 2,
             test_elite: true,
+            clamp_semantics: true,
+            early_stopping: EarlyStoppingConfig::default(),
         }
     }
 }
@@ -170,6 +177,17 @@ impl GsgpConfig {
         validate_ms_bounds(self.ms_lower, self.ms_upper)?;
         validate_fitness_direction(&self.fitness_function, self.minimization)?;
         validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
+        if self.early_stopping.validation_fraction.is_some() && !self.reconstruct {
+            return Err(SlimError::InvalidConfig(
+                "early_stopping.validation_fraction requires reconstruct = true".into(),
+            ));
+        }
+        validate_early_stopping(
+            &self.early_stopping,
+            x_train.n_rows(),
+            y_train,
+            self.fitness_function.is_binary_classification(),
+        )?;
         Ok(())
     }
 }
@@ -183,7 +201,9 @@ pub(super) struct GsgpSettingsExtra {
     mutator: &'static str,
     reconstruct: bool,
     test_elite: bool,
+    clamp_semantics: bool,
     fitness_sigma: Option<f64>,
+    early_stopping: EarlyStoppingConfig,
 }
 
 pub(super) fn settings_summary(
@@ -218,7 +238,9 @@ pub(super) fn settings_summary(
             mutator: config.mutator.as_str(),
             reconstruct: config.reconstruct,
             test_elite: effective_test_elite,
+            clamp_semantics: config.clamp_semantics,
             fitness_sigma: config.fitness_function.sigma(),
+            early_stopping: config.early_stopping.clone(),
         },
     }
 }
@@ -255,6 +277,7 @@ mod tests {
         assert_eq!(cfg.n_jobs, 1);
         assert_eq!(cfg.tournament_size, 2);
         assert!(cfg.test_elite);
+        assert!(cfg.clamp_semantics);
     }
 
     #[test]
@@ -348,6 +371,7 @@ mod tests {
         assert_eq!(value["p_m"], 0.75);
         assert_eq!(value["n_elites"], 0);
         assert_eq!(value["test_elite"], false);
+        assert_eq!(value["clamp_semantics"], true);
         assert_eq!(value["log_level"], 2);
         assert_eq!(value["initializer"], "rhh");
         assert_eq!(value["mutator"], "product_one_trees_geometric_mutation");

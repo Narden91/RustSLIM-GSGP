@@ -33,9 +33,39 @@ The configuration runner saves `per_gen.csv` under the standard and full profile
 Use `gp_with_stats`, `gsgp_with_stats`, or `slim_with_stats` to return `(Elite, RunStats)` without altering search results or existing `gp`/`gsgp`/`slim` signatures. For checkpoint capture or early stopping on evaluation or wall-clock budgets, call `gp_with_observer_and_stats`, `gsgp_with_observer_and_stats`, or `slim_with_observer_and_stats` with a closure returning `std::ops::ControlFlow<()>`. Returning `ControlFlow::Break(())` stops after the current generation, evaluates `test_fitness` if enabled, and returns `(Elite, RunStats)` over `0..=stopped_gen`.
 
 - `GenerationStats`: reports `nominal_slots`, `generated_candidates`, `evaluations`, `sample_cases`, `cache_hits`, `duplicate_candidates`, `copies`, `retries`, `fallbacks`, `unique_graph_nodes`, `expanded_nodes`, `pop_nodes`, `cache_entries`, `cache_bytes`, `cache_saturated`, and `elapsed_secs`.
-- `RunStats`: provides `generations` plus cumulative totals (`total_evaluations()`, `total_cache_hits()`, `total_duplicates()`, `total_copies()`, `total_retries()`, `total_fallbacks()`, and `total_nominal_slots()`).
+- `RunStats`: provides `generations`, `stop_reason` (`StopReason`), `best_validation_fitness`, `best_generation`, plus cumulative totals (`total_evaluations()`, `total_cache_hits()`, `total_duplicates()`, `total_copies()`, `total_retries()`, `total_fallbacks()`, and `total_nominal_slots()`).
 - `MemoryBreakdown`: `estimate_gp_memory`, `estimate_gsgp_memory`, and `estimate_slim_memory` take a validated config, `n_train`, `n_test`, and size estimates (`avg_nodes`, plus `avg_blocks` for SLIM) to compute `baseline_8pn_bytes` alongside `shared_blocks_bytes`, `parents_bytes`, `offspring_bytes`, `pending_caches_bytes`, `scratch_bytes`, and `total_estimated_bytes`.
 
-See [the budget and memory tests](../tests/test_budgets_and_memory.rs) for exact counter and estimator invariants.
+## Early stopping and validation splits
+
+Set `early_stopping: EarlyStoppingConfig` on `GpConfig`, `GsgpConfig`, or `SlimConfig`, or pass an explicit validation split to `gp_with_validation_and_observer_and_stats`, `gsgp_with_validation_and_observer_and_stats`, or `slim_with_validation_and_observer_and_stats`.
+
+- `split_train_validation` deterministically splits `(x, y)` into sub-training and validation partitions (stratified for binary classification, uniform for regression).
+- `validate_early_stopping` checks `patience`, `min_delta`, `target_fitness`, `validation_fraction`, and class counts before training.
+- `GpConfig` also provides `parsimony_coefficient` (linear size penalty) and `lexicographic_parsimony` (tie-breaking within `1e-12` by smaller node count). `GsgpConfig::clamp_semantics` defaults to `true`.
+
+## GP explainability and intron-filtered feature usage
+
+In addition to `explain_slim` and `explain_slim_on_data`, `slim_gsgp` exports full Standard GP explainability:
+
+- Formatting and DOT export: `format_gp_formula`, `format_gp_latex`, `format_gp_tree`, and `to_gp_dot`.
+- Structural and data explanations: `explain_gp` (`GpExplanation`) and `explain_gp_on_data` (`GpDataExplanation`).
+- Algebraic-intron filtering: both `GpFeatureUsage::effective_count` and SLIM's `FeatureUsage::effective_count` count terminal occurrences after `SimplifyMode::Algebraic` simplification (excluding algebraic introns such as `x1 - x1` or `x1 * 0`).
+
+## Binary calibration and thresholding
+
+- Proper scoring rules: `log_loss_scores` (`softplus`-stabilized binary cross-entropy) and `brier_score_scores`, also populated on `BinaryMetrics::{log_loss, brier_score}`.
+- Threshold selection: `optimal_threshold_youden` maximizes Youden's $J = \text{TPR} - \text{FPR}$ on training or validation scores; pass the chosen threshold to `evaluate_binary_classification_at_threshold` (`sigmoid(sigma * score) > threshold`).
+
+## Pure-Rust statistics and campaign analysis
+
+Zero external dependencies are required for post-run statistical analysis:
+
+- `summarize_sample`: computes `n`, `min`, `median`, `max`, `mean`, `std_sample` (`ddof = 1`), type-7 `iqr`, and exact Student-$t$ 95% confidence bounds (`ci95_low`, `ci95_high`).
+- `wilcoxon_signed_rank`: two-sided paired Wilcoxon signed-rank test (exact permutation DP for `n_nonzero <= 20`, continuity- and tie-corrected normal approximation for `n_nonzero > 20`) with `rank_biserial` effect size and `median_diff`.
+- `holm_bonferroni`: step-down family-wise $p$-value adjustment.
+- `summarize_campaign` and `summarize_campaign_to_dir`: aggregate a completed campaign directory into `CampaignAnalysis` (`analysis.json` and `analysis.csv`). `MetricsSummary::group_stats` computes grouped `SampleSummary` records for `ExperimentDir` bundles.
+
+See [the budget and memory tests](../tests/test_budgets_and_memory.rs) and [the statistics tests](../tests/test_stats.rs) for exact invariants.
 
 Run `cargo doc --no-deps --open` for the local API reference.

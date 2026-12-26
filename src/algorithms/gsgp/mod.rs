@@ -7,7 +7,8 @@ mod tree;
 
 pub use config::{GsgpConfig, GsgpMutator};
 pub use engine::{
-    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats, GsgpGenerationSnapshot,
+    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats,
+    gsgp_with_validation_and_observer_and_stats, GsgpGenerationSnapshot,
 };
 pub use operators::{
     geometric_crossover_semantics, product_one_tree_mutation_semantics,

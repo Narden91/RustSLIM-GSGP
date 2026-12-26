@@ -255,6 +255,7 @@ fn test_parity_gsgp_mutators_and_crossover() {
         fitness: None,
         test_fitness: None,
         n_features: None,
+        clamped: false,
     };
 
     // Additive two-tree mutation.

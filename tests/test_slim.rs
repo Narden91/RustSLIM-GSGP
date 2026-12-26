@@ -1,6 +1,10 @@
+use slim_gsgp::algorithms::{EarlyStoppingConfig, StopReason};
 use slim_gsgp::fitness::{evaluate_fitness, r2_score, rmse};
 use slim_gsgp::functions::sigmoid;
-use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual, SlimPopulation};
+use slim_gsgp::slim::{
+    slim, slim_with_stats, slim_with_validation_and_observer_and_stats, SlimBlock, SlimConfig,
+    SlimIndividual, SlimPopulation,
+};
 use slim_gsgp::tree::ExprNode;
 use slim_gsgp::types::{
     FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix, SlimError,
@@ -998,4 +1002,191 @@ fn multiplicative_leave_one_out_matches_rebuilt_models_at_zero_and_clipping() {
             assert_eq!(contribution.loo_fitness, Some(rmse(&y, &prediction)));
         }
     }
+}
+
+#[test]
+fn test_slim_early_stopping_gen0_validation_patience_and_reconstruct_guards() {
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+    let (x_val, y_val) = (x_test.clone(), y_test.clone());
+
+    // 1. Target fitness satisfied at generation 0 stops immediately.
+    let target_cfg = SlimConfig {
+        pop_size: 12,
+        n_iter: 10,
+        init_depth: 3,
+        max_depth: Some(12),
+        early_stopping: EarlyStoppingConfig {
+            target_fitness: Some(1e6),
+            ..EarlyStoppingConfig::default()
+        },
+        seed: 21,
+        ..SlimConfig::default()
+    };
+    let mut seen_gens = Vec::new();
+    let (gen0_elite, gen0_stats) = slim_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &target_cfg,
+        true,
+        |snap, _| {
+            seen_gens.push(snap.generation);
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(gen0_stats.stop_reason, StopReason::TargetReached);
+    assert_eq!(gen0_stats.best_generation, 0);
+    assert!(gen0_stats.best_validation_fitness.is_none());
+    assert_eq!(gen0_stats.generations.len(), 1);
+    assert_eq!(gen0_stats.generations[0].generation, 0);
+    assert_eq!(seen_gens, vec![0]);
+    assert!(gen0_elite.test_fitness.is_some());
+
+    // 2. Explicit validation_data + patience stops early, matches 1t vs 4t, and syncs observer.
+    let val_cfg_1 = SlimConfig {
+        slim_version: SlimVersion::PlusSig2,
+        pop_size: 12,
+        n_iter: 20,
+        init_depth: 2,
+        max_depth: Some(10),
+        prob_const: 1.0,
+        tree_constants: vec![1.0],
+        tree_functions: vec![FunctionOp::Add],
+        ms_lower: 0.0,
+        ms_upper: 0.0,
+        early_stopping: EarlyStoppingConfig {
+            patience: Some(2),
+            min_delta: 0.0,
+            ..EarlyStoppingConfig::default()
+        },
+        seed: 33,
+        n_jobs: 1,
+        ..SlimConfig::default()
+    };
+    let val_cfg_4 = SlimConfig {
+        n_jobs: 4,
+        ..val_cfg_1.clone()
+    };
+    let mut last_snap_blocks = None;
+    let (e1, s1) = slim_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        Some((&x_val, &y_val)),
+        Some(&x_test),
+        Some(&y_test),
+        &val_cfg_1,
+        true,
+        |snap, _| {
+            last_snap_blocks = Some(snap.elite.blocks.clone());
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    let (e4, s4) = slim_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        Some((&x_val, &y_val)),
+        Some(&x_test),
+        Some(&y_test),
+        &val_cfg_4,
+        true,
+        |_, _| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(s1.stop_reason, StopReason::PatienceExhausted);
+    assert!(s1.generations.len() <= val_cfg_1.n_iter);
+    assert!(s1.best_validation_fitness.is_some());
+    assert_eq!(last_snap_blocks, Some(e1.blocks.clone()));
+    assert_eq!(e1.blocks, e4.blocks);
+    assert_eq!(
+        e1.test_fitness.unwrap().to_bits(),
+        e4.test_fitness.unwrap().to_bits()
+    );
+    assert_eq!(s1.best_generation, s4.best_generation);
+    assert_eq!(
+        s1.best_validation_fitness.unwrap().to_bits(),
+        s4.best_validation_fitness.unwrap().to_bits()
+    );
+
+    // 3. validation_fraction with reconstruct == false returns InvalidConfig,
+    // while patience without validation works with reconstruct == false.
+    let bad_split_no_recon = SlimConfig {
+        reconstruct: false,
+        early_stopping: EarlyStoppingConfig {
+            validation_fraction: Some(0.2),
+            patience: Some(2),
+            ..EarlyStoppingConfig::default()
+        },
+        ..val_cfg_1.clone()
+    };
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad_split_no_recon),
+        Err(SlimError::InvalidConfig(_))
+    ));
+    let ok_patience_no_recon = SlimConfig {
+        reconstruct: false,
+        ..val_cfg_1.clone()
+    };
+    let (no_recon_elite, no_recon_stats) = slim_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &ok_patience_no_recon,
+        true,
+        |_, _| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(no_recon_stats.stop_reason, StopReason::PatienceExhausted);
+    assert!(no_recon_elite.test_fitness.is_some());
+
+    // 4. Explicit validation_data with reconstruct == false returns InvalidConfig.
+    assert!(matches!(
+        slim_with_validation_and_observer_and_stats(
+            &x_train,
+            &y_train,
+            Some((&x_val, &y_val)),
+            None,
+            None,
+            &ok_patience_no_recon,
+            false,
+            |_, _| std::ops::ControlFlow::Continue(()),
+        ),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // 5. Default EarlyStoppingConfig matches plain slim() bit-for-bit.
+    let default_cfg = fast_config();
+    let plain = slim(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &default_cfg,
+    )
+    .unwrap();
+    let (with_stats, stats) = slim_with_stats(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &default_cfg,
+    )
+    .unwrap();
+    assert_eq!(plain.blocks, with_stats.blocks);
+    assert_eq!(
+        plain.fitness.unwrap().to_bits(),
+        with_stats.fitness.unwrap().to_bits()
+    );
+    assert_eq!(
+        plain.test_fitness.unwrap().to_bits(),
+        with_stats.test_fitness.unwrap().to_bits()
+    );
+    assert_eq!(stats.stop_reason, StopReason::Completed);
+    assert_eq!(stats.best_generation, default_cfg.n_iter);
+    assert!(stats.best_validation_fitness.is_none());
 }

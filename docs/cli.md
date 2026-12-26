@@ -11,14 +11,16 @@ For repeated runs, build once with `cargo build --release --bin slim_campaign`. 
 
 | Command | Purpose |
 | --- | --- |
+| `--version` / `-V` | Print the `slim_campaign` crate version and exit. |
 | `init-config` | Write a template. Choose `regression`, `classification`, `regression-sweep` or `classification-sweep`. |
 | `inspect-config --config FILE` | Validate settings and count runs without training. |
 | `run --config FILE` | Run a [single experiment](configuration.md) or [sweep](sweeps.md). A positional JSON path also works. |
 | `run-single --config FILE` | Accept only a single experiment. |
 | `status --out-dir DIR` | Read sweep progress. |
+| `analyze <campaign_dir> [--out-dir DIR]` | Compute grouped descriptive summaries (`median`, `IQR`, `mean`, `std`, 95% CI) and paired Wilcoxon + Holm-Bonferroni tests, writing `analysis.json` and `analysis.csv`. Also accepts `--campaign-dir DIR`. |
 
 Use `--out-dir`, `--splits-dir` or `--output-profile` with `run` to override the corresponding settings. Sweep runs also accept `--workers`, `--mode`, `--no-resume` and `--timeout-secs`.
 
 The `--output-profile` flag selects the base profile. Explicit `output` fields in the config still take precedence. With `standard` or `full`, look for `per_gen.csv` in each run directory. For binary classification, the confusion matrices are in `result.json`. See [results](results.md).
 
-To select a subset, repeat `--experiment` or `--dataset` on `inspect-config` and `run`. `--primary-experiment-only` needs at least one `--experiment`. With numbered runs, each subset updates `manifest.json` and `results.csv` under `<output_dir>/campaigns/<campaign_name>/`. Other rows stay in place. Pass that campaign directory to `status --out-dir`. See [examples](configuration.md#commands). Use `--help` after a command for its full syntax.
+To select a subset, repeat `--experiment` or `--dataset` on `inspect-config` and `run`. `--primary-experiment-only` needs at least one `--experiment`. With numbered runs, each subset updates `manifest.json` and `results.csv` under `<output_dir>/campaigns/<campaign_name>/`. Other rows stay in place. Pass that campaign directory to `status --out-dir` or `analyze <campaign_dir>`. See [examples](configuration.md#commands). Use `--help` after a command for its full syntax.

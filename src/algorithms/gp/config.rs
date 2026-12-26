@@ -1,3 +1,4 @@
+use crate::algorithms::common::{validate_early_stopping, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
@@ -57,6 +58,12 @@ pub struct GpConfig {
     pub tournament_size: usize,
     /// Whether to evaluate the elite on `(x_test, y_test)` when test data is supplied.
     pub test_elite: bool,
+    /// Early-stopping and internal validation-split configuration.
+    pub early_stopping: EarlyStoppingConfig,
+    /// Linear parsimony pressure coefficient (`>= 0.0`, `0.0` disables size penalty during selection).
+    pub parsimony_coefficient: f64,
+    /// Whether tournament selection breaks fitness ties within `LEXICOGRAPHIC_TIE_TOL` by smaller node count.
+    pub lexicographic_parsimony: bool,
 }
 
 impl Default for GpConfig {
@@ -83,6 +90,9 @@ impl Default for GpConfig {
             tree_constants: default_constants(),
             tournament_size: 2,
             test_elite: true,
+            early_stopping: EarlyStoppingConfig::default(),
+            parsimony_coefficient: 0.0,
+            lexicographic_parsimony: false,
         }
     }
 }
@@ -133,6 +143,20 @@ impl GpConfig {
             }
         }
 
+        if !self.parsimony_coefficient.is_finite() || self.parsimony_coefficient < 0.0 {
+            return Err(SlimError::InvalidConfig(format!(
+                "parsimony_coefficient must be finite and >= 0.0, got {}",
+                self.parsimony_coefficient
+            )));
+        }
+
+        validate_early_stopping(
+            &self.early_stopping,
+            x_train.n_rows(),
+            y_train,
+            self.fitness_function.is_binary_classification(),
+        )?;
+
         Ok(())
     }
 }
@@ -144,6 +168,9 @@ pub(super) struct GpSettingsExtra {
     p_m: f64,
     test_elite: bool,
     fitness_sigma: Option<f64>,
+    parsimony_coefficient: f64,
+    lexicographic_parsimony: bool,
+    early_stopping: EarlyStoppingConfig,
 }
 
 pub(super) fn settings_record(
@@ -176,6 +203,9 @@ pub(super) fn settings_record(
             p_m: 1.0 - config.p_xo,
             test_elite: effective_test_elite,
             fitness_sigma: config.fitness_function.sigma(),
+            parsimony_coefficient: config.parsimony_coefficient,
+            lexicographic_parsimony: config.lexicographic_parsimony,
+            early_stopping: config.early_stopping.clone(),
         },
     }
 }

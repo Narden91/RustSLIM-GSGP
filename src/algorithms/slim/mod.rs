@@ -11,7 +11,7 @@ pub use block::{aggregate_slim_semantics, one_tree_delta, two_trees_delta, SlimB
 pub use config::SlimConfig;
 pub use engine::{
     slim, slim_block_limit, slim_with_observer, slim_with_observer_and_stats, slim_with_stats,
-    SlimGenerationSnapshot,
+    slim_with_validation_and_observer_and_stats, SlimGenerationSnapshot,
 };
 pub use individual::SlimIndividual;
 pub use population::SlimPopulation;

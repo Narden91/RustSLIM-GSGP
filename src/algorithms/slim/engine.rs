@@ -8,8 +8,8 @@ use super::individual::{InflatedBlock, SlimIndividual};
 use super::population::{SlimPopulation, SlimWorkerScratch};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, FxHasher, GenerationReport, GenerationStats,
-    ReportConfig, RunStats, ScratchPool,
+    write_settings_if_logged, BoundedExprCache, EarlyStoppingState, FxHasher, GenerationReport,
+    GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
 };
 use crate::fitness::PreparedMetric;
 use crate::functions::clamp_slice_in_place;
@@ -18,7 +18,7 @@ use crate::selection::{get_best_indices, tournament_select_index};
 use crate::tree::{
     create_grow_random_tree, initialize_trees, EvalScratch, ExprKey, ExprNode, TreeSpec,
 };
-use crate::types::{Matrix, Result, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN};
+use crate::types::{Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -67,6 +67,8 @@ struct SlimRunContext<'a> {
     block_limit: usize,
     x_train: &'a Matrix,
     y_train: &'a [f64],
+    val_pair: Option<(&'a Matrix, &'a [f64])>,
+    val_metric: Option<PreparedMetric<'a>>,
     test_pair: Option<(&'a Matrix, &'a [f64])>,
     eager_x_test: Option<&'a Matrix>,
     needs_per_gen_test: bool,
@@ -114,6 +116,10 @@ struct SlimOutputState {
     block_test_cache: BlockTestCache,
     elite_test_preds: Vec<f64>,
     last_elite: LastEliteTestIdentity,
+    block_val_cache: BlockTestCache,
+    val_preds: Vec<f64>,
+    best_val_elite: Option<SlimIndividual>,
+    es_state: EarlyStoppingState,
 }
 
 enum OffspringPlan {
@@ -618,6 +624,40 @@ fn count_slim_plan_stats(
     }
 }
 
+fn eval_ind_validation(
+    ind: &SlimIndividual,
+    x_val: &Matrix,
+    y_val: &[f64],
+    val_metric: &PreparedMetric<'_>,
+    out: &mut SlimOutputState,
+) -> Result<f64> {
+    let blocks = ind
+        .blocks
+        .as_deref()
+        .ok_or(SlimError::PredictionUnavailable(
+            "validation-based early stopping requires reconstruct = true",
+        ))?;
+    if blocks.is_empty() {
+        return Err(SlimError::InvalidInput(
+            "cannot evaluate validation on an empty SLIM individual".into(),
+        ));
+    }
+    let operator = ind.version.operator();
+    for (i, block) in blocks.iter().enumerate() {
+        accumulate_block_test_sem(
+            &mut out.block_val_cache,
+            block,
+            x_val,
+            operator,
+            i == 0,
+            &mut out.val_preds,
+            &mut out.test_scratch,
+        )?;
+    }
+    clamp_slice_in_place(&mut out.val_preds, CLAMP_MIN, CLAMP_MAX);
+    Ok(val_metric.evaluate(y_val, &out.val_preds))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_generation<F>(
     ctx: &SlimRunContext<'_>,
@@ -642,32 +682,72 @@ where
     let (elite_indices, best_idx) =
         get_best_indices(&population.fit, n_elites, ctx.config.minimization);
 
-    let (elites, final_elite, elite_fit, elite_test_fit, has_test_preds, elite_nodes) = if is_final
-    {
-        let mut best = population.individuals[best_idx].clone();
-        let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, &best, out)?;
-        best.test_fitness = test_fit;
-        let fit = best.fitness.unwrap_or(f64::NAN);
-        let nodes = best.nodes_count;
-        (Vec::new(), Some(best), fit, test_fit, has_preds, nodes)
-    } else {
-        // The next generation appends its children to this buffer.
-        let mut elites = Vec::with_capacity(ctx.config.pop_size);
-        elites.extend(
-            elite_indices
-                .into_iter()
-                .map(|i| population.individuals[i].clone()),
-        );
-        let best_ref = elites.first().unwrap_or(&population.individuals[best_idx]);
-        let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, best_ref, out)?;
-        let fit = best_ref.fitness.unwrap_or(f64::NAN);
-        let nodes = best_ref.nodes_count;
-        // Propagate evaluated test_fitness to the surviving best elite to skip re-eval.
-        if let Some(first_elite) = elites.first_mut() {
-            first_elite.test_fitness = test_fit;
-        }
-        (elites, None, fit, test_fit, has_preds, nodes)
-    };
+    let (elites, final_elite, elite_fit, elite_test_fit, has_test_preds, elite_nodes, should_stop) =
+        if let (Some((x_val, y_val)), Some(val_metric)) = (ctx.val_pair, ctx.val_metric.as_ref()) {
+            let gen_best = &population.individuals[best_idx];
+            let val_fit = eval_ind_validation(gen_best, x_val, y_val, val_metric, out)?;
+            let (is_new_best_val, stop) = out.es_state.record_generation(generation, val_fit);
+            if is_new_best_val {
+                out.best_val_elite = Some(gen_best.clone());
+            }
+            let elites = if is_final || stop {
+                Vec::new()
+            } else {
+                let mut e = Vec::with_capacity(ctx.config.pop_size);
+                e.extend(
+                    elite_indices
+                        .into_iter()
+                        .map(|i| population.individuals[i].clone()),
+                );
+                e
+            };
+            let mut selected = match out.best_val_elite.take() {
+                Some(elite) => elite,
+                None => gen_best.clone(),
+            };
+            let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, &selected, out)?;
+            selected.test_fitness = test_fit;
+            let fit = selected.fitness.unwrap_or(f64::NAN);
+            let nodes = selected.nodes_count;
+            out.best_val_elite = Some(selected);
+            (elites, None, fit, test_fit, has_preds, nodes, stop)
+        } else {
+            let gen_fit = population.fit[best_idx];
+            let (_, stop) = out.es_state.record_generation(generation, gen_fit);
+            if is_final || stop {
+                let mut best = population.individuals[best_idx].clone();
+                let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, &best, out)?;
+                best.test_fitness = test_fit;
+                let fit = best.fitness.unwrap_or(f64::NAN);
+                let nodes = best.nodes_count;
+                (
+                    Vec::new(),
+                    Some(best),
+                    fit,
+                    test_fit,
+                    has_preds,
+                    nodes,
+                    stop,
+                )
+            } else {
+                // The next generation appends its children to this buffer.
+                let mut elites = Vec::with_capacity(ctx.config.pop_size);
+                elites.extend(
+                    elite_indices
+                        .into_iter()
+                        .map(|i| population.individuals[i].clone()),
+                );
+                let best_ref = elites.first().unwrap_or(&population.individuals[best_idx]);
+                let (test_fit, has_preds) = eval_elite_test_and_preds(ctx, best_ref, out)?;
+                let fit = best_ref.fitness.unwrap_or(f64::NAN);
+                let nodes = best_ref.nodes_count;
+                // Propagate evaluated test_fitness to the surviving best elite to skip re-eval.
+                if let Some(first_elite) = elites.first_mut() {
+                    first_elite.test_fitness = test_fit;
+                }
+                (elites, None, fit, test_fit, has_preds, nodes, stop)
+            }
+        };
 
     let report = GenerationReport {
         generation,
@@ -692,8 +772,10 @@ where
         },
     )?;
 
-    let best_ref = final_elite
+    let best_ref = out
+        .best_val_elite
         .as_ref()
+        .or(final_elite.as_ref())
         .or_else(|| elites.first())
         .unwrap_or(&population.individuals[best_idx]);
     let min_entry_bytes = slim_min_cache_entry_bytes(ctx.x_train.n_rows());
@@ -741,7 +823,13 @@ where
         stats_ref,
     );
 
-    Ok((elites, final_elite, flow))
+    let next_flow = if should_stop || flow.is_break() {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    };
+
+    Ok((elites, final_elite, next_flow))
 }
 
 fn initialize_generation_zero<R: Rng>(
@@ -937,6 +1025,7 @@ pub fn slim_block_limit(
         y,
         None,
         None,
+        None,
         config,
         false,
         false,
@@ -953,6 +1042,7 @@ pub fn slim_block_limit(
 fn slim_inner<F>(
     x_train: &Matrix,
     y_train: &[f64],
+    validation_data: Option<(&Matrix, &[f64])>,
     x_test: Option<&Matrix>,
     y_test: Option<&[f64]>,
     config: &SlimConfig,
@@ -965,6 +1055,21 @@ where
     F: FnMut(SlimGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
 {
     config.validate(x_train, y_train, x_test, y_test)?;
+    let is_cls = config.fitness_function.is_binary_classification();
+    let training_split = ResolvedTrainingSplit::prepare(
+        x_train,
+        y_train,
+        validation_data,
+        &config.early_stopping,
+        config.seed,
+        is_cls,
+    )?;
+    if validation_data.is_some() && !config.reconstruct {
+        return Err(SlimError::InvalidConfig(
+            "validation-based early stopping in SLIM requires reconstruct = true".into(),
+        ));
+    }
+    let (eff_x_train, eff_y_train, val_pair) = training_split.parts();
 
     let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
     let test_elite = test_pair.is_some();
@@ -977,20 +1082,22 @@ where
     let run_info = build_run_info(config);
     let ctx = SlimRunContext {
         block_limit,
-        x_train,
-        y_train,
+        x_train: eff_x_train,
+        y_train: eff_y_train,
+        val_pair,
+        val_metric: val_pair.map(|(_, yv)| PreparedMetric::prepare(&config.fitness_function, yv)),
         test_pair,
         eager_x_test,
         needs_per_gen_test,
         spec: TreeSpec {
             functions: &config.tree_functions,
-            n_features: x_train.n_cols(),
+            n_features: eff_x_train.n_cols(),
             constants: &config.tree_constants,
             prob_const: config.prob_const,
         },
         config,
         p_deflate: 1.0 - config.p_inflate,
-        train_metric: PreparedMetric::prepare(&config.fitness_function, y_train),
+        train_metric: PreparedMetric::prepare(&config.fitness_function, eff_y_train),
         test_metric: test_pair.map(|(_, yt)| PreparedMetric::prepare(&config.fitness_function, yt)),
         pool: pool.as_deref(),
         report_cfg: ReportConfig {
@@ -1014,6 +1121,14 @@ where
         block_test_cache: HashMap::with_hasher(FxBuildHasher::default()),
         elite_test_preds: Vec::new(),
         last_elite: LastEliteTestIdentity::None,
+        block_val_cache: HashMap::with_hasher(FxBuildHasher::default()),
+        val_preds: Vec::new(),
+        best_val_elite: None,
+        es_state: EarlyStoppingState::new(
+            &config.early_stopping,
+            config.minimization,
+            val_pair.is_some(),
+        ),
     };
     let mut run_stats = RunStats::default();
 
@@ -1055,10 +1170,14 @@ where
         }
     }
 
-    let mut elite = final_elite.unwrap_or_else(|| {
-        let (_, best_idx) = get_best_indices(&population.fit, 0, config.minimization);
-        population.individuals[best_idx].clone()
-    });
+    let mut elite = out
+        .best_val_elite
+        .take()
+        .or(final_elite)
+        .unwrap_or_else(|| {
+            let (_, best_idx) = get_best_indices(&population.fit, 0, config.minimization);
+            population.individuals[best_idx].clone()
+        });
 
     if let Some((x_test, y_test)) = test_pair {
         if let Some(test_metric) = ctx.test_metric.as_ref() {
@@ -1075,7 +1194,7 @@ where
             }
         }
     }
-    elite.n_features = Some(x_train.n_cols());
+    elite.n_features = Some(eff_x_train.n_cols());
 
     if let Some(mut writer) = out.log_writer {
         writer.flush()?;
@@ -1086,6 +1205,7 @@ where
         &run_info.run_id,
         &config.settings_snapshot(test_elite),
     )?;
+    out.es_state.apply_to_run_stats(&mut run_stats);
     Ok((elite, run_stats))
 }
 
@@ -1109,6 +1229,7 @@ pub fn slim(
     slim_inner(
         x_train,
         y_train,
+        None,
         x_test,
         y_test,
         config,
@@ -1149,6 +1270,7 @@ where
     slim_inner(
         x_train,
         y_train,
+        None,
         x_test,
         y_test,
         config,
@@ -1174,6 +1296,7 @@ pub fn slim_with_stats(
     slim_inner(
         x_train,
         y_train,
+        None,
         x_test,
         y_test,
         config,
@@ -1201,6 +1324,38 @@ where
     slim_inner(
         x_train,
         y_train,
+        None,
+        x_test,
+        y_test,
+        config,
+        record_test,
+        true,
+        on_generation,
+        usize::MAX,
+    )
+}
+
+/// Runs SLIM-GSGP with an optional pre-split validation set, invoking `on_generation` with both
+/// snapshot and [`GenerationStats`] after each generation until completion, early stopping, or
+/// `ControlFlow::Break(())`.
+#[allow(clippy::too_many_arguments)]
+pub fn slim_with_validation_and_observer_and_stats<F>(
+    x_train: &Matrix,
+    y_train: &[f64],
+    validation_data: Option<(&Matrix, &[f64])>,
+    x_test: Option<&Matrix>,
+    y_test: Option<&[f64]>,
+    config: &SlimConfig,
+    record_test: bool,
+    on_generation: F,
+) -> Result<(SlimIndividual, RunStats)>
+where
+    F: FnMut(SlimGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
+{
+    slim_inner(
+        x_train,
+        y_train,
+        validation_data,
         x_test,
         y_test,
         config,

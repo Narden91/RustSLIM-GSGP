@@ -1,11 +1,14 @@
 use rand::Rng;
 use std::cmp::Ordering;
 
+/// Tolerance within which two fitness values are treated as tied for lexicographic parsimony.
+pub const LEXICOGRAPHIC_TIE_TOL: f64 = 1e-12;
+
 /// Orders fitness values best-first so `Ordering::Less` means `a` is better than `b`.
 /// `NaN` always compares worse than any non-`NaN` value, and `-0.0` compares equal to `+0.0`
 /// so earliest-index tie-breaking remains stable across signed zeros.
 #[inline]
-fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering {
+pub(crate) fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -15,6 +18,39 @@ fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering {
                 a.partial_cmp(&b).unwrap_or(Ordering::Equal)
             } else {
                 b.partial_cmp(&a).unwrap_or(Ordering::Equal)
+            }
+        }
+    }
+}
+
+/// Orders `(fit, node_count)` pairs best-first using lexicographic parsimony pressure.
+///
+/// `NaN` fitness always compares worse than non-`NaN`. When both fitness values are equal or
+/// finite with `|fit_a - fit_b| <= LEXICOGRAPHIC_TIE_TOL`, prefers strictly smaller `node_count`.
+#[inline]
+#[must_use]
+pub fn compare_best_first_lexicographic(
+    fit_a: f64,
+    nodes_a: usize,
+    fit_b: f64,
+    nodes_b: usize,
+    minimization: bool,
+) -> Ordering {
+    match (fit_a.is_nan(), fit_b.is_nan()) {
+        (true, true) => nodes_a.cmp(&nodes_b),
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let tied = (fit_a == fit_b)
+                || (fit_a.is_finite()
+                    && fit_b.is_finite()
+                    && (fit_a - fit_b).abs() <= LEXICOGRAPHIC_TIE_TOL);
+            if tied {
+                nodes_a.cmp(&nodes_b)
+            } else if minimization {
+                fit_a.partial_cmp(&fit_b).unwrap_or(Ordering::Equal)
+            } else {
+                fit_b.partial_cmp(&fit_a).unwrap_or(Ordering::Equal)
             }
         }
     }
@@ -54,6 +90,56 @@ pub fn tournament_select_index<R: Rng>(
     best_idx
 }
 
+/// Tournament selection with replacement using lexicographic parsimony tie-breaking.
+///
+/// Candidates whose fitness differs by at most [`LEXICOGRAPHIC_TIE_TOL`] are broken in favor of
+/// strictly smaller `node_counts[idx]`.
+///
+/// # Panics
+///
+/// Panics if `fitnesses` is empty, `fitnesses.len() != node_counts.len()`, or `pool_size == 0`.
+#[must_use]
+pub fn tournament_select_index_with_size<R: Rng>(
+    fitnesses: &[f64],
+    node_counts: &[usize],
+    pool_size: usize,
+    minimization: bool,
+    rng: &mut R,
+) -> usize {
+    assert!(!fitnesses.is_empty(), "fitnesses must not be empty");
+    assert_eq!(
+        fitnesses.len(),
+        node_counts.len(),
+        "fitnesses and node_counts must have equal length"
+    );
+    assert!(pool_size >= 1, "tournament pool_size must be at least 1");
+
+    let n = fitnesses.len();
+    let mut best_idx = rng.gen_range(0..n);
+    let mut best_fit = fitnesses[best_idx];
+    let mut best_nodes = node_counts[best_idx];
+
+    for _ in 1..pool_size {
+        let candidate_idx = rng.gen_range(0..n);
+        let candidate_fit = fitnesses[candidate_idx];
+        let candidate_nodes = node_counts[candidate_idx];
+        if compare_best_first_lexicographic(
+            candidate_fit,
+            candidate_nodes,
+            best_fit,
+            best_nodes,
+            minimization,
+        ) == Ordering::Less
+        {
+            best_idx = candidate_idx;
+            best_fit = candidate_fit;
+            best_nodes = candidate_nodes;
+        }
+    }
+
+    best_idx
+}
+
 /// Selects two distinct parent indices using tournament selection.
 ///
 /// Redraws both parents up to 16 times until `p1 != p2`.
@@ -81,6 +167,46 @@ pub fn select_distinct_parents<R: Rng>(
     for _ in 0..17 {
         p1 = tournament_select_index(fitnesses, pool_size, minimization, rng);
         let p2 = tournament_select_index(fitnesses, pool_size, minimization, rng);
+        if p1 != p2 {
+            return (p1, p2);
+        }
+    }
+
+    let offset = rng.gen_range(1..fitnesses.len());
+    (p1, (p1 + offset) % fitnesses.len())
+}
+
+/// Selects two distinct parent indices using lexicographic parsimony tournament selection.
+///
+/// # Panics
+///
+/// Panics if `fitnesses` is empty, `fitnesses.len() != node_counts.len()`, or `pool_size == 0`.
+#[must_use]
+pub fn select_distinct_parents_with_size<R: Rng>(
+    fitnesses: &[f64],
+    node_counts: &[usize],
+    pool_size: usize,
+    minimization: bool,
+    rng: &mut R,
+) -> (usize, usize) {
+    assert!(!fitnesses.is_empty(), "fitnesses must not be empty");
+    assert_eq!(
+        fitnesses.len(),
+        node_counts.len(),
+        "fitnesses and node_counts must have equal length"
+    );
+    assert!(pool_size >= 1, "tournament pool_size must be at least 1");
+
+    if fitnesses.len() == 1 {
+        return (0, 0);
+    }
+
+    let mut p1 = 0;
+    for _ in 0..17 {
+        p1 =
+            tournament_select_index_with_size(fitnesses, node_counts, pool_size, minimization, rng);
+        let p2 =
+            tournament_select_index_with_size(fitnesses, node_counts, pool_size, minimization, rng);
         if p1 != p2 {
             return (p1, p2);
         }
@@ -307,5 +433,55 @@ mod tests {
             assert_eq!(compare_best_first(0.0, -0.0, minimization), Ordering::Equal);
             assert_eq!(compare_best_first(-0.0, 0.0, minimization), Ordering::Equal);
         }
+    }
+
+    #[test]
+    fn lexicographic_parsimony_prefers_smaller_trees_within_tolerance_only() {
+        for minimization in [true, false] {
+            // Within 1e-12 tolerance: smaller node count wins regardless of direction.
+            assert_eq!(
+                compare_best_first_lexicographic(1.0, 5, 1.0 + 5e-13, 2, minimization),
+                Ordering::Greater
+            );
+            assert_eq!(
+                compare_best_first_lexicographic(1.0, 2, 1.0 + 5e-13, 5, minimization),
+                Ordering::Less
+            );
+            // Outside 1e-12 tolerance: fitness wins.
+            let ord = compare_best_first_lexicographic(1.0, 20, 1.0 + 1e-11, 2, minimization);
+            assert_eq!(
+                ord,
+                if minimization {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            );
+            // NaN always loses to finite.
+            assert_eq!(
+                compare_best_first_lexicographic(f64::NAN, 1, 100.0, 50, minimization),
+                Ordering::Greater
+            );
+            // Equal infinities still break by node count.
+            assert_eq!(
+                compare_best_first_lexicographic(f64::INFINITY, 3, f64::INFINITY, 8, minimization),
+                Ordering::Less
+            );
+        }
+
+        // Tournament with size consistently selects smaller tied candidate.
+        let fits = [1.0, 1.0 + 5e-13, 1.0 + 2e-13];
+        let nodes = [15, 3, 9];
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let small_wins = (0..100)
+            .filter(|_| tournament_select_index_with_size(&fits, &nodes, 4, true, &mut rng) == 1)
+            .count();
+        assert!(
+            small_wins > 70,
+            "expected smaller tied candidate to dominate, got {small_wins}"
+        );
+
+        let (p1, p2) = select_distinct_parents_with_size(&fits, &nodes, 4, false, &mut rng);
+        assert_ne!(p1, p2);
     }
 }

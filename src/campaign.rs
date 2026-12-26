@@ -14,9 +14,12 @@
 
 mod output;
 
-use crate::algorithms::gp::{gp_with_observer, GpIndividual};
-use crate::algorithms::gsgp::{gsgp_with_observer, GsgpTree};
-use crate::algorithms::slim::{slim_with_observer, SlimIndividual};
+use crate::algorithms::common::{
+    split_train_validation, validate_early_stopping, RunStats, StopReason,
+};
+use crate::algorithms::gp::{gp_with_validation_and_observer_and_stats, GpIndividual};
+use crate::algorithms::gsgp::{gsgp_with_validation_and_observer_and_stats, GsgpTree};
+use crate::algorithms::slim::{slim_with_validation_and_observer_and_stats, SlimIndividual};
 use crate::classification::{
     count_gp_features, count_slim_features, encode_minority_as_one,
     evaluate_binary_classification_allow_nonfinite, evaluate_regression_allow_nonfinite,
@@ -25,7 +28,7 @@ use crate::classification::{
     BinaryMetrics, ClassificationDiagnostics, MinorityEncoding, RegressionMetrics,
     RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler, StratifiedSplit,
 };
-use crate::datasets::{load_delimited_file, load_delimited_str, DelimitedOptions, Delimiter};
+use crate::datasets::{load_delimited_str, DelimitedOptions, Delimiter};
 use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
 use crate::fs_io::{ensure_parent_dir, load_json, save_json_atomic, write_atomic};
 use crate::run_config::{
@@ -33,8 +36,14 @@ use crate::run_config::{
     MethodKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy,
     TaskKind,
 };
+use crate::stats::{
+    holm_bonferroni, summarize_sample, wilcoxon_signed_rank, GroupMetricSummary, PairwiseComparison,
+};
 use crate::types::{Dataset, Matrix, Result, SlimError};
-use output::{append_single_index, format_results_csv, relative_run_artifact_dir, RunFolders};
+use output::{
+    append_single_index, format_analysis_csv, format_results_csv, relative_run_artifact_dir,
+    RunFolders,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -51,6 +60,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Schema version recorded in [`RunResult::schema_version`], [`CampaignManifest::schema_version`],
 /// and [`ExperimentRunMap::schema_version`].
 pub const CAMPAIGN_SCHEMA_VERSION: u32 = 1;
+
+/// Schema version recorded in [`CampaignAnalysis::schema_version`].
+pub const CAMPAIGN_ANALYSIS_SCHEMA_VERSION: u32 = 1;
+
+const fn default_nan() -> f64 {
+    f64::NAN
+}
 
 /// Maximum bytes retained per run from a child worker's `stderr` stream.
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
@@ -354,6 +370,12 @@ pub enum SummaryTaskMetrics {
         /// Held-out test class-balanced sigmoid RMSE.
         #[serde(with = "crate::fs_io::f64_serde")]
         test_balanced_rmse: f64,
+        /// Held-out test logistic loss (cross-entropy).
+        #[serde(default = "default_nan", with = "crate::fs_io::f64_serde")]
+        test_log_loss: f64,
+        /// Held-out test Brier score.
+        #[serde(default = "default_nan", with = "crate::fs_io::f64_serde")]
+        test_brier_score: f64,
         /// Whether held-out test predictions collapsed to a single class.
         single_class: bool,
         /// Training-partition sigmoid saturation share.
@@ -406,6 +428,8 @@ impl SummaryMetricsRow {
                 test_mcc: test.mcc,
                 test_ordinary_rmse: test.ordinary_rmse,
                 test_balanced_rmse: test.balanced_rmse,
+                test_log_loss: test.log_loss,
+                test_brier_score: test.brier_score,
                 single_class: test_diagnostics.single_class,
                 train_saturation_share: train_diagnostics.sigmoid_saturation_share,
             },
@@ -466,6 +490,38 @@ pub struct RunResult {
     pub timings_secs: StageTimingsSecs,
     /// Execution environment metadata captured inside the executing worker.
     pub environment: EnvironmentInfo,
+    /// Whether evolutionary search stopped early before completing all `n_iter` generations.
+    #[serde(default)]
+    pub early_stopped: bool,
+    /// Reason evolutionary search terminated.
+    #[serde(default)]
+    pub stop_reason: StopReason,
+    /// Generation index of the selected elite (best validation generation, or final generation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_generation: Option<usize>,
+    /// Best validation fitness observed when validation-based selection was active.
+    #[serde(default, with = "crate::fs_io::opt_f64_serde")]
+    pub validation_fitness: Option<f64>,
+    /// Final generation completed during this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_generation: Option<usize>,
+}
+
+/// Descriptive group statistics and paired inferential comparisons for a completed campaign.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CampaignAnalysis {
+    /// Analysis schema version ([`CAMPAIGN_ANALYSIS_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Supervised learning task evaluated in this campaign.
+    pub task: TaskKind,
+    /// Primary test metric analyzed (`"test_rmse"` or `"test_balanced_accuracy"`).
+    pub primary_metric: String,
+    /// Whether larger values of `primary_metric` are better.
+    pub higher_is_better: bool,
+    /// Per-method descriptive summaries ordered deterministically by group name.
+    pub groups: Vec<GroupMetricSummary>,
+    /// Paired Wilcoxon signed-rank comparisons with Holm-Bonferroni adjusted $p$-values.
+    pub pairwise: Vec<PairwiseComparison>,
 }
 
 /// Append-only ledger entry written as one JSON line in `attempts.jsonl`.
@@ -873,6 +929,42 @@ pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
     Ok(table_options(path)?.has_header)
 }
 
+fn table_options_for_first_line(path: &Path, slice: &str) -> Option<DelimitedOptions> {
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let non_numeric = |field: &str| !field.trim().parse::<f64>().is_ok_and(f64::is_finite);
+    if !trimmed.contains(',') {
+        return Some(DelimitedOptions {
+            delimiter: Delimiter::Whitespace,
+            has_header: trimmed.split_whitespace().any(non_numeric),
+            drop_first_col: false,
+        });
+    }
+    Some(DelimitedOptions {
+        delimiter: Delimiter::Comma,
+        has_header: trimmed.split(',').any(non_numeric),
+        drop_first_col: path.ends_with("bike_sharing_day.txt") && trimmed.starts_with("dteday,"),
+    })
+}
+
+fn table_options_for_content(path: &Path, content: &str) -> DelimitedOptions {
+    let mut is_first_line = true;
+    for raw_line in content.lines() {
+        let slice = if is_first_line {
+            is_first_line = false;
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        if let Some(opts) = table_options_for_first_line(path, slice) {
+            return opts;
+        }
+    }
+    DelimitedOptions::default()
+}
+
 fn table_options(path: &Path) -> Result<DelimitedOptions> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -891,24 +983,9 @@ fn table_options(path: &Path) -> Result<DelimitedOptions> {
         } else {
             line.as_str()
         };
-        let trimmed = slice.trim();
-        if trimmed.is_empty() {
-            continue;
+        if let Some(opts) = table_options_for_first_line(path, slice) {
+            return Ok(opts);
         }
-        let non_numeric = |field: &str| !field.trim().parse::<f64>().is_ok_and(f64::is_finite);
-        if !trimmed.contains(',') {
-            return Ok(DelimitedOptions {
-                delimiter: Delimiter::Whitespace,
-                has_header: trimmed.split_whitespace().any(non_numeric),
-                drop_first_col: false,
-            });
-        }
-        return Ok(DelimitedOptions {
-            delimiter: Delimiter::Comma,
-            has_header: trimmed.split(',').any(non_numeric),
-            drop_first_col: path.ends_with("bike_sharing_day.txt")
-                && trimmed.starts_with("dteday,"),
-        });
     }
 }
 
@@ -919,7 +996,8 @@ fn table_options(path: &Path) -> Result<DelimitedOptions> {
 /// Returns [`SlimError::Io`], [`SlimError::Parse`], [`SlimError::ShapeMismatch`], or
 /// [`SlimError::InvalidInput`] if reading or parsing fails.
 pub fn load_dataset(path: &Path) -> Result<Dataset> {
-    load_delimited_file(path, table_options(path)?)
+    let content = fs::read_to_string(path)?;
+    load_delimited_str(&content, table_options_for_content(path, &content))
 }
 
 /// Loads a binary classification CSV file with header auto-detection and encodes the minority
@@ -981,8 +1059,9 @@ impl DatasetCache {
             return Ok(entry.clone());
         }
         let content = fs::read_to_string(path)?;
+        let opts = table_options_for_content(path, &content);
         let loaded = (
-            Arc::new(load_delimited_str(&content, table_options(path)?)?),
+            Arc::new(load_delimited_str(&content, opts)?),
             crate::classification::sha256_hex(content.as_bytes()),
         );
         self.entries.insert(path.to_path_buf(), loaded.clone());
@@ -1353,6 +1432,17 @@ fn expected_per_gen_row_count(n_iter: usize, stride: usize) -> usize {
     }
 }
 
+struct PendingPerGenMeta {
+    generation: usize,
+    elite_train_fitness: Option<f64>,
+    elite_nodes: usize,
+    elite_depth: usize,
+    pop_nodes: usize,
+    pop_size: usize,
+    elapsed_secs: f64,
+    has_preds: bool,
+}
+
 struct PerGenCapture {
     rows: Vec<PerGenRow>,
     last_test_scores: Option<Vec<f64>>,
@@ -1362,6 +1452,8 @@ struct PerGenCapture {
     save_per_gen: bool,
     stride: usize,
     capture_last_test_scores: bool,
+    pending_meta: Option<PendingPerGenMeta>,
+    pending_preds: Vec<f64>,
 }
 
 struct GenerationObservation<'a> {
@@ -1398,37 +1490,89 @@ impl PerGenCapture {
             save_per_gen,
             stride: stride.max(1),
             capture_last_test_scores,
+            pending_meta: None,
+            pending_preds: Vec::new(),
+        }
+    }
+
+    fn build_row(&self, obs: &GenerationObservation<'_>, y_test: &[f64]) -> PerGenRow {
+        let (metric_1, metric_2) = match obs.elite_test_predictions {
+            Some(preds) if preds.len() == y_test.len() => match self.task {
+                TaskKind::BinaryClassification => {
+                    let s = self.sigma.unwrap_or(1.0);
+                    (
+                        sigmoid_rmse(y_test, preds, s),
+                        balanced_sigmoid_rmse(y_test, preds, s),
+                    )
+                }
+                TaskKind::Regression => (rmse(y_test, preds), r2_score(y_test, preds)),
+            },
+            _ => (f64::NAN, f64::NAN),
+        };
+        PerGenRow {
+            generation: obs.generation,
+            elite_train_objective: obs.elite_train_fitness.unwrap_or(f64::NAN),
+            elite_test_metric_1: metric_1,
+            elite_test_metric_2: metric_2,
+            elite_nodes: obs.elite_nodes,
+            elite_depth: obs.elite_depth,
+            mean_pop_nodes: obs.pop_nodes as f64 / obs.pop_size.max(1) as f64,
+            elapsed_secs: obs.elapsed_secs,
         }
     }
 
     fn record(&mut self, obs: GenerationObservation<'_>, y_test: &[f64]) {
-        if self.save_per_gen && should_record_per_gen(obs.generation, self.n_iter, self.stride) {
-            let (metric_1, metric_2) = match obs.elite_test_predictions {
-                Some(preds) if preds.len() == y_test.len() => match self.task {
-                    TaskKind::BinaryClassification => {
-                        let s = self.sigma.unwrap_or(1.0);
-                        (
-                            sigmoid_rmse(y_test, preds, s),
-                            balanced_sigmoid_rmse(y_test, preds, s),
-                        )
-                    }
-                    TaskKind::Regression => (rmse(y_test, preds), r2_score(y_test, preds)),
-                },
-                _ => (f64::NAN, f64::NAN),
-            };
-            self.rows.push(PerGenRow {
-                generation: obs.generation,
-                elite_train_objective: obs.elite_train_fitness.unwrap_or(f64::NAN),
-                elite_test_metric_1: metric_1,
-                elite_test_metric_2: metric_2,
-                elite_nodes: obs.elite_nodes,
-                elite_depth: obs.elite_depth,
-                mean_pop_nodes: obs.pop_nodes as f64 / obs.pop_size.max(1) as f64,
-                elapsed_secs: obs.elapsed_secs,
-            });
+        if self.save_per_gen {
+            if should_record_per_gen(obs.generation, self.n_iter, self.stride) {
+                let row = self.build_row(&obs, y_test);
+                self.rows.push(row);
+                self.pending_meta = None;
+            } else {
+                let has_preds = if let Some(preds) = obs.elite_test_predictions {
+                    self.pending_preds.clear();
+                    self.pending_preds.extend_from_slice(preds);
+                    true
+                } else {
+                    false
+                };
+                self.pending_meta = Some(PendingPerGenMeta {
+                    generation: obs.generation,
+                    elite_train_fitness: obs.elite_train_fitness,
+                    elite_nodes: obs.elite_nodes,
+                    elite_depth: obs.elite_depth,
+                    pop_nodes: obs.pop_nodes,
+                    pop_size: obs.pop_size,
+                    elapsed_secs: obs.elapsed_secs,
+                    has_preds,
+                });
+            }
         }
-        if self.capture_last_test_scores && obs.generation == self.n_iter {
-            self.last_test_scores = obs.elite_test_predictions.map(<[f64]>::to_vec);
+        if self.capture_last_test_scores {
+            if let Some(preds) = obs.elite_test_predictions {
+                let buf = self.last_test_scores.get_or_insert_with(Vec::new);
+                buf.clear();
+                buf.extend_from_slice(preds);
+            }
+        }
+    }
+
+    fn finish(&mut self, y_test: &[f64]) {
+        if self.save_per_gen {
+            if let Some(meta) = self.pending_meta.take() {
+                let preds = meta.has_preds.then_some(self.pending_preds.as_slice());
+                let obs = GenerationObservation {
+                    generation: meta.generation,
+                    elite_train_fitness: meta.elite_train_fitness,
+                    elite_test_predictions: preds,
+                    elite_nodes: meta.elite_nodes,
+                    elite_depth: meta.elite_depth,
+                    pop_nodes: meta.pop_nodes,
+                    pop_size: meta.pop_size,
+                    elapsed_secs: meta.elapsed_secs,
+                };
+                let row = self.build_row(&obs, y_test);
+                self.rows.push(row);
+            }
         }
     }
 }
@@ -1724,7 +1868,7 @@ fn execute_single_run_inner(
     )?;
     let data_load_secs = t_load.elapsed().as_secs_f64();
 
-    // Stage 2: Zero-leakage preprocessing (optional training-only scaling and optional SMOTE).
+    // Stage 2: Zero-leakage preprocessing (validation split BEFORE scaling and SMOTE).
     let t_pre = Instant::now();
     let x_train_raw = raw_ds.x.select_rows(&split.train_indices)?;
     let y_train_raw: Vec<f64> = split.train_indices.iter().map(|&i| prepared_y[i]).collect();
@@ -1735,21 +1879,76 @@ fn execute_single_run_inner(
         crate::utils::validate_binary_labels("y_test", &y_test_raw, true)?;
     }
 
-    let (x_train_proc, x_test_proc) = if effective_config.preprocessing.scale_features {
-        let scaler = StandardScaler::fit(&x_train_raw)?;
-        (
-            scaler.transform(&x_train_raw)?,
-            scaler.transform(&x_test_raw)?,
-        )
+    let effective_reconstruct = effective_config.algorithm.reconstruct();
+    if effective_config
+        .early_stopping
+        .validation_fraction
+        .is_some()
+        && !effective_reconstruct
+    {
+        return Err(SlimError::InvalidConfig(
+            "early_stopping.validation_fraction requires reconstruct = true".into(),
+        ));
+    }
+    validate_early_stopping(
+        &effective_config.early_stopping,
+        x_train_raw.n_rows(),
+        &y_train_raw,
+        effective_config.task.is_classification(),
+    )?;
+
+    let pre_val_split = if let Some(frac) = effective_config.early_stopping.validation_fraction {
+        Some(split_train_validation(
+            &x_train_raw,
+            &y_train_raw,
+            frac,
+            key.model_seed ^ 0x5641_4c49_445f_5350,
+            effective_config.task.is_classification(),
+        )?)
     } else {
-        (x_train_raw, x_test_raw)
+        None
     };
+
+    let (x_train_proc, x_subtrain_proc, y_subtrain, val_proc_pair, x_test_proc) =
+        if let Some(((x_sub_raw, y_sub), (x_val_raw, y_val))) = pre_val_split {
+            if effective_config.preprocessing.scale_features {
+                let scaler = StandardScaler::fit(&x_sub_raw)?;
+                (
+                    scaler.transform(&x_train_raw)?,
+                    scaler.transform(&x_sub_raw)?,
+                    y_sub,
+                    Some((scaler.transform(&x_val_raw)?, y_val)),
+                    scaler.transform(&x_test_raw)?,
+                )
+            } else {
+                (
+                    x_train_raw,
+                    x_sub_raw,
+                    y_sub,
+                    Some((x_val_raw, y_val)),
+                    x_test_raw,
+                )
+            }
+        } else if effective_config.preprocessing.scale_features {
+            let scaler = StandardScaler::fit(&x_train_raw)?;
+            let x_tr = scaler.transform(&x_train_raw)?;
+            let x_te = scaler.transform(&x_test_raw)?;
+            (x_tr.clone(), x_tr, y_train_raw.clone(), None, x_te)
+        } else {
+            (
+                x_train_raw.clone(),
+                x_train_raw,
+                y_train_raw.clone(),
+                None,
+                x_test_raw,
+            )
+        };
 
     let smote_resampled = match effective_config.preprocessing.imbalance_treatment {
         ImbalanceTreatment::None => None,
         ImbalanceTreatment::Smote => Some(fit_resample_smote(
-            &x_train_proc,
-            &y_train_raw,
+            &x_subtrain_proc,
+            &y_subtrain,
             SmoteConfig {
                 k_neighbors: effective_config.preprocessing.smote_k_neighbors,
                 seed: key.model_seed,
@@ -1758,13 +1957,13 @@ fn execute_single_run_inner(
     };
     let (x_fit_ref, y_fit_ref) = match &smote_resampled {
         Some((x_res, y_res)) => (x_res, y_res.as_slice()),
-        None => (&x_train_proc, y_train_raw.as_slice()),
+        None => (&x_subtrain_proc, y_subtrain.as_slice()),
     };
+    let val_data_ref = val_proc_pair.as_ref().map(|(xv, yv)| (xv, yv.as_slice()));
     let preprocess_secs = t_pre.elapsed().as_secs_f64();
 
     // Stage 3: Evolution with observer capture (skipping per-gen test eval when not needed).
     let t_train = Instant::now();
-    let effective_reconstruct = effective_config.algorithm.reconstruct();
     let effective_sigma = effective_config.effective_sigma();
     let need_test_during_evolution = resolved_output.save_per_gen || !effective_reconstruct;
     let x_test_evo = need_test_during_evolution.then_some(&x_test_proc);
@@ -1779,18 +1978,22 @@ fn execute_single_run_inner(
         !effective_reconstruct,
     );
 
-    let elite = match effective_config.algorithm.method() {
+    let (elite, run_stats): (TrainedElite, RunStats) = match effective_config.algorithm.method() {
         MethodKind::Slim => {
             let mut slim_cfg = effective_config.to_slim_config()?;
             slim_cfg.test_elite = need_test_during_evolution;
-            let ind = slim_with_observer(
+            if val_data_ref.is_some() {
+                slim_cfg.early_stopping.validation_fraction = None;
+            }
+            let (ind, stats) = slim_with_validation_and_observer_and_stats(
                 x_fit_ref,
                 y_fit_ref,
+                val_data_ref,
                 x_test_evo,
                 y_test_evo,
                 &slim_cfg,
-                resolved_output.save_per_gen,
-                |snap| {
+                need_test_during_evolution,
+                |snap, _| {
                     *last_completed_gen = Some(snap.generation);
                     capture.record(
                         GenerationObservation {
@@ -1805,20 +2008,25 @@ fn execute_single_run_inner(
                         },
                         &y_test_raw,
                     );
+                    std::ops::ControlFlow::Continue(())
                 },
             )?;
-            TrainedElite::Slim(ind)
+            (TrainedElite::Slim(ind), stats)
         }
         MethodKind::Gsgp => {
             let mut gsgp_cfg = effective_config.to_gsgp_config()?;
             gsgp_cfg.test_elite = need_test_during_evolution;
-            let tree = gsgp_with_observer(
+            if val_data_ref.is_some() {
+                gsgp_cfg.early_stopping.validation_fraction = None;
+            }
+            let (tree, stats) = gsgp_with_validation_and_observer_and_stats(
                 x_fit_ref,
                 y_fit_ref,
+                val_data_ref,
                 x_test_evo,
                 y_test_evo,
                 &gsgp_cfg,
-                |snap| {
+                |snap, _| {
                     *last_completed_gen = Some(snap.generation);
                     capture.record(
                         GenerationObservation {
@@ -1833,20 +2041,25 @@ fn execute_single_run_inner(
                         },
                         &y_test_raw,
                     );
+                    std::ops::ControlFlow::Continue(())
                 },
             )?;
-            TrainedElite::Gsgp(tree)
+            (TrainedElite::Gsgp(tree), stats)
         }
         MethodKind::Gp => {
             let mut gp_cfg = effective_config.to_gp_config()?;
             gp_cfg.test_elite = need_test_during_evolution;
-            let ind = gp_with_observer(
+            if val_data_ref.is_some() {
+                gp_cfg.early_stopping.validation_fraction = None;
+            }
+            let (ind, stats) = gp_with_validation_and_observer_and_stats(
                 x_fit_ref,
                 y_fit_ref,
+                val_data_ref,
                 x_test_evo,
                 y_test_evo,
                 &gp_cfg,
-                |snap| {
+                |snap, _| {
                     *last_completed_gen = Some(snap.generation);
                     capture.record(
                         GenerationObservation {
@@ -1861,11 +2074,13 @@ fn execute_single_run_inner(
                         },
                         &y_test_raw,
                     );
+                    std::ops::ControlFlow::Continue(())
                 },
             )?;
-            TrainedElite::Gp(ind)
+            (TrainedElite::Gp(ind), stats)
         }
     };
+    capture.finish(&y_test_raw);
     let train_secs = t_train.elapsed().as_secs_f64();
 
     // Stage 4: Final predictions and task-polymorphic metric evaluation (allowing non-finite
@@ -2005,13 +2220,19 @@ fn execute_single_run_inner(
         .as_deref()
         .map(|rs| scores_bit_exact(&extracted.test_scores, rs));
 
+    let early_stopped = run_stats.stop_reason != StopReason::Completed;
     let per_gen_finite = check_per_gen_finite(resolved_output.save_per_gen, &capture.rows);
-    let expected_rows =
-        expected_per_gen_row_count(effective_config.n_iter, resolved_output.per_gen_stride);
     let observed_last_gen = if resolved_output.save_per_gen {
         capture.rows.last().map(|r| r.generation)
     } else {
         *last_completed_gen
+    };
+    let expected_rows = if early_stopped {
+        observed_last_gen
+            .map(|lg| expected_per_gen_row_count(lg, resolved_output.per_gen_stride))
+            .unwrap_or(0)
+    } else {
+        expected_per_gen_row_count(effective_config.n_iter, resolved_output.per_gen_stride)
     };
 
     let validation = match &task_metrics {
@@ -2026,6 +2247,7 @@ fn execute_single_run_inner(
                 reloaded_predictions: reloaded_binary.as_deref(),
                 last_generation: observed_last_gen,
                 expected_generations: Some(effective_config.n_iter),
+                early_stopped,
             };
             let pass_row_count =
                 if resolved_output.save_per_gen && resolved_output.per_gen_stride == 1 {
@@ -2069,6 +2291,7 @@ fn execute_single_run_inner(
             per_gen_finite,
             resolved_output.save_per_gen.then_some(capture.rows.len()),
             resolved_output.save_per_gen.then_some(expected_rows),
+            early_stopped,
         ),
     };
 
@@ -2116,6 +2339,11 @@ fn execute_single_run_inner(
             total: total_secs,
         },
         environment: EnvironmentInfo::collect(effective_config.n_jobs),
+        early_stopped,
+        stop_reason: run_stats.stop_reason,
+        best_generation: Some(run_stats.best_generation),
+        validation_fitness: run_stats.best_validation_fitness,
+        last_generation: observed_last_gen,
     };
 
     // Write result.json last as the atomic commit marker for resumability.
@@ -3507,11 +3735,26 @@ pub fn run_campaign_filtered(
                         } else if existing.status == AttemptStatus::Completed
                             && existing.output_spec == output_spec
                             && existing.validation.valid
-                            && resolved_output.has_companion_files(
-                                &abs_artifact_dir,
-                                spec.config.task,
-                                spec.config.n_iter,
-                            )?
+                            && {
+                                let expected_last_gen = if existing.early_stopped {
+                                    existing
+                                        .last_generation
+                                        .or_else(|| {
+                                            latest_attempt_by_run
+                                                .get(spec.run_id.as_str())
+                                                .and_then(|r| r.last_completed_generation)
+                                        })
+                                        .filter(|&lg| lg <= spec.config.n_iter)
+                                        .unwrap_or(spec.config.n_iter)
+                                } else {
+                                    spec.config.n_iter
+                                };
+                                resolved_output.has_companion_files(
+                                    &abs_artifact_dir,
+                                    spec.config.task,
+                                    expected_last_gen,
+                                )?
+                            }
                         {
                             queue_run = false;
                             initial_status = AttemptStatus::Completed;
@@ -3593,11 +3836,18 @@ pub fn run_campaign_filtered(
                     && (prior.status == AttemptStatus::Completed
                         || (prior.status == AttemptStatus::ConfigurationMismatch
                             && prior.summary.is_some()))
-                    && resolved_output.has_companion_files(
-                        &abs_artifact_dir,
-                        spec.config.task,
-                        spec.config.n_iter,
-                    )?
+                    && {
+                        let expected_last_gen = latest_attempt_by_run
+                            .get(spec.run_id.as_str())
+                            .and_then(|r| r.last_completed_generation)
+                            .filter(|&lg| lg <= spec.config.n_iter)
+                            .unwrap_or(spec.config.n_iter);
+                        resolved_output.has_companion_files(
+                            &abs_artifact_dir,
+                            spec.config.task,
+                            expected_last_gen,
+                        )?
+                    }
                 {
                     queue_run = false;
                     initial_status = AttemptStatus::Completed;
@@ -3803,6 +4053,7 @@ pub fn run_campaign_filtered(
         let csv_text = format_results_csv(config.task, &final_manifest.rows, numbered);
         write_atomic(csv_path, csv_text.as_bytes())?;
     }
+    let _ = summarize_campaign(&campaign_dir)?;
 
     let mut completed = 0usize;
     let mut failed = 0usize;
@@ -3843,6 +4094,35 @@ pub fn run_campaign_filtered(
 
 /// Loads `manifest.json` and `attempts.jsonl` from `output_dir` and summarizes campaign progress.
 ///
+fn overlay_attempts_onto_manifest(
+    manifest: &mut CampaignManifest,
+    attempts: &[AttemptRecord],
+    overlay_summary: bool,
+) {
+    let mut latest_by_run: HashMap<&str, &AttemptRecord> = HashMap::new();
+    for rec in attempts {
+        latest_by_run
+            .entry(rec.run_id.as_str())
+            .and_modify(|existing| {
+                if rec.attempt >= existing.attempt {
+                    *existing = rec;
+                }
+            })
+            .or_insert(rec);
+    }
+    for row in &mut manifest.rows {
+        if let Some(rec) = latest_by_run.get(row.run_id.as_str()) {
+            if rec.attempt >= row.latest_attempt && rec.attempt > 0 {
+                row.latest_attempt = rec.attempt;
+                row.status = rec.status;
+                if overlay_summary && rec.summary.is_some() {
+                    row.summary = rec.summary.clone();
+                }
+            }
+        }
+    }
+}
+
 /// Overlays the highest-attempt status per `run_id` from `attempts.jsonl` onto `manifest.json`
 /// rows before computing `status_counts`, so progress reports remain accurate mid-run and after
 /// scheduler walltime termination.
@@ -3856,27 +4136,10 @@ pub fn load_campaign_status(output_dir: &Path) -> Result<CampaignStatusSummary> 
     let attempts_path = output_dir.join("attempts.jsonl");
     let mut manifest: CampaignManifest = load_json(&manifest_path)?;
     let attempts = load_attempts_ledger(&attempts_path)?;
-
-    let mut latest_by_run: HashMap<&str, (u32, AttemptStatus)> = HashMap::new();
-    for rec in &attempts {
-        latest_by_run
-            .entry(rec.run_id.as_str())
-            .and_modify(|entry| {
-                if rec.attempt >= entry.0 {
-                    *entry = (rec.attempt, rec.status);
-                }
-            })
-            .or_insert((rec.attempt, rec.status));
-    }
+    overlay_attempts_onto_manifest(&mut manifest, &attempts, false);
 
     let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for row in &mut manifest.rows {
-        if let Some(&(att, status)) = latest_by_run.get(row.run_id.as_str()) {
-            if att >= row.latest_attempt && att > 0 {
-                row.latest_attempt = att;
-                row.status = status;
-            }
-        }
+    for row in &manifest.rows {
         *status_counts
             .entry(row.status.as_str().to_string())
             .or_insert(0) += 1;
@@ -3890,6 +4153,174 @@ pub fn load_campaign_status(output_dir: &Path) -> Result<CampaignStatusSummary> 
         total_attempts: attempts.len(),
         status_counts,
     })
+}
+
+fn method_group_label(key: &RunKey) -> String {
+    match (key.method, key.variant) {
+        (MethodKind::Slim, Some(v)) => format!("slim:{}", v.as_str()),
+        (MethodKind::Slim, None) => "slim".to_string(),
+        (MethodKind::Gsgp, _) => "gsgp".to_string(),
+        (MethodKind::Gp, _) => "gp".to_string(),
+    }
+}
+
+/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons for a
+/// completed campaign directory and writes `analysis.json` and `analysis.csv` inside
+/// `campaign_dir`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` or output
+/// files cannot be read or written, or [`SlimError::InvalidInput`] if statistical calculations
+/// fail.
+pub fn summarize_campaign(campaign_dir: &Path) -> Result<CampaignAnalysis> {
+    summarize_campaign_to_dir(campaign_dir, campaign_dir)
+}
+
+/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons from
+/// `campaign_dir` and writes `analysis.json` and `analysis.csv` into `out_dir`.
+///
+/// Works on all [`OutputProfile`](crate::run_config::OutputProfile)s (`Minimal`, `Standard`,
+/// `Full`) by reading `manifest.json` (with `attempts.jsonl` overlay if present), filtering to
+/// [`AttemptStatus::Completed`] rows with finite primary metrics, and pairing methods by
+/// `(dataset, split_seed)` sorted deterministically by `(model_seed, run_id)`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` or output
+/// files cannot be read or written, or [`SlimError::InvalidInput`] if statistical calculations
+/// fail.
+pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<CampaignAnalysis> {
+    let manifest_path = campaign_dir.join("manifest.json");
+    let attempts_path = campaign_dir.join("attempts.jsonl");
+    let mut manifest: CampaignManifest = load_json(&manifest_path)?;
+    let attempts = load_attempts_ledger(&attempts_path)?;
+    overlay_attempts_onto_manifest(&mut manifest, &attempts, true);
+
+    let (primary_metric, higher_is_better) = match manifest.task {
+        TaskKind::Regression => ("test_rmse".to_string(), false),
+        TaskKind::BinaryClassification => ("test_balanced_accuracy".to_string(), true),
+    };
+
+    type ReplicateEntry = (u64, String, f64);
+    let mut group_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut by_group_split: BTreeMap<String, BTreeMap<(String, u64), Vec<ReplicateEntry>>> =
+        BTreeMap::new();
+
+    for row in &manifest.rows {
+        if row.status != AttemptStatus::Completed {
+            continue;
+        }
+        let metric_val = match (manifest.task, row.summary.as_ref()) {
+            (
+                TaskKind::Regression,
+                Some(SummaryMetricsRow {
+                    metrics: SummaryTaskMetrics::Regression { test_rmse, .. },
+                    ..
+                }),
+            ) if test_rmse.is_finite() => *test_rmse,
+            (
+                TaskKind::BinaryClassification,
+                Some(SummaryMetricsRow {
+                    metrics:
+                        SummaryTaskMetrics::BinaryClassification {
+                            test_balanced_accuracy,
+                            ..
+                        },
+                    ..
+                }),
+            ) if test_balanced_accuracy.is_finite() => *test_balanced_accuracy,
+            _ => continue,
+        };
+        let group = method_group_label(&row.key);
+        group_values
+            .entry(group.clone())
+            .or_default()
+            .push(metric_val);
+        by_group_split
+            .entry(group)
+            .or_default()
+            .entry((row.key.dataset.clone(), row.key.split_seed))
+            .or_default()
+            .push((row.key.model_seed, row.run_id.clone(), metric_val));
+    }
+
+    for split_map in by_group_split.values_mut() {
+        for reps in split_map.values_mut() {
+            reps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+    }
+
+    let mut groups = Vec::with_capacity(group_values.len());
+    for (group, values) in group_values {
+        groups.push(GroupMetricSummary {
+            group,
+            metric: primary_metric.clone(),
+            summary: summarize_sample(&values)?,
+        });
+    }
+
+    let mut raw_pairs = Vec::new();
+    let mut raw_p_values = Vec::new();
+    for i in 0..groups.len() {
+        for j in (i + 1)..groups.len() {
+            let ga = &groups[i].group;
+            let gb = &groups[j].group;
+            let Some(map_a) = by_group_split.get(ga) else {
+                continue;
+            };
+            let Some(map_b) = by_group_split.get(gb) else {
+                continue;
+            };
+            let mut paired_a = Vec::new();
+            let mut paired_b = Vec::new();
+            for (split_key, reps_a) in map_a {
+                if let Some(reps_b) = map_b.get(split_key) {
+                    let k = reps_a.len().min(reps_b.len());
+                    for idx in 0..k {
+                        paired_a.push(reps_a[idx].2);
+                        paired_b.push(reps_b[idx].2);
+                    }
+                }
+            }
+            if !paired_a.is_empty() {
+                let wilcoxon = wilcoxon_signed_rank(&paired_a, &paired_b)?;
+                raw_p_values.push(wilcoxon.p_value);
+                raw_pairs.push((ga.clone(), gb.clone(), wilcoxon));
+            }
+        }
+    }
+
+    let adjusted_p_values = holm_bonferroni(&raw_p_values);
+    let mut pairwise = Vec::with_capacity(raw_pairs.len());
+    for ((group_a, group_b, wilcoxon), p_adjusted) in raw_pairs.into_iter().zip(adjusted_p_values) {
+        pairwise.push(PairwiseComparison {
+            group_a,
+            group_b,
+            metric: primary_metric.clone(),
+            n_pairs: wilcoxon.n_pairs,
+            higher_is_better,
+            wilcoxon,
+            p_adjusted,
+            significant_05: p_adjusted.is_finite() && p_adjusted < 0.05,
+        });
+    }
+
+    let analysis = CampaignAnalysis {
+        schema_version: CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
+        task: manifest.task,
+        primary_metric,
+        higher_is_better,
+        groups,
+        pairwise,
+    };
+
+    fs::create_dir_all(out_dir)?;
+    save_json_atomic(&out_dir.join("analysis.json"), &analysis)?;
+    let csv = format_analysis_csv(&analysis.pairwise);
+    write_atomic(&out_dir.join("analysis.csv"), csv.as_bytes())?;
+
+    Ok(analysis)
 }
 
 #[cfg(test)]
@@ -4157,6 +4588,8 @@ mod tests {
                         test_mcc: 0.62,
                         test_ordinary_rmse: 0.31,
                         test_balanced_rmse: 0.33,
+                        test_log_loss: 0.35,
+                        test_brier_score: 0.12,
                         single_class: false,
                         train_saturation_share: 0.05,
                     },
@@ -4185,7 +4618,7 @@ mod tests {
         let cls_lines: Vec<&str> = cls_csv.lines().collect();
         assert_eq!(cls_lines.len(), 3);
         let cls_cols = cls_lines[0].split(',').count();
-        assert_eq!(cls_cols, 30);
+        assert_eq!(cls_cols, 32);
         assert_eq!(cls_lines[1].split(',').count(), cls_cols);
         assert_eq!(cls_lines[2].split(',').count(), cls_cols);
 
@@ -4366,6 +4799,7 @@ mod tests {
                 per_gen_finite,
                 Some(rows.len()),
                 Some(rows.len()),
+                false,
             );
             assert!(!report.valid);
             assert!(report

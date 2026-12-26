@@ -43,7 +43,7 @@ For standalone runs, open `index.csv` in the method or variant folder. It lists 
 
 | File | Contents |
 | --- | --- |
-| `result.json` | Train and test metrics, validation, model size, timings, environment, seeds and hashes |
+| `result.json` | Train and test metrics (including binary `log_loss` and `brier_score`), early-stopping metadata (`early_stopped`, `stop_reason`, `best_generation`, `validation_fitness`), model size, timings, environment, seeds, `dataset_sha256`, and hashes |
 | `split.json` | Train and test row indices, split seed, sample count and SHA-256 split hash |
 | `predictions.csv` | Test rows with sample IDs, targets and predictions |
 | `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation |
@@ -60,7 +60,7 @@ Open `result.json` and read `metrics.train.confusion` for the training set or `m
 | 0 | `tn` (true negatives) | `fp` (false positives) |
 | 1 | `fn_` (false negatives) | `tp` (true positives) |
 
-The positive class is 1. A raw score above zero predicts 1. A score of zero predicts 0. Check `minority_encoding` for the original label mapping when you enable minority encoding. The training counts cover the original training rows before oversampling.
+The positive class is 1. A raw score above zero predicts 1. A score of zero predicts 0. `metrics.train` and `metrics.test` also include proper scoring rules (`log_loss` and `brier_score`) evaluated at the configured `sigma`. Check `minority_encoding` for the original label mapping when you enable minority encoding. The training counts cover the original training rows before oversampling.
 
 ## Generation history
 
@@ -101,13 +101,19 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 - Set `save_result_json`, `save_predictions`, `save_per_gen` or `save_model` individually. Model export requires reconstruction. `validate_reloaded_model` compares predictions after reload.
 - `per_gen_stride` defaults to 1. A stride of 10 keeps generation 0, every tenth generation and the final generation.
 - `per_gen_precision` defaults to 6 significant digits. `predictions_precision` defaults to `null` for full precision. Both accept integers from 1 to 17.
+- Set `compact_json` to `false` to pretty-print `model.json` and large JSON files. The default is `true`.
 - Set `write_summary_csv` to `false` to omit the CSV index. The default is `true`.
 - If you omit `numbered_runs` or set it to `false`, the runner keeps the original layout. It writes to `runs/<dataset>/<run_id>/` or `runs/<run_id>/` with `shard_by_dataset: false`. Campaign files stay at the output root. Use the original settings to resume these campaigns.
 - Numbered runs ignore `shard_by_dataset`. A run with all per-run files disabled creates no run folder.
 
 ## Sweep files
 
-Each [sweep](sweeps.md) saves its settings in `campaign_config.json` and run memberships in `experiment_run_map.json`. The summary CSV has one row per run unless you disable `write_summary_csv`. See `manifest.json` for run status and `attempts.jsonl` for retry history.
+Each [sweep](sweeps.md) saves its settings in `campaign_config.json` and run memberships in `experiment_run_map.json`. The summary `results.csv` has one row per run unless you disable `write_summary_csv`: 21 columns for regression or 32 columns for binary classification (including `test_log_loss` and `test_brier_score`), plus `artifact_dir` when `numbered_runs` is enabled. See `manifest.json` for run status and `attempts.jsonl` for retry history.
+
+Running `slim_campaign analyze <campaign_dir>` (or calling `summarize_campaign` in Rust) writes two statistical files:
+
+- `analysis.json` (`CampaignAnalysis`): per-group `SampleSummary` distributions (`n`, `min`, `median`, `max`, `mean`, `std_sample`, `iqr`, `ci95_low`, `ci95_high`) and pairwise comparisons on the primary metric (`test_rmse` for regression, `test_balanced_accuracy` for binary classification).
+- `analysis.csv`: 12 columns (`group_a`, `group_b`, `metric`, `higher_is_better`, `n_pairs`, `n_nonzero`, `w_stat`, `p_value`, `p_adjusted`, `rank_biserial`, `median_diff`, `significant_05`).
 
 Both run types cache shared split indices in `splits/` (unless you set `splits_dir`) and write `split.json` inside each run folder whenever per-run files are enabled.
 

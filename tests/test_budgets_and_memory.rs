@@ -1,11 +1,18 @@
 //! Hand-traced counter, early-stop, determinism, and memory-breakdown tests.
 
+use slim_gsgp::algorithms::EarlyStoppingConfig;
 use slim_gsgp::fitness::rmse;
-use slim_gsgp::gp::{gp, gp_with_observer_and_stats, gp_with_stats, GpConfig};
+use slim_gsgp::gp::{
+    gp, gp_with_observer_and_stats, gp_with_stats, gp_with_validation_and_observer_and_stats,
+    GpConfig,
+};
 use slim_gsgp::gsgp::{
     gsgp, gsgp_with_observer_and_stats, gsgp_with_stats, GsgpConfig, GsgpMutator,
 };
-use slim_gsgp::slim::{slim, slim_with_observer_and_stats, slim_with_stats, SlimConfig};
+use slim_gsgp::slim::{
+    slim, slim_with_observer_and_stats, slim_with_stats,
+    slim_with_validation_and_observer_and_stats, SlimConfig,
+};
 use slim_gsgp::{
     estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, FunctionOp, GenerationStats,
     InitializerKind, Matrix, RunStats, SlimVersion,
@@ -828,4 +835,84 @@ fn test_memory_estimators_invariants() {
         4,
     );
     assert!(slim_eager_with_test.total_estimated_bytes > slim_eager_n0.total_estimated_bytes);
+}
+
+#[test]
+fn test_early_stopping_run_stats_and_observer_parity() {
+    let (x_train, y_train) = linear_dataset(24, 2);
+    let (x_val, y_val) = linear_dataset(6, 2);
+    let (x_test, y_test) = linear_dataset(6, 2);
+
+    let gp_cfg = GpConfig {
+        pop_size: 16,
+        n_iter: 12,
+        init_depth: 3,
+        max_depth: Some(6),
+        early_stopping: EarlyStoppingConfig {
+            validation_fraction: Some(0.25),
+            patience: Some(3),
+            min_delta: 0.0,
+            target_fitness: None,
+        },
+        seed: 51,
+        n_jobs: 1,
+        ..GpConfig::default()
+    };
+    let mut gp_last_gen = 0;
+    let (gp_elite, gp_stats) = gp_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        None,
+        Some(&x_test),
+        Some(&y_test),
+        &gp_cfg,
+        |snap, g| {
+            gp_last_gen = snap.generation;
+            assert_eq!(g.generation, snap.generation);
+            assert_eq!(g.unique_graph_nodes, snap.elite.node_count);
+            ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(gp_stats.generations.len(), gp_last_gen + 1);
+    assert!(gp_stats.best_validation_fitness.is_some());
+    assert!(gp_stats.best_generation <= gp_last_gen);
+    assert!(gp_elite.test_fitness.is_some());
+
+    let slim_cfg = SlimConfig {
+        pop_size: 16,
+        n_iter: 12,
+        init_depth: 3,
+        max_depth: Some(12),
+        early_stopping: EarlyStoppingConfig {
+            patience: Some(3),
+            min_delta: 0.0,
+            target_fitness: None,
+            validation_fraction: None,
+        },
+        seed: 51,
+        n_jobs: 1,
+        ..SlimConfig::default()
+    };
+    let mut slim_last_gen = 0;
+    let (slim_elite, slim_stats) = slim_with_validation_and_observer_and_stats(
+        &x_train,
+        &y_train,
+        Some((&x_val, &y_val)),
+        Some(&x_test),
+        Some(&y_test),
+        &slim_cfg,
+        true,
+        |snap, g| {
+            slim_last_gen = snap.generation;
+            assert_eq!(g.generation, snap.generation);
+            assert_eq!(g.expanded_nodes, snap.elite.nodes_count);
+            ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert_eq!(slim_stats.generations.len(), slim_last_gen + 1);
+    assert!(slim_stats.best_validation_fitness.is_some());
+    assert!(slim_stats.best_generation <= slim_last_gen);
+    assert!(slim_elite.test_fitness.is_some());
 }

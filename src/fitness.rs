@@ -462,7 +462,46 @@ fn r2_scaled_fallback(y_true: &[f64], y_pred: &[f64], mean: f64) -> f64 {
     1.0 - (sr * sr) * (sum_res / sum_tot)
 }
 
+#[cold]
+fn scaled_mse_fallback(y_true: &[f64], y_pred: &[f64]) -> f64 {
+    let mut has_inf = false;
+    for (&yt, &yp) in y_true.iter().zip(y_pred.iter()) {
+        if yt.is_nan() || yp.is_nan() || (yt - yp).is_nan() {
+            return f64::NAN;
+        }
+        if !yt.is_finite() || !yp.is_finite() {
+            has_inf = true;
+        }
+    }
+    if has_inf {
+        return f64::INFINITY;
+    }
+
+    // All inputs are finite; halving guarantees finite differences even near +/-f64::MAX.
+    let mut max_half = 0.0_f64;
+    for (&yt, &yp) in y_true.iter().zip(y_pred.iter()) {
+        let half_d = (yt * 0.5 - yp * 0.5).abs();
+        if half_d > max_half {
+            max_half = half_d;
+        }
+    }
+    if max_half == 0.0 {
+        return 0.0;
+    }
+
+    let mut scaled_sum_sq = 0.0_f64;
+    for (&yt, &yp) in y_true.iter().zip(y_pred.iter()) {
+        let r = (yt * 0.5 - yp * 0.5) / max_half;
+        scaled_sum_sq += r * r;
+    }
+    let mean_sq_ratio = scaled_sum_sq / (y_true.len() as f64);
+    ((mean_sq_ratio * max_half) * 4.0) * max_half
+}
+
 /// Mean Squared Error (MSE), returning `NaN` on empty slices.
+///
+/// Uses overflow-safe rescaling when `sum_sq` overflows `f64::MAX` while true MSE remains
+/// finite in `f64`, returning `+inf` only when true MSE genuinely exceeds `f64::MAX`.
 ///
 /// # Panics
 ///
@@ -473,7 +512,12 @@ pub fn mse(y_true: &[f64], y_pred: &[f64]) -> f64 {
     if y_true.is_empty() {
         return f64::NAN;
     }
-    sum_sq_diff(y_true, y_pred) / (y_true.len() as f64)
+    let sum_sq = sum_sq_diff(y_true, y_pred);
+    if sum_sq.is_finite() {
+        sum_sq / (y_true.len() as f64)
+    } else {
+        scaled_mse_fallback(y_true, y_pred)
+    }
 }
 
 /// Root Mean Squared Error (RMSE), returning `NaN` on empty slices.
@@ -1002,7 +1046,14 @@ impl TiledFitnessAcc {
             return Some(f64::NAN);
         }
         match self.state {
-            TiledAccState::Mse { acc, tail } => Some(reduce4(acc, tail) / (n as f64)),
+            TiledAccState::Mse { acc, tail } => {
+                let sum_sq = reduce4(acc, tail);
+                if sum_sq.is_finite() {
+                    Some(sum_sq / (n as f64))
+                } else {
+                    None
+                }
+            }
             TiledAccState::Rmse { acc, tail } => {
                 let sum_sq = reduce4(acc, tail);
                 if sum_sq.is_finite() {
@@ -1075,6 +1126,31 @@ mod tests {
         assert!(rmse(&[f64::INFINITY, 0.0], &[f64::INFINITY, 0.0]).is_nan());
         assert!(rmse(&[0.0, 1.0], &[f64::NAN, 1.0]).is_nan());
         assert_eq!(rmse(&[f64::INFINITY, 0.0], &[0.0, 0.0]), f64::INFINITY);
+    }
+
+    #[test]
+    fn mse_and_tiled_acc_are_overflow_safe_and_preserve_non_finite_semantics() {
+        // sum_sq = 1e308 + 1e308 = +Inf, while true MSE = 1e308 <= f64::MAX.
+        let yt = [0.0, 0.0];
+        let yp = [1e154, 1e154];
+        let val = mse(&yt, &yp);
+        assert!(val.is_finite(), "expected finite MSE, got {val}");
+        assert!((val - 1e308).abs() <= 1e294);
+
+        // TiledFitnessAcc::finish returns None on overflow, routing into fallback cleanly.
+        let mse_metric = FitnessMetric::from(FitnessKind::Mse);
+        let prepared = PreparedMetric::prepare(&mse_metric, &yt);
+        let mut acc = TiledFitnessAcc::new(&prepared);
+        acc.push_tile(&yt, &yp);
+        assert!(acc.finish(yt.len()).is_none());
+        assert_eq!(prepared.evaluate(&yt, &yp).to_bits(), val.to_bits());
+
+        // Opposite-sign extreme finite inputs whose true MSE genuinely exceeds f64::MAX -> +Inf.
+        assert_eq!(mse(&[1e308, -1e308], &[-1e308, 1e308]), f64::INFINITY);
+        // Same inputs equal -> exact 0.0 even when raw sum_sq hits fallback? Wait: check non-finite cases too.
+        assert!(mse(&[f64::INFINITY, 0.0], &[f64::INFINITY, 0.0]).is_nan());
+        assert!(mse(&[0.0, 1.0], &[f64::NAN, 1.0]).is_nan());
+        assert_eq!(mse(&[f64::INFINITY, 0.0], &[0.0, 0.0]), f64::INFINITY);
     }
 
     #[test]

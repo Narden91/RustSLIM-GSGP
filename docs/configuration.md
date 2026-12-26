@@ -37,8 +37,21 @@ Set `algorithm.type` to `slim`, `gsgp` or `gp`. Put method settings inside `algo
 - SLIM defaults to `version` of `SLIM+SIG2`. Choose `+` or `*` with `SIG2`, `SIG1` or `ABS`. Inflation probability `p_inflate` defaults to 0.2 and `copy_parent` to true.
 - SLIM `max_depth` defaults to 15. Use `null` for no limit. A finite limit must reach `init_depth + 6` unless `allow_shallow_max_depth` is true. Then it must reach `init_depth`.
 - SLIM and GSGP share mutation step bounds `ms_lower` and `ms_upper` (0 and 1). Keep `reconstruct` true to export a model.
-- GSGP defaults to crossover probability `p_xo` of 0. Choose `mutator` from `standard_two_trees` (default), `product_two_trees`, `standard_one_tree` or `product_one_tree`.
-- GP defaults to `max_depth` of 17 and `p_xo` of 0.8. With a finite `max_depth`, crossover retries when a child exceeds the limit. If every retry fails, it copies the parents.
+- GSGP defaults to crossover probability `p_xo` of 0 and `clamp_semantics` of `true` (clamping intermediate semantic vectors to `[-1e12, 1e12]` across all DAG evaluators; set `false` for v0.2.0 unclamped behavior). Choose `mutator` from `standard_two_trees` (default), `product_two_trees`, `standard_one_tree` or `product_one_tree`.
+- GP defaults to `max_depth` of 17, `p_xo` of 0.8, `parsimony_coefficient` of 0.0 (linear size penalty added for minimization or subtracted for maximization), and `lexicographic_parsimony` of `false` (breaks tournament ties within `1e-12` by smaller node count). With a finite `max_depth`, crossover retries when a child exceeds the limit. If every retry fails, it copies the parents.
+
+## Early stopping
+
+Set optional fields in `early_stopping` (all disabled by default):
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `validation_fraction` | `null` | Fraction in `(0.0, 0.5]` held out internally from the training rows before SMOTE and feature scaling (stratified for binary classification, uniform for regression). Requires `reconstruct: true` for SLIM and GSGP. |
+| `patience` | `null` | Stop after this many consecutive generations (`>= 1`) without monitored improvement. |
+| `min_delta` | `0.0` | Minimum improvement (`>= 0.0`, finite) required to reset the patience counter. |
+| `target_fitness` | `null` | Finite monitored fitness threshold that stops evolution once reached (checked from generation 0). |
+
+When validation data is active, early stopping monitors validation fitness and restores the best validation elite at termination; otherwise it monitors training fitness.
 
 ## Preprocessing
 
@@ -77,6 +90,12 @@ slim_campaign run --config configs/regression_sweep.json --experiment slim_regre
 
 # Check live progress from manifest.json and attempts.jsonl
 slim_campaign status --out-dir ./results/campaigns/regression_sweep
+
+# Compute descriptive statistics and paired Wilcoxon + Holm-Bonferroni tables
+slim_campaign analyze ./results/campaigns/regression_sweep
+
+# Print CLI version
+slim_campaign --version
 ```
 
 Run `slim_campaign <subcommand> --help` for all flags.

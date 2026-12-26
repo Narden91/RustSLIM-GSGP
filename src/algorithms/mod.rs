@@ -3,8 +3,9 @@
 pub(crate) mod common;
 
 pub use common::{
-    estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, GenerationStats,
-    MemoryBreakdown, RunStats,
+    estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, split_train_validation,
+    validate_early_stopping, EarlyStoppingConfig, GenerationStats, MemoryBreakdown, RunStats,
+    StopReason,
 };
 
 /// Standard Genetic Programming (GP).

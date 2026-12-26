@@ -71,7 +71,10 @@
 //! Version `0.3.0` adds zero-dependency descriptive and paired inferential statistics ([`stats`]),
 //! proper binary scoring rules and Youden thresholding ([`log_loss_scores`], [`brier_score_scores`],
 //! [`optimal_threshold_youden`]), leakage-free validation early stopping ([`EarlyStoppingConfig`]),
-//! and full GP tree explainability ([`explain_gp`], [`explain_gp_on_data`]).
+//! and full GP tree explainability ([`explain_gp`], [`explain_gp_on_data`]). Version `0.4.0` adds
+//! zero-leakage regression target standardization ([`TargetScaler`]), campaign-level GP parsimony
+//! and per-experiment early-stopping overrides, multi-metric `analyze` (`--metric` and secondary
+//! scale-invariant / calibration metrics), and `inspect-config` diagnostic warnings.
 //!
 //! ```rust
 //! use slim_gsgp::{
@@ -157,12 +160,13 @@ pub use algorithms::{
 
 pub use campaign::{
     execute_single_run, run_campaign, run_campaign_filtered, run_from_config_file,
-    run_from_config_str, summarize_campaign, summarize_campaign_to_dir, CampaignAnalysis,
-    CampaignReport, ConfigRunOutput, RunResult, CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
+    run_from_config_str, summarize_campaign, summarize_campaign_metric, summarize_campaign_to_dir,
+    summarize_campaign_to_dir_with_metric, CampaignAnalysis, CampaignReport, ConfigRunOutput,
+    MetricAnalysis, RunResult, CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
 };
 pub use classification::{
     brier_score_scores, evaluate_binary_classification_at_threshold, log_loss_scores,
-    optimal_threshold_youden,
+    optimal_threshold_youden, StandardScaler, TargetScaler,
 };
 pub use experiment::{
     ArtifactIndex, DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary, RunMetricRow,

@@ -27,6 +27,7 @@ use crate::classification::{
     stratified_train_test_split, validate_full_run_metrics, validate_regression_run_metrics,
     BinaryMetrics, ClassificationDiagnostics, MinorityEncoding, RegressionMetrics,
     RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler, StratifiedSplit,
+    TargetScaler,
 };
 use crate::datasets::{load_delimited_str, DelimitedOptions, Delimiter};
 use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
@@ -482,6 +483,9 @@ pub struct RunResult {
     /// Binary target encoding metadata (`Some` for binary classification, `None` for regression).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minority_encoding: Option<MinorityEncoding>,
+    /// Regression target standardization parameters (`Some` when `preprocessing.scale_targets` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scaler: Option<TargetScaler>,
     /// Task-specific training and held-out test metrics.
     pub metrics: TaskMetrics,
     /// Structural complexity, feature counts, and model reload-parity metadata.
@@ -507,6 +511,19 @@ pub struct RunResult {
     pub last_generation: Option<usize>,
 }
 
+/// Grouped descriptive summaries and paired Wilcoxon + Holm-Bonferroni comparisons for one metric.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricAnalysis {
+    /// Metric identifier analyzed (for example, `"test_r2"` or `"test_log_loss"`).
+    pub metric: String,
+    /// Whether larger values of `metric` are better.
+    pub higher_is_better: bool,
+    /// Per-method descriptive summaries ordered deterministically by group name.
+    pub groups: Vec<GroupMetricSummary>,
+    /// Paired Wilcoxon signed-rank comparisons with Holm-Bonferroni adjusted $p$-values.
+    pub pairwise: Vec<PairwiseComparison>,
+}
+
 /// Descriptive group statistics and paired inferential comparisons for a completed campaign.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CampaignAnalysis {
@@ -514,7 +531,7 @@ pub struct CampaignAnalysis {
     pub schema_version: u32,
     /// Supervised learning task evaluated in this campaign.
     pub task: TaskKind,
-    /// Primary test metric analyzed (`"test_rmse"` or `"test_balanced_accuracy"`).
+    /// Primary test metric analyzed (`"test_rmse"` or `"test_balanced_accuracy"` by default).
     pub primary_metric: String,
     /// Whether larger values of `primary_metric` are better.
     pub higher_is_better: bool,
@@ -522,6 +539,11 @@ pub struct CampaignAnalysis {
     pub groups: Vec<GroupMetricSummary>,
     /// Paired Wilcoxon signed-rank comparisons with Holm-Bonferroni adjusted $p$-values.
     pub pairwise: Vec<PairwiseComparison>,
+    /// Additional scale-invariant or calibration metrics automatically summarized alongside
+    /// `primary_metric` (`test_r2` / `test_mae` for regression; `test_roc_auc` / `test_log_loss` /
+    /// `test_brier_score` for binary classification).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_metrics: Vec<MetricAnalysis>,
 }
 
 /// Append-only ledger entry written as one JSON line in `attempts.jsonl`.
@@ -918,7 +940,9 @@ fn push_csv_f64(out: &mut String, value: f64, precision: Option<usize>) {
 // 3. CSV Auto-Detection, DatasetCache, Target Prep, and Split Preparation
 // ---------------------------------------------------------------------------
 
-/// Returns whether the first non-empty row contains a non-numeric field.
+/// Returns whether the first non-empty row looks like a header: either it contains a non-numeric
+/// field, or it is a purely integer column-index header (for example `0,1,2,...,625,627` as in
+/// `bioavailability.txt`, `ld50.txt`, and `ppb.txt`).
 ///
 /// Strips an optional leading UTF-8 BOM (`\u{feff}`) before inspecting the first line.
 ///
@@ -929,6 +953,38 @@ pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
     Ok(table_options(path)?.has_header)
 }
 
+/// Detects plain unsigned-integer column-index headers such as `0,1,2,...,N-1` or `1,2,3,...,N`
+/// (allowing a skipped final target column ID such as `...,625,627` in `ppb.txt`).
+fn is_numeric_index_header<'a, I>(fields: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut ints = Vec::new();
+    for raw in fields {
+        let s = raw.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(v) = s.parse::<u64>() else {
+            return false;
+        };
+        ints.push(v);
+    }
+    if ints.len() < 4 {
+        return false;
+    }
+    let start = ints[0];
+    if start > 1 {
+        return false;
+    }
+    let n_prefix = ints.len() - 1;
+    let prefix_contiguous = ints[..n_prefix]
+        .iter()
+        .enumerate()
+        .all(|(idx, &v)| v == start + idx as u64);
+    prefix_contiguous && ints[n_prefix] > ints[n_prefix - 1]
+}
+
 fn table_options_for_first_line(path: &Path, slice: &str) -> Option<DelimitedOptions> {
     let trimmed = slice.trim();
     if trimmed.is_empty() {
@@ -936,15 +992,19 @@ fn table_options_for_first_line(path: &Path, slice: &str) -> Option<DelimitedOpt
     }
     let non_numeric = |field: &str| !field.trim().parse::<f64>().is_ok_and(f64::is_finite);
     if !trimmed.contains(',') {
+        let has_header = trimmed.split_whitespace().any(non_numeric)
+            || is_numeric_index_header(trimmed.split_whitespace());
         return Some(DelimitedOptions {
             delimiter: Delimiter::Whitespace,
-            has_header: trimmed.split_whitespace().any(non_numeric),
+            has_header,
             drop_first_col: false,
         });
     }
+    let has_header =
+        trimmed.split(',').any(non_numeric) || is_numeric_index_header(trimmed.split(','));
     Some(DelimitedOptions {
         delimiter: Delimiter::Comma,
-        has_header: trimmed.split(',').any(non_numeric),
+        has_header,
         drop_first_col: path.ends_with("bike_sharing_day.txt") && trimmed.starts_with("dteday,"),
     })
 }
@@ -1449,6 +1509,7 @@ struct PerGenCapture {
     n_iter: usize,
     task: TaskKind,
     sigma: Option<f64>,
+    target_scaler: Option<TargetScaler>,
     save_per_gen: bool,
     stride: usize,
     capture_last_test_scores: bool,
@@ -1472,6 +1533,7 @@ impl PerGenCapture {
         n_iter: usize,
         task: TaskKind,
         sigma: Option<f64>,
+        target_scaler: Option<TargetScaler>,
         save_per_gen: bool,
         stride: usize,
         capture_last_test_scores: bool,
@@ -1487,6 +1549,7 @@ impl PerGenCapture {
             n_iter,
             task,
             sigma,
+            target_scaler,
             save_per_gen,
             stride: stride.max(1),
             capture_last_test_scores,
@@ -1505,7 +1568,14 @@ impl PerGenCapture {
                         balanced_sigmoid_rmse(y_test, preds, s),
                     )
                 }
-                TaskKind::Regression => (rmse(y_test, preds), r2_score(y_test, preds)),
+                TaskKind::Regression => {
+                    if let Some(ts) = self.target_scaler {
+                        let unscaled = ts.inverse_transform_allow_nonfinite(preds);
+                        (rmse(y_test, &unscaled), r2_score(y_test, &unscaled))
+                    } else {
+                        (rmse(y_test, preds), r2_score(y_test, preds))
+                    }
+                }
             },
             _ => (f64::NAN, f64::NAN),
         };
@@ -1909,7 +1979,7 @@ fn execute_single_run_inner(
         None
     };
 
-    let (x_train_proc, x_subtrain_proc, y_subtrain, val_proc_pair, x_test_proc) =
+    let (x_train_proc, x_subtrain_proc, y_subtrain_raw, val_proc_raw, x_test_proc) =
         if let Some(((x_sub_raw, y_sub), (x_val_raw, y_val))) = pre_val_split {
             if effective_config.preprocessing.scale_features {
                 let scaler = StandardScaler::fit(&x_sub_raw)?;
@@ -1944,6 +2014,22 @@ fn execute_single_run_inner(
             )
         };
 
+    // Fit optional TargetScaler strictly on sub-training (or training) targets — never validation or test.
+    let (target_scaler, y_subtrain, val_proc_pair) =
+        if effective_config.task == TaskKind::Regression
+            && effective_config.preprocessing.scale_targets
+        {
+            let ts = TargetScaler::fit(&y_subtrain_raw)?;
+            let y_sub_scaled = ts.transform(&y_subtrain_raw)?;
+            let val_scaled = match val_proc_raw {
+                Some((xv, yv)) => Some((xv, ts.transform(&yv)?)),
+                None => None,
+            };
+            (Some(ts), y_sub_scaled, val_scaled)
+        } else {
+            (None, y_subtrain_raw, val_proc_raw)
+        };
+
     let smote_resampled = match effective_config.preprocessing.imbalance_treatment {
         ImbalanceTreatment::None => None,
         ImbalanceTreatment::Smote => Some(fit_resample_smote(
@@ -1973,6 +2059,7 @@ fn execute_single_run_inner(
         effective_config.n_iter,
         effective_config.task,
         effective_sigma,
+        target_scaler,
         resolved_output.save_per_gen,
         resolved_output.per_gen_stride,
         !effective_reconstruct,
@@ -2086,7 +2173,7 @@ fn execute_single_run_inner(
     // Stage 4: Final predictions and task-polymorphic metric evaluation (allowing non-finite
     // predictions so run validation always executes and marks INVALID_METRICS cleanly).
     let t_pred = Instant::now();
-    let extracted = extract_elite_predictions(
+    let mut extracted = extract_elite_predictions(
         &elite,
         effective_reconstruct,
         &x_train_proc,
@@ -2094,6 +2181,10 @@ fn execute_single_run_inner(
         y_train_raw.len(),
         capture.last_test_scores,
     )?;
+    if let Some(ts) = target_scaler {
+        extracted.train_scores = ts.inverse_transform_allow_nonfinite(&extracted.train_scores);
+        extracted.test_scores = ts.inverse_transform_allow_nonfinite(&extracted.test_scores);
+    }
 
     let (task_metrics, binary_test_preds) = match effective_config.task {
         TaskKind::Regression => {
@@ -2216,6 +2307,10 @@ fn execute_single_run_inner(
         &x_test_proc,
         do_validate_reload,
     )?;
+    let reloaded_scores = match (reloaded_scores, target_scaler) {
+        (Some(rs), Some(ts)) => Some(ts.inverse_transform_allow_nonfinite(&rs)),
+        (other, _) => other,
+    };
     let reloaded_match = reloaded_scores
         .as_deref()
         .map(|rs| scores_bit_exact(&extracted.test_scores, rs));
@@ -2320,6 +2415,7 @@ fn execute_single_run_inner(
         status,
         validation,
         minority_encoding,
+        target_scaler,
         metrics: task_metrics,
         model_summary: ModelSummary {
             nodes_count: extracted.nodes_count,
@@ -4164,44 +4260,100 @@ fn method_group_label(key: &RunKey) -> String {
     }
 }
 
-/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons for a
-/// completed campaign directory and writes `analysis.json` and `analysis.csv` inside
-/// `campaign_dir`.
-///
-/// # Errors
-///
-/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` or output
-/// files cannot be read or written, or [`SlimError::InvalidInput`] if statistical calculations
-/// fail.
-pub fn summarize_campaign(campaign_dir: &Path) -> Result<CampaignAnalysis> {
-    summarize_campaign_to_dir(campaign_dir, campaign_dir)
+fn resolve_campaign_metric(task: TaskKind, metric: Option<&str>) -> Result<(&'static str, bool)> {
+    match task {
+        TaskKind::Regression => match metric.unwrap_or("test_rmse") {
+            "test_rmse" => Ok(("test_rmse", false)),
+            "test_mae" => Ok(("test_mae", false)),
+            "test_r2" => Ok(("test_r2", true)),
+            "train_rmse" => Ok(("train_rmse", false)),
+            other => Err(SlimError::InvalidInput(format!(
+                "unknown regression metric '{other}'; expected one of: test_rmse, test_mae, test_r2, train_rmse"
+            ))),
+        },
+        TaskKind::BinaryClassification => match metric.unwrap_or("test_balanced_accuracy") {
+            "test_balanced_accuracy" => Ok(("test_balanced_accuracy", true)),
+            "test_roc_auc" => Ok(("test_roc_auc", true)),
+            "test_average_precision" => Ok(("test_average_precision", true)),
+            "test_f1" => Ok(("test_f1", true)),
+            "test_mcc" => Ok(("test_mcc", true)),
+            "test_accuracy" => Ok(("test_accuracy", true)),
+            "test_log_loss" => Ok(("test_log_loss", false)),
+            "test_brier_score" => Ok(("test_brier_score", false)),
+            "test_ordinary_rmse" => Ok(("test_ordinary_rmse", false)),
+            "test_balanced_rmse" => Ok(("test_balanced_rmse", false)),
+            "train_balanced_accuracy" => Ok(("train_balanced_accuracy", true)),
+            "train_saturation_share" => Ok(("train_saturation_share", false)),
+            other => Err(SlimError::InvalidInput(format!(
+                "unknown binary_classification metric '{other}'; expected one of: test_balanced_accuracy, test_roc_auc, test_average_precision, test_f1, test_mcc, test_accuracy, test_log_loss, test_brier_score, test_ordinary_rmse, test_balanced_rmse, train_balanced_accuracy, train_saturation_share"
+            ))),
+        },
+    }
 }
 
-/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons from
-/// `campaign_dir` and writes `analysis.json` and `analysis.csv` into `out_dir`.
-///
-/// Works on all [`OutputProfile`](crate::run_config::OutputProfile)s (`Minimal`, `Standard`,
-/// `Full`) by reading `manifest.json` (with `attempts.jsonl` overlay if present), filtering to
-/// [`AttemptStatus::Completed`] rows with finite primary metrics, and pairing methods by
-/// `(dataset, split_seed)` sorted deterministically by `(model_seed, run_id)`.
-///
-/// # Errors
-///
-/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` or output
-/// files cannot be read or written, or [`SlimError::InvalidInput`] if statistical calculations
-/// fail.
-pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<CampaignAnalysis> {
-    let manifest_path = campaign_dir.join("manifest.json");
-    let attempts_path = campaign_dir.join("attempts.jsonl");
-    let mut manifest: CampaignManifest = load_json(&manifest_path)?;
-    let attempts = load_attempts_ledger(&attempts_path)?;
-    overlay_attempts_onto_manifest(&mut manifest, &attempts, true);
-
-    let (primary_metric, higher_is_better) = match manifest.task {
-        TaskKind::Regression => ("test_rmse".to_string(), false),
-        TaskKind::BinaryClassification => ("test_balanced_accuracy".to_string(), true),
+fn extract_manifest_metric(
+    task: TaskKind,
+    summary: &SummaryMetricsRow,
+    metric: &str,
+) -> Option<f64> {
+    let val = match (task, &summary.metrics) {
+        (
+            TaskKind::Regression,
+            SummaryTaskMetrics::Regression {
+                train_rmse,
+                test_rmse,
+                test_mae,
+                test_r2,
+            },
+        ) => match metric {
+            "train_rmse" => *train_rmse,
+            "test_rmse" => *test_rmse,
+            "test_mae" => *test_mae,
+            "test_r2" => *test_r2,
+            _ => return None,
+        },
+        (
+            TaskKind::BinaryClassification,
+            SummaryTaskMetrics::BinaryClassification {
+                train_balanced_accuracy,
+                test_balanced_accuracy,
+                test_accuracy,
+                test_roc_auc,
+                test_average_precision,
+                test_f1,
+                test_mcc,
+                test_ordinary_rmse,
+                test_balanced_rmse,
+                test_log_loss,
+                test_brier_score,
+                train_saturation_share,
+                ..
+            },
+        ) => match metric {
+            "train_balanced_accuracy" => *train_balanced_accuracy,
+            "test_balanced_accuracy" => *test_balanced_accuracy,
+            "test_accuracy" => *test_accuracy,
+            "test_roc_auc" => *test_roc_auc,
+            "test_average_precision" => *test_average_precision,
+            "test_f1" => *test_f1,
+            "test_mcc" => *test_mcc,
+            "test_ordinary_rmse" => *test_ordinary_rmse,
+            "test_balanced_rmse" => *test_balanced_rmse,
+            "test_log_loss" => *test_log_loss,
+            "test_brier_score" => *test_brier_score,
+            "train_saturation_share" => *train_saturation_share,
+            _ => return None,
+        },
+        _ => return None,
     };
+    val.is_finite().then_some(val)
+}
 
+fn compute_metric_analysis(
+    manifest: &CampaignManifest,
+    metric: &str,
+    higher_is_better: bool,
+) -> Result<MetricAnalysis> {
     type ReplicateEntry = (u64, String, f64);
     let mut group_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut by_group_split: BTreeMap<String, BTreeMap<(String, u64), Vec<ReplicateEntry>>> =
@@ -4211,26 +4363,11 @@ pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<
         if row.status != AttemptStatus::Completed {
             continue;
         }
-        let metric_val = match (manifest.task, row.summary.as_ref()) {
-            (
-                TaskKind::Regression,
-                Some(SummaryMetricsRow {
-                    metrics: SummaryTaskMetrics::Regression { test_rmse, .. },
-                    ..
-                }),
-            ) if test_rmse.is_finite() => *test_rmse,
-            (
-                TaskKind::BinaryClassification,
-                Some(SummaryMetricsRow {
-                    metrics:
-                        SummaryTaskMetrics::BinaryClassification {
-                            test_balanced_accuracy,
-                            ..
-                        },
-                    ..
-                }),
-            ) if test_balanced_accuracy.is_finite() => *test_balanced_accuracy,
-            _ => continue,
+        let Some(summary) = row.summary.as_ref() else {
+            continue;
+        };
+        let Some(metric_val) = extract_manifest_metric(manifest.task, summary, metric) else {
+            continue;
         };
         let group = method_group_label(&row.key);
         group_values
@@ -4255,7 +4392,7 @@ pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<
     for (group, values) in group_values {
         groups.push(GroupMetricSummary {
             group,
-            metric: primary_metric.clone(),
+            metric: metric.to_string(),
             summary: summarize_sample(&values)?,
         });
     }
@@ -4297,7 +4434,7 @@ pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<
         pairwise.push(PairwiseComparison {
             group_a,
             group_b,
-            metric: primary_metric.clone(),
+            metric: metric.to_string(),
             n_pairs: wilcoxon.n_pairs,
             higher_is_better,
             wilcoxon,
@@ -4306,13 +4443,110 @@ pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<
         });
     }
 
-    let analysis = CampaignAnalysis {
-        schema_version: CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
-        task: manifest.task,
-        primary_metric,
+    Ok(MetricAnalysis {
+        metric: metric.to_string(),
         higher_is_better,
         groups,
         pairwise,
+    })
+}
+
+/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons for a
+/// completed campaign directory and writes `analysis.json` and `analysis.csv` inside
+/// `campaign_dir`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` or output
+/// files cannot be read or written, or [`SlimError::InvalidInput`] if statistical calculations
+/// fail.
+pub fn summarize_campaign(campaign_dir: &Path) -> Result<CampaignAnalysis> {
+    summarize_campaign_to_dir_with_metric(campaign_dir, campaign_dir, None)
+}
+
+/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons for a
+/// selected `metric` (or the task default when `metric` is `None`) and writes `analysis.json` and
+/// `analysis.csv` inside `campaign_dir`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `metric` is unsupported for the campaign's task or
+/// statistical calculations fail, or [`SlimError::Io`] / [`SlimError::Serialization`] on I/O errors.
+pub fn summarize_campaign_metric(
+    campaign_dir: &Path,
+    metric: Option<&str>,
+) -> Result<CampaignAnalysis> {
+    summarize_campaign_to_dir_with_metric(campaign_dir, campaign_dir, metric)
+}
+
+/// Computes descriptive group summaries and paired Wilcoxon + Holm-Bonferroni comparisons from
+/// `campaign_dir` and writes `analysis.json` and `analysis.csv` into `out_dir`.
+///
+/// Works on all [`OutputProfile`](crate::run_config::OutputProfile)s (`Minimal`, `Standard`,
+/// `Full`) by reading `manifest.json` (with `attempts.jsonl` overlay if present), filtering to
+/// [`AttemptStatus::Completed`] rows with finite primary metrics, and pairing methods by
+/// `(dataset, split_seed)` sorted deterministically by `(model_seed, run_id)`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::Io`] or [`SlimError::Serialization`] if `manifest.json` or output
+/// files cannot be read or written, or [`SlimError::InvalidInput`] if statistical calculations
+/// fail.
+pub fn summarize_campaign_to_dir(campaign_dir: &Path, out_dir: &Path) -> Result<CampaignAnalysis> {
+    summarize_campaign_to_dir_with_metric(campaign_dir, out_dir, None)
+}
+
+/// Like [`summarize_campaign_to_dir`], allowing an explicit primary `metric` selection (for
+/// example, `"test_r2"` for scale-invariant regression comparisons or `"test_log_loss"` for
+/// binary calibration) while populating `secondary_metrics` with the remaining standard test metrics.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `metric` is unsupported for the campaign's task or
+/// statistical calculations fail, or [`SlimError::Io`] / [`SlimError::Serialization`] on I/O errors.
+pub fn summarize_campaign_to_dir_with_metric(
+    campaign_dir: &Path,
+    out_dir: &Path,
+    metric: Option<&str>,
+) -> Result<CampaignAnalysis> {
+    let manifest_path = campaign_dir.join("manifest.json");
+    let attempts_path = campaign_dir.join("attempts.jsonl");
+    let mut manifest: CampaignManifest = load_json(&manifest_path)?;
+    let attempts = load_attempts_ledger(&attempts_path)?;
+    overlay_attempts_onto_manifest(&mut manifest, &attempts, true);
+
+    let (primary_metric, higher_is_better) = resolve_campaign_metric(manifest.task, metric)?;
+    let primary = compute_metric_analysis(&manifest, primary_metric, higher_is_better)?;
+
+    let secondary_candidates: &[&str] = match manifest.task {
+        TaskKind::Regression => &["test_rmse", "test_r2", "test_mae"],
+        TaskKind::BinaryClassification => &[
+            "test_balanced_accuracy",
+            "test_roc_auc",
+            "test_log_loss",
+            "test_brier_score",
+        ],
+    };
+    let mut secondary_metrics = Vec::new();
+    for &sec_name in secondary_candidates {
+        if sec_name == primary_metric {
+            continue;
+        }
+        let (sec_key, sec_higher) = resolve_campaign_metric(manifest.task, Some(sec_name))?;
+        let sec_analysis = compute_metric_analysis(&manifest, sec_key, sec_higher)?;
+        if !sec_analysis.groups.is_empty() {
+            secondary_metrics.push(sec_analysis);
+        }
+    }
+
+    let analysis = CampaignAnalysis {
+        schema_version: CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
+        task: manifest.task,
+        primary_metric: primary.metric,
+        higher_is_better: primary.higher_is_better,
+        groups: primary.groups,
+        pairwise: primary.pairwise,
+        secondary_metrics,
     };
 
     fs::create_dir_all(out_dir)?;
@@ -4406,16 +4640,32 @@ mod tests {
     #[test]
     fn example_tables_match_embedded_benchmarks() {
         use crate::datasets::{load_benchmark, BenchmarkDataset::*};
-        for (name, benchmark) in [
-            ("istanbul", Istanbul),
-            ("resid_build_sale_price", ResidBuildSalePrice),
-            ("bike_sharing_day", BikeSharing),
-            ("concrete_strength", ConcreteStrength),
+        for (rel_path, benchmark) in [
+            ("data/regression/istanbul.txt", Istanbul),
+            (
+                "data/regression/resid_build_sale_price.txt",
+                ResidBuildSalePrice,
+            ),
+            ("data/regression/airfoil.txt", Airfoil),
+            ("data/regression/bike_sharing_day.txt", BikeSharing),
+            ("data/regression/boston.txt", Boston),
+            ("data/classification/breast_cancer.txt", BreastCancer),
+            ("data/regression/concrete_slump.txt", ConcreteSlump),
+            ("data/regression/concrete_strength.txt", ConcreteStrength),
+            ("data/regression/diabetes.txt", Diabetes),
+            ("data/regression/efficiency_heating.txt", EfficiencyHeating),
+            ("data/regression/efficiency_cooling.txt", EfficiencyCooling),
+            ("data/regression/forest_fires.txt", ForestFires),
+            ("data/regression/parkinson_total_UPDRS.txt", ParkinsonUpdrs),
+            ("data/regression/ld50.txt", Ld50),
+            ("data/regression/ppb.txt", Ppb),
+            ("data/regression/bioavailability.txt", Bioav),
         ] {
-            let path = PathBuf::from(format!("data/regression/{name}.txt"));
+            let path = PathBuf::from(rel_path);
             assert_eq!(
                 load_dataset(&path).unwrap(),
-                load_benchmark(benchmark).unwrap()
+                load_benchmark(benchmark).unwrap(),
+                "file loader mismatch for {rel_path}"
             );
         }
     }
@@ -4426,14 +4676,20 @@ mod tests {
         let with_hdr = dir.join("hdr.csv");
         let no_hdr = dir.join("no_hdr.csv");
         let bom_no_hdr = dir.join("bom_no_hdr.csv");
+        let num_idx_hdr = dir.join("num_idx_hdr.csv");
+        let float_seq_data = dir.join("float_seq_data.csv");
 
         fs::write(&with_hdr, "\u{feff}x0,x1,y\n1.0,2.0,0\n3.0,4.0,1\n").unwrap();
         fs::write(&no_hdr, "\n  1.0, 2.0, 0\n3.0, 4.0, 1\n").unwrap();
         fs::write(&bom_no_hdr, "\u{feff}1.0,2.0,0\n3.0,4.0,1\n").unwrap();
+        fs::write(&num_idx_hdr, "0,1,2,4\n10.5,20.5,30.5,40.5\n").unwrap();
+        fs::write(&float_seq_data, "0.0,1.0,2.0,3.0\n4.0,5.0,6.0,7.0\n").unwrap();
 
         assert!(detect_csv_has_header(&with_hdr).unwrap());
         assert!(!detect_csv_has_header(&no_hdr).unwrap());
         assert!(!detect_csv_has_header(&bom_no_hdr).unwrap());
+        assert!(detect_csv_has_header(&num_idx_hdr).unwrap());
+        assert!(!detect_csv_has_header(&float_seq_data).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4735,6 +4991,7 @@ mod tests {
             n_iter_override: None,
             reconstruct_override: None,
             preprocessing_override: None,
+            early_stopping_override: None,
         }
     }
 
@@ -4991,6 +5248,7 @@ mod tests {
             split_strategy: None,
             preprocessing: PreprocessingConfig {
                 scale_features: false,
+                scale_targets: false,
                 encode_minority_as_one: true,
                 imbalance_treatment: ImbalanceTreatment::None,
                 smote_k_neighbors: 5,
@@ -5029,6 +5287,7 @@ mod tests {
                     split_seeds: vec![42],
                     preprocessing_override: Some(PreprocessingConfig {
                         scale_features: false,
+                        scale_targets: false,
                         encode_minority_as_one: false,
                         imbalance_treatment: ImbalanceTreatment::None,
                         smote_k_neighbors: 5,

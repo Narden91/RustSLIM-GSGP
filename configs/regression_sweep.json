@@ -1,9 +1,13 @@
 {
   "campaign_name": "regression_sweep",
-  "description": "Compare SLIM-GSGP, GSGP, and Standard GP on bundled regression datasets",
+  "description": "Compare SLIM-GSGP, GSGP, and Standard GP on bundled regression datasets with zero-leakage scaling, GP parsimony, and validation early stopping",
   "task": "regression",
   "data_dir": "./data/regression",
   "output_dir": "./results",
+  "preprocessing": {
+    "scale_features": true,
+    "scale_targets": true
+  },
   "execution": {
     "mode": "multiprocess",
     "workers": 4,
@@ -12,7 +16,15 @@
   "defaults": {
     "pop_size": 100,
     "n_iter": 300,
-    "tournament_size": 2
+    "tournament_size": 2,
+    "default_p_inflate": 0.5,
+    "default_slim_max_depth": 25,
+    "gp_lexicographic_parsimony": true,
+    "early_stopping": {
+      "validation_fraction": 0.15,
+      "patience": 40,
+      "min_delta": 0.0001
+    }
   },
   "output": {
     "numbered_runs": true,

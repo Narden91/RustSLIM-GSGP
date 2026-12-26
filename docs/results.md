@@ -43,7 +43,7 @@ For standalone runs, open `index.csv` in the method or variant folder. It lists 
 
 | File | Contents |
 | --- | --- |
-| `result.json` | Train and test metrics (including binary `log_loss` and `brier_score`), early-stopping metadata (`early_stopped`, `stop_reason`, `best_generation`, `validation_fitness`), model size, timings, environment, seeds, `dataset_sha256`, and hashes |
+| `result.json` | Train and test metrics (including binary `log_loss` and `brier_score`), optional `target_scaler`, early-stopping metadata (`early_stopped`, `stop_reason`, `best_generation`, `validation_fitness`), model size, timings, environment, seeds, `dataset_sha256`, and hashes |
 | `split.json` | Train and test row indices, split seed, sample count and SHA-256 split hash |
 | `predictions.csv` | Test rows with sample IDs, targets and predictions |
 | `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation |
@@ -110,10 +110,12 @@ Set `output.profile` in the [configuration](configuration.md). Explicit fields o
 
 Each [sweep](sweeps.md) saves its settings in `campaign_config.json` and run memberships in `experiment_run_map.json`. The summary `results.csv` has one row per run unless you disable `write_summary_csv`: 21 columns for regression or 32 columns for binary classification (including `test_log_loss` and `test_brier_score`), plus `artifact_dir` when `numbered_runs` is enabled. See `manifest.json` for run status and `attempts.jsonl` for retry history.
 
-Running `slim_campaign analyze <campaign_dir>` (or calling `summarize_campaign` in Rust) writes two statistical files:
+Running `slim_campaign analyze <campaign_dir> [--metric <name>]` (or calling `summarize_campaign` / `summarize_campaign_metric` in Rust) writes two statistical files:
 
-- `analysis.json` (`CampaignAnalysis`): per-group `SampleSummary` distributions (`n`, `min`, `median`, `max`, `mean`, `std_sample`, `iqr`, `ci95_low`, `ci95_high`) and pairwise comparisons on the primary metric (`test_rmse` for regression, `test_balanced_accuracy` for binary classification).
-- `analysis.csv`: 12 columns (`group_a`, `group_b`, `metric`, `higher_is_better`, `n_pairs`, `n_nonzero`, `w_stat`, `p_value`, `p_adjusted`, `rank_biserial`, `median_diff`, `significant_05`).
+- `analysis.json` (`CampaignAnalysis`): per-group `SampleSummary` distributions (`n`, `min`, `median`, `max`, `mean`, `std_sample`, `iqr`, `ci95_low`, `ci95_high`), pairwise comparisons on the selected primary metric (`test_rmse` for regression, `test_balanced_accuracy` for binary classification by default), and `secondary_metrics` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification).
+- `analysis.csv`: 12 columns (`group_a`, `group_b`, `metric`, `higher_is_better`, `n_pairs`, `n_nonzero`, `w_stat`, `p_value`, `p_adjusted`, `rank_biserial`, `median_diff`, `significant_05`) for the selected primary metric.
+
+When pooling regression sweeps across datasets with different target scales, use `--metric test_r2` (or inspect `secondary_metrics` in `analysis.json`), paired Wilcoxon metrics (`p_adjusted`, `rank_biserial`), and medians/IQRs rather than raw pooled `test_rmse` means. In binary classification, inspect `train_saturation_share`, `test_log_loss`, and `test_brier_score` alongside `test_balanced_accuracy` to catch overconfident small-dataset models. See [campaign-insights.md](campaign-insights.md) for empirical `v0.3.0` vs. `v0.4.0` benchmarks.
 
 Both run types cache shared split indices in `splits/` (unless you set `splits_dir`) and write `split.json` inside each run folder whenever per-run files are enabled.
 

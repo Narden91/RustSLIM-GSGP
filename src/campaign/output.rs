@@ -540,6 +540,7 @@ mod tests {
                 failures: Vec::new(),
             },
             minority_encoding: None,
+            target_scaler: None,
             metrics,
             model_summary: ModelSummary {
                 nodes_count,

@@ -14,10 +14,10 @@ The default `datasets` feature embeds the benchmark files. Seven repository exam
 slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
 ```
 
-Once version 0.3.0 is available on crates.io, you can install the library without a local checkout.
+Once version 0.4.0 is available on crates.io, you can install the library without a local checkout.
 
 ```sh
-cargo add slim_gsgp@0.3.0
+cargo add slim_gsgp@0.4.0
 ```
 
 The [Rust quick start](../README.md#fit-a-model-in-rust) works with either feature setting. Run it with `cargo run --release` in your application.

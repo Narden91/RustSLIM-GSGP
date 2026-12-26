@@ -14,10 +14,10 @@ Use `campaign_name`, an optional `description`, `task`, `data_dir` and `output_d
 | Block | Fields |
 | --- | --- |
 | `defaults` | `pop_size`, `n_iter`, `elitism`, `n_elites`, `tournament_size`, `test_fraction`, `prob_const`, `tree_functions`, `tree_constants`, `initializer`, `early_stopping` |
-| Method settings in `defaults` | `ms_lower`, `default_ms_upper`, `default_p_inflate`, `default_slim_max_depth`, `default_gp_max_depth`, `gp_p_xo`, `gsgp_p_xo`, `gsgp_mutator`, `copy_parent`, `reconstruct_slim`, `reconstruct_gsgp`, `allow_shallow_max_depth` |
+| Method settings in `defaults` | `ms_lower`, `default_ms_upper`, `default_p_inflate`, `default_slim_max_depth`, `default_gp_max_depth`, `gp_p_xo`, `gp_parsimony_coefficient`, `gp_lexicographic_parsimony`, `gsgp_p_xo`, `gsgp_mutator`, `gsgp_clamp_semantics`, `copy_parent`, `reconstruct_slim`, `reconstruct_gsgp`, `allow_shallow_max_depth` |
 | Each entry in `experiments` | `id`, optional `description`, `method`, `datasets`, `objectives`, `split_seeds`, `clamp_init_depth_to_max` |
 | Grid axes | `model_seeds`, `init_depths`, `max_depths`, `slim_variants`, `p_inflates`, `ms_uppers`, `sigmas`, `imbalance_treatments` |
-| Experiment overrides | `pop_size_override`, `n_iter_override`, `reconstruct_override`, `preprocessing_override` |
+| Experiment overrides | `pop_size_override`, `n_iter_override`, `reconstruct_override`, `preprocessing_override`, `early_stopping_override` |
 
 Choose `slim`, `gsgp` or `gp`. Include only axes that apply to the method and task. Set `clamp_init_depth_to_max` to cap each initial depth at the corresponding maximum. SLIM depth limits still apply.
 
@@ -53,4 +53,13 @@ If a previous sweep lacks the history required by the current output settings, r
 
 ## Statistical analysis
 
-After a sweep finishes (under any output profile: `minimal`, `standard`, or `full`), run `slim_campaign analyze <campaign_dir>` to write `analysis.json` and `analysis.csv`. It groups completed runs by method and variant, pairs observations by `(dataset, split_seed)`, and computes descriptive summaries (`median`, `IQR`, `mean`, `std_sample`, Student-$t$ 95% CI) plus two-sided Wilcoxon signed-rank tests with rank-biserial effect size and Holm-Bonferroni adjustment.
+After a sweep finishes (under any output profile: `minimal`, `standard`, or `full`), run `slim_campaign analyze <campaign_dir> [--metric <name>]` to write `analysis.json` and `analysis.csv`. It groups completed runs by method and variant, pairs observations by `(dataset, split_seed)`, and computes descriptive summaries (`median`, `IQR`, `mean`, `std_sample`, Student-$t$ 95% CI) plus two-sided Wilcoxon signed-rank tests with rank-biserial effect size and Holm-Bonferroni adjustment. `analysis.json` also includes automatic `secondary_metrics` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification).
+
+## Practical insights from v0.3.0 → v0.4.0 full sweeps
+
+Full 35-dataset sweeps (`16` regression × `3` splits, `19` binary classification × `3` splits; see [campaign-insights.md](campaign-insights.md)) led directly to the `v0.4.0` fixes now enabled in the bundled sweep configs:
+
+- **Zero-leakage regression target scaling (`preprocessing.scale_targets: true`)**: Eliminated additive step-size starvation on large-scale regression targets (`airfoil`, `diabetes`, `concrete_strength`), lifting `SLIM+SIG2` median `test_r2` from `-0.1360` to `+0.4390` (#1 overall) and `GSGP` from `+0.1523` to `+0.3788`.
+- **Additive SLIM + deeper depth caps in binary classification**: Replacing sign-locked `SLIM*SIG2` (`ms_upper <= 1.0`) with additive `SLIM+SIG1`/`SLIM+SIG2` and raising `default_slim_max_depth` from `10` to `25` eliminated the depth bottleneck (`SLIM+SIG1` reached `0.7299` median balanced accuracy and `0.8063` AUC with no significant gap vs. GSGP; additive SLIM won `11/19` datasets). `inspect-config` now warns if `SLIM*` is used in classification with `ms_upper <= 1.0`.
+- **Validation early stopping + GP lexicographic parsimony**: Eliminated GP test blow-ups (pooled mean RMSE `2.84e8` → `155.09`, max test/train ratio `8.88e6x` → `2.54x`), cut GSGP classification overfitting gap nearly 4× (`+0.124` → `+0.033`), slashed GSGP high saturation from `5/57` to `0/57`, and shrank GSGP DAGs by `6.5–12×`.
+- **Multi-metric analysis (`--metric test_r2`) & numeric-index header fix**: Fixed CSV header auto-detection for integer column-index headers (`bioavailability`, `ld50`, `ppb`) and added scale-invariant `test_r2` and binary calibration metrics automatically in `analysis.json`.

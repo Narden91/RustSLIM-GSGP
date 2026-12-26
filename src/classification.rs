@@ -1838,6 +1838,133 @@ impl StandardScaler {
     }
 }
 
+/// Zero-leakage regression target standardization (`z = (y - mean) / std`, inverse `y = mean + std * z`).
+///
+/// Mirrors [`StandardScaler`]: fits training mean and population standard deviation (`ddof = 0`)
+/// strictly on training targets and assigns `std = 1.0` when all training targets are identical so
+/// constant targets map cleanly to `0.0` without `NaN`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TargetScaler {
+    /// Training target mean.
+    pub mean: f64,
+    /// Training target population standard deviation (`1.0` for constant targets).
+    pub std: f64,
+}
+
+impl TargetScaler {
+    /// Fits mean and population standard deviation (`ddof = 0`) strictly on `y_train`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidInput`] if `y_train` is empty, contains any non-finite value,
+    /// or overflows finite statistics.
+    pub fn fit(y_train: &[f64]) -> Result<Self> {
+        if y_train.is_empty() {
+            return Err(SlimError::InvalidInput(
+                "TargetScaler::fit requires a non-empty y_train slice".into(),
+            ));
+        }
+        if !y_train.iter().all(|v| v.is_finite()) {
+            return Err(SlimError::InvalidInput(
+                "y_train contains non-finite values".into(),
+            ));
+        }
+        let first = y_train[0];
+        if y_train.iter().all(|&v| v == first) {
+            return Ok(Self {
+                mean: first,
+                std: 1.0,
+            });
+        }
+        let n_f = y_train.len() as f64;
+        let raw_mean = y_train.iter().sum::<f64>() / n_f;
+        let mean = if raw_mean.is_finite() {
+            raw_mean
+        } else {
+            y_train.iter().map(|&v| v / n_f).sum::<f64>()
+        };
+        let sigma = std_dev(y_train);
+        if !mean.is_finite() || !sigma.is_finite() {
+            return Err(SlimError::InvalidInput(
+                "failed to compute finite statistics for y_train".into(),
+            ));
+        }
+        Ok(Self {
+            mean,
+            std: if sigma == 0.0 { 1.0 } else { sigma },
+        })
+    }
+
+    fn validate_params(&self) -> Result<()> {
+        if !self.mean.is_finite() || !self.std.is_finite() || self.std <= 0.0 {
+            return Err(SlimError::InvalidInput(format!(
+                "invalid TargetScaler parameters (mean={}, std={})",
+                self.mean, self.std
+            )));
+        }
+        Ok(())
+    }
+
+    /// Standardizes target values `y` via `(v - mean) / std`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidInput`] if scaler parameters are invalid, if `y` has any
+    /// non-finite entry, or if any standardized value overflows to non-finite.
+    pub fn transform(&self, y: &[f64]) -> Result<Vec<f64>> {
+        self.validate_params()?;
+        let mut out = Vec::with_capacity(y.len());
+        for (i, &v) in y.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SlimError::InvalidInput(format!(
+                    "target vector contains non-finite value {v} at index {i}"
+                )));
+            }
+            let scaled = (v - self.mean) / self.std;
+            if !scaled.is_finite() {
+                return Err(SlimError::InvalidInput(format!(
+                    "standardized target is non-finite ({scaled}) at index {i}"
+                )));
+            }
+            out.push(scaled);
+        }
+        Ok(out)
+    }
+
+    /// Maps standardized predictions back to original target units via `mean + std * z`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidInput`] if scaler parameters are invalid or any input/output
+    /// value is non-finite.
+    pub fn inverse_transform(&self, z: &[f64]) -> Result<Vec<f64>> {
+        self.validate_params()?;
+        let mut out = Vec::with_capacity(z.len());
+        for (i, &v) in z.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SlimError::InvalidInput(format!(
+                    "standardized prediction contains non-finite value {v} at index {i}"
+                )));
+            }
+            let orig = self.mean + self.std * v;
+            if !orig.is_finite() {
+                return Err(SlimError::InvalidInput(format!(
+                    "inverse-transformed prediction is non-finite ({orig}) at index {i}"
+                )));
+            }
+            out.push(orig);
+        }
+        Ok(out)
+    }
+
+    /// Maps standardized predictions back to original target units without failing on non-finite
+    /// entries so downstream run validation can record `INVALID_METRICS` cleanly.
+    #[must_use]
+    pub fn inverse_transform_allow_nonfinite(&self, z: &[f64]) -> Vec<f64> {
+        z.iter().map(|&v| self.mean + self.std * v).collect()
+    }
+}
+
 /// Configuration for deterministic training-only SMOTE minority oversampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmoteConfig {

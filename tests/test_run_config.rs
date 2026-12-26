@@ -1224,6 +1224,7 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
         n_iter_override: None,
         reconstruct_override: None,
         preprocessing_override: None,
+        early_stopping_override: None,
     }];
     let (clamped_runs, _) = clamped.expand_runs().unwrap();
     assert_eq!(clamped_runs.len(), 2);
@@ -1607,4 +1608,129 @@ fn v03_config_fields_parsimony_clamp_early_stopping_validate_and_hash() {
         SingleRunConfig::from_json_str(bad_es_json),
         Err(SlimError::Serialization(_))
     ));
+}
+
+#[test]
+fn v040_scale_targets_campaign_overrides_and_diagnostic_warnings() {
+    // 1. scale_targets validation: allowed on regression RMSE, rejected on classification & mae_int.
+    let mut reg = SingleRunConfig::regression_template("airfoil", "data", "out");
+    reg.preprocessing.scale_targets = true;
+    assert!(reg.validate().is_ok());
+
+    let mut reg_mae_int = reg.clone();
+    reg_mae_int.objective = ObjectiveKind::MaeInt;
+    assert!(matches!(
+        reg_mae_int.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let mut cls = SingleRunConfig::classification_template("hill", "data", "out");
+    cls.preprocessing.scale_targets = true;
+    assert!(matches!(cls.validate(), Err(SlimError::InvalidConfig(_))));
+
+    // 2. execution_params_hash reacts to scale_targets.
+    let reg_unscaled = SingleRunConfig::regression_template("airfoil", "data", "out");
+    assert_ne!(
+        reg.execution_params_hash().unwrap(),
+        reg_unscaled.execution_params_hash().unwrap()
+    );
+
+    // 3. Campaign defaults propagate gp_parsimony_coefficient, gp_lexicographic_parsimony,
+    //    gsgp_clamp_semantics, and per-experiment early_stopping_override.
+    let mut camp = CampaignConfig::regression_sweep_template("data", "out");
+    camp.preprocessing.scale_targets = true;
+    camp.defaults.gp_parsimony_coefficient = 0.001;
+    camp.defaults.gp_lexicographic_parsimony = true;
+    camp.defaults.gsgp_clamp_semantics = false;
+    camp.experiments[1].early_stopping_override = Some(slim_gsgp::EarlyStoppingConfig {
+        validation_fraction: Some(0.2),
+        patience: Some(15),
+        min_delta: 1e-4,
+        target_fitness: None,
+    });
+    let (runs, _) = camp.expand_runs().unwrap();
+    let gp_run = runs
+        .iter()
+        .find(|r| r.key.method == MethodKind::Gp)
+        .expect("gp run");
+    match gp_run.config.algorithm {
+        AlgorithmConfig::Gp {
+            parsimony_coefficient,
+            lexicographic_parsimony,
+            ..
+        } => {
+            assert_eq!(parsimony_coefficient, 0.001);
+            assert!(lexicographic_parsimony);
+        }
+        _ => panic!("expected gp"),
+    }
+    assert_eq!(gp_run.config.early_stopping.patience, None);
+
+    let gsgp_run = runs
+        .iter()
+        .find(|r| r.key.method == MethodKind::Gsgp)
+        .expect("gsgp run");
+    match gsgp_run.config.algorithm {
+        AlgorithmConfig::Gsgp {
+            clamp_semantics, ..
+        } => assert!(!clamp_semantics),
+        _ => panic!("expected gsgp"),
+    }
+    assert_eq!(gsgp_run.config.early_stopping.validation_fraction, Some(0.2));
+    assert_eq!(gsgp_run.config.early_stopping.patience, Some(15));
+
+    // Reject negative gp_parsimony_coefficient and early_stopping_override with reconstruct=false.
+    let mut bad_camp = camp.clone();
+    bad_camp.defaults.gp_parsimony_coefficient = -0.5;
+    assert!(matches!(
+        bad_camp.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
+    let mut bad_es_recon = camp.clone();
+    bad_es_recon.experiments[1].reconstruct_override = Some(false);
+    assert!(matches!(
+        bad_es_recon.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    // 4. Diagnostic warnings detect SLIM* sign-lock in binary classification, shallow depth,
+    //    and bike_sharing_day target leakage.
+    let mut mul_cls = SingleRunConfig::classification_template("hill", "data", "out");
+    mul_cls.algorithm = AlgorithmConfig::Slim {
+        version: SlimVersion::MulSig2,
+        max_depth: Some(10),
+        allow_shallow_max_depth: true,
+        p_inflate: 0.7,
+        ms_lower: 0.0,
+        ms_upper: 1.0,
+        copy_parent: true,
+        reconstruct: true,
+    };
+    let w_single = mul_cls.diagnostic_warnings();
+    assert!(w_single.iter().any(|w| w.contains("strictly positive")));
+    assert!(w_single.iter().any(|w| w.contains("max_depth=10")));
+
+    // Raising ms_upper > 1.0 and max_depth >= 20 clears those warnings.
+    mul_cls.algorithm = AlgorithmConfig::Slim {
+        version: SlimVersion::MulSig2,
+        max_depth: Some(25),
+        allow_shallow_max_depth: false,
+        p_inflate: 0.7,
+        ms_lower: 0.0,
+        ms_upper: 2.0,
+        copy_parent: true,
+        reconstruct: true,
+    };
+    assert!(mul_cls.diagnostic_warnings().is_empty());
+
+    // Campaign template for classification now uses additive SLIM+ variants (zero warnings).
+    let cls_camp = CampaignConfig::classification_sweep_template("data", "out");
+    assert!(cls_camp.diagnostic_warnings().is_empty());
+
+    let mut bike_camp = CampaignConfig::regression_sweep_template("data", "out");
+    bike_camp.experiments[0].datasets = vec!["bike_sharing_day".into()];
+    assert!(bike_camp
+        .diagnostic_warnings()
+        .iter()
+        .any(|w| w.contains("bike_sharing_day")));
 }

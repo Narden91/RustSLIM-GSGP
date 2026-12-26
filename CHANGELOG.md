@@ -6,9 +6,42 @@ All notable changes to `slim_gsgp` (`RustSLIM-GSGP`) are documented in this file
 
 | Version | Date | Focus | Highlights |
 | --- | --- | --- | --- |
+| **0.4.0** | 2026-12-26 | Empirical campaign hardening, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, hardened sweep configs/templates, and `results*` ignore rules. |
 | **0.3.0** | 2026-12-26 | Scientific rigor, calibration, and built-in statistics | Pure-Rust `stats` module + `slim_campaign analyze`, `log_loss` / `brier_score` + Youden threshold selection, leakage-free validation early stopping, GP parsimony and explainability, clamped GSGP DAG semantics, overflow-safe MSE. |
 | **0.2.0** | 2026-12-20 – 2026-12-26 | Reproducible campaigns, telemetry, and study tooling | Numbered run folders, `per_gen.csv` history, `OutputProfile` presets, `*_with_stats` / `*_with_observer_and_stats` telemetry and memory estimators, confusion matrices in `result.json`, verified campaign resume, and reproduction scripts. |
 | **0.1.0** | 2026-12-16 – 2026-12-19 | Core pure-Rust solvers and experiment infrastructure | Standard GP, Standard GSGP, all six SLIM-GSGP variants, thread-count-invariant determinism, SIMD kernels, binary classification with SMOTE and scaling, SLIM explainability with LOO ablation, Search Trajectory Networks, and initial `slim_campaign` runner. |
+
+---
+
+## [0.4.0] - 2026-12-26
+
+Zero new runtime Cargo dependencies added. Test suite passes 363 tests across library/CLI/integration/doc targets (359 with `--no-default-features`; 381 including Cargo examples). All fixes were empirically validated across full 35-dataset (`16` regression + `19` binary classification) `v0.3.0` vs. `v0.4.0` campaigns (see [docs/campaign-insights.md](docs/campaign-insights.md)).
+
+### Added
+
+- **Zero-leakage regression target standardization (`slim_gsgp::TargetScaler`, `preprocessing.scale_targets`)**
+  - Fits training-only target mean and population standard deviation (`ddof = 0`, falling back to `std = 1.0` for constant targets) strictly on `y_subtrain` (or `y_train` without validation split) and inverse-transforms predictions back to original target units for `result.json`, `results.csv`, `per_gen.csv`, `predictions.csv`, and `validate_reloaded_model` bit-exact reload checks.
+  - Persists `target_scaler` in `RunResult` (`#[serde(default)]` preserves v0.2/v0.3 JSON deserialization), hashes `scale_targets` into `execution_params_hash`, and rejects `scale_targets: true` on `binary_classification` and `mae_int`.
+- **Campaign-level GP parsimony, GSGP clamping, and per-experiment early-stopping overrides (`slim_gsgp::run_config`)**
+  - Added `EvolutionaryDefaults::{gp_parsimony_coefficient, gp_lexicographic_parsimony, gsgp_clamp_semantics}` and `ExperimentGridSpec::early_stopping_override` (all `#[serde(default)]` for legacy JSON compatibility), replacing previously hardcoded campaign-expansion values.
+- **Configuration diagnostic warnings (`diagnostic_warnings`, `slim_campaign inspect-config`)**
+  - Non-blocking warnings for multiplicative `SLIM*` variants in binary classification with `ms_upper <= 1.0` (where `1 + ms * delta > 0` cannot flip raw score signs across `0`), tight shallow SLIM depth ceilings (`max_depth <= init_depth + 4`), and the bundled `bike_sharing_day` leakage columns (`casual + registered = cnt`).
+- **Multi-metric campaign analysis (`slim_campaign analyze --metric`, `MetricAnalysis`, `secondary_metrics`)**
+  - Added `summarize_campaign_metric`, `summarize_campaign_to_dir_with_metric`, and CLI `--metric <name>` to analyze any summary metric (`test_rmse`, `test_r2`, `test_mae`, `test_balanced_accuracy`, `test_roc_auc`, `test_log_loss`, `test_brier_score`, etc.).
+  - Automatically populates `CampaignAnalysis::secondary_metrics` in `analysis.json` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification) while keeping the 12-column `analysis.csv` schema backward-compatible.
+
+### Fixed
+
+- **Numeric column-index CSV header detection (`bioavailability.txt`, `ld50.txt`, `ppb.txt`)**: Fixed `detect_csv_has_header` / `load_dataset` so purely integer column-index header rows (such as `0,1,2,...,625,627`) are detected as headers rather than parsed as data row 0 — eliminating fake `130,000`-sigma test outliers and bringing file-loaded datasets into bit-exact parity with all 16 embedded `BenchmarkDataset`s.
+- **Hardened sweep presets and templates**:
+  - Updated `configs/regression_sweep.json` with `scale_features: true`, `scale_targets: true`, `default_p_inflate: 0.5`, `default_slim_max_depth: 25`, `gp_lexicographic_parsimony: true`, and validation early stopping (`validation_fraction: 0.15, patience: 40`).
+  - Updated `configs/classification_sweep.json` and `CampaignConfig::classification_sweep_template` to use additive SLIM variants (`SLIM+SIG2`, `SLIM+SIG1`), deeper SLIM depth cap (`default_slim_max_depth: 25`), and validation early stopping (`validation_fraction: 0.2, patience: 40`).
+- **Versioned results ignore patterns**: Updated `.gitignore` and `Cargo.toml` `exclude` to ignore `results/`, `results_*/`, `results-*/`, `results.*/`, and `results[0-9]*/` output directories.
+
+### Breaking Changes and Migration
+
+- **Struct fields added**: `PreprocessingConfig::scale_targets`, `EvolutionaryDefaults::{gp_parsimony_coefficient, gp_lexicographic_parsimony, gsgp_clamp_semantics}`, `ExperimentGridSpec::early_stopping_override`, `RunResult::target_scaler`, and `CampaignAnalysis::secondary_metrics` (all carry `#[serde(default)]` for JSON backward compatibility; Rust struct literals should use `..Default::default()`).
+- **`load_dataset` row counts on numeric-index-header files**: Campaigns reading `bioavailability.txt`, `ld50.txt`, or `ppb.txt` from disk now load their true row counts (`358`, `234`, `131` instead of `359`, `235`, `132`). Use a fresh output directory (e.g. `./results_v040`) when upgrading from `v0.3.0`.
 
 ---
 

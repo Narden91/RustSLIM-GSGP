@@ -1,6 +1,6 @@
 {
   "campaign_name": "classification_sweep",
-  "description": "Light binary classification sweep writing results.csv, manifest.json, and attempts.jsonl",
+  "description": "Binary classification sweep with additive SLIM variants, deeper SLIM depth cap, and validation early stopping",
   "task": "binary_classification",
   "data_dir": "./data/classification",
   "output_dir": "./results",
@@ -18,8 +18,12 @@
     "n_iter": 300,
     "tournament_size": 4,
     "default_p_inflate": 0.7,
-    "default_slim_max_depth": 10,
-    "allow_shallow_max_depth": true
+    "default_slim_max_depth": 25,
+    "early_stopping": {
+      "validation_fraction": 0.2,
+      "patience": 40,
+      "min_delta": 0.0001
+    }
   },
   "output": {
     "numbered_runs": true,
@@ -30,10 +34,10 @@
   "experiments": [
     {
       "id": "slim_balanced",
-      "description": "SLIM+SIG2 and SLIM*SIG2 with balanced sigmoid RMSE",
+      "description": "Additive SLIM+SIG2 and SLIM+SIG1 with balanced sigmoid RMSE",
       "datasets": ["breast_cancer"],
       "method": "slim",
-      "slim_variants": ["SLIM+SIG2", "SLIM*SIG2"],
+      "slim_variants": ["SLIM+SIG2", "SLIM+SIG1"],
       "objectives": ["balanced_sigmoid_rmse"],
       "sigmas": [1.0],
       "split_seeds": [42, 43, 44]

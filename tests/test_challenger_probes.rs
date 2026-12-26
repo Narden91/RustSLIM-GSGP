@@ -73,6 +73,7 @@ fn empty_grid(id: &str, method: MethodKind) -> ExperimentGridSpec {
         n_iter_override: None,
         reconstruct_override: None,
         preprocessing_override: None,
+        early_stopping_override: None,
     }
 }
 
@@ -760,6 +761,7 @@ fn probe_shard2_smote_zero_validation_leakage_and_small_imbalanced_errors() {
             cfg.sigma = Some(1.0);
             cfg.preprocessing = PreprocessingConfig {
                 scale_features,
+                scale_targets: false,
                 encode_minority_as_one: true,
                 imbalance_treatment: ImbalanceTreatment::Smote,
                 smote_k_neighbors: 3,

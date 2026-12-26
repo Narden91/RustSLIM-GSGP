@@ -13,11 +13,11 @@ For repeated runs, build once with `cargo build --release --bin slim_campaign`. 
 | --- | --- |
 | `--version` / `-V` | Print the `slim_campaign` crate version and exit. |
 | `init-config` | Write a template. Choose `regression`, `classification`, `regression-sweep` or `classification-sweep`. |
-| `inspect-config --config FILE` | Validate settings and count runs without training. |
+| `inspect-config --config FILE` | Validate settings, count runs, and print non-blocking diagnostic warnings without training. |
 | `run --config FILE` | Run a [single experiment](configuration.md) or [sweep](sweeps.md). A positional JSON path also works. |
 | `run-single --config FILE` | Accept only a single experiment. |
 | `status --out-dir DIR` | Read sweep progress. |
-| `analyze <campaign_dir> [--out-dir DIR]` | Compute grouped descriptive summaries (`median`, `IQR`, `mean`, `std`, 95% CI) and paired Wilcoxon + Holm-Bonferroni tests, writing `analysis.json` and `analysis.csv`. Also accepts `--campaign-dir DIR`. |
+| `analyze <campaign_dir> [--out-dir DIR] [--metric NAME]` | Compute grouped descriptive summaries (`median`, `IQR`, `mean`, `std`, 95% CI) and paired Wilcoxon + Holm-Bonferroni tests for the selected metric plus automatic secondary metrics, writing `analysis.json` and `analysis.csv`. Also accepts `--campaign-dir DIR`. |
 
 Use `--out-dir`, `--splits-dir` or `--output-profile` with `run` to override the corresponding settings. Sweep runs also accept `--workers`, `--mode`, `--no-resume` and `--timeout-secs`.
 

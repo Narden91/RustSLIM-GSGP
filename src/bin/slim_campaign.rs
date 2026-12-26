@@ -11,7 +11,7 @@
 //! - `worker`: internal persistent JSON-line worker loop used in multiprocess mode.
 
 use slim_gsgp::campaign::{
-    load_campaign_status, run_worker_stdio, summarize_campaign_to_dir, AttemptStatus,
+    load_campaign_status, run_worker_stdio, summarize_campaign_to_dir_with_metric, AttemptStatus,
     CampaignRunnerOptions, SingleRunExecutionOptions, TaskMetrics,
 };
 use slim_gsgp::{
@@ -388,6 +388,13 @@ USAGE:
                     row.id, row.grid_runs, row.new_unique_runs, row.shared_runs
                 );
             }
+            let warnings = cfg.diagnostic_warnings();
+            if !warnings.is_empty() {
+                println!("warnings: {}", warnings.len());
+                for w in &warnings {
+                    println!("  warning: {w}");
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         ConfigDocument::Single(cfg) => {
@@ -433,6 +440,13 @@ USAGE:
                 key.split_seed,
                 key.model_seed
             );
+            let warnings = cfg.diagnostic_warnings();
+            if !warnings.is_empty() {
+                println!("warnings: {}", warnings.len());
+                for w in &warnings {
+                    println!("  warning: {w}");
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -697,6 +711,7 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_analyze(args: &[String]) -> Result<ExitCode, String> {
     let mut campaign_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut metric: Option<String> = None;
     let mut iter = args.iter();
     while let Some(raw_arg) = iter.next() {
         let (flag, inline) = split_flag(raw_arg);
@@ -705,7 +720,7 @@ fn cmd_analyze(args: &[String]) -> Result<ExitCode, String> {
                 println!(
                     "\
 USAGE:
-    slim_campaign analyze <campaign_dir> [--out-dir <path>]"
+    slim_campaign analyze <campaign_dir> [--out-dir <path>] [--metric <name>]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -717,6 +732,9 @@ USAGE:
             }
             "--out-dir" => {
                 out_dir = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            "--metric" => {
+                metric = Some(next_flag_value(flag, inline, &mut iter)?.to_string());
             }
             other if !other.starts_with('-') && inline.is_none() => {
                 if other.is_empty() {
@@ -734,7 +752,8 @@ USAGE:
     let campaign_dir = require_arg(campaign_dir, "<campaign_dir>")?;
     let target_out_dir = out_dir.unwrap_or_else(|| campaign_dir.clone());
     let analysis =
-        summarize_campaign_to_dir(&campaign_dir, &target_out_dir).map_err(|e| e.to_string())?;
+        summarize_campaign_to_dir_with_metric(&campaign_dir, &target_out_dir, metric.as_deref())
+            .map_err(|e| e.to_string())?;
 
     println!("task: {}", analysis.task);
     println!(
@@ -768,6 +787,33 @@ USAGE:
             cmp.wilcoxon.rank_biserial,
             cmp.significant_05
         );
+    }
+    if !analysis.secondary_metrics.is_empty() {
+        println!("secondary_metrics: {}", analysis.secondary_metrics.len());
+        for sec in &analysis.secondary_metrics {
+            println!(
+                "  metric {} (higher_is_better={}):",
+                sec.metric, sec.higher_is_better
+            );
+            for g in &sec.groups {
+                println!(
+                    "    {}: n={}, median={:.6}, iqr={:.6}",
+                    g.group, g.summary.n, g.summary.median, g.summary.iqr
+                );
+            }
+            for cmp in &sec.pairwise {
+                if cmp.significant_05 {
+                    println!(
+                        "    sig: {} vs {}: p_adj={:.4e}, r_rb={:.4}, median_diff={:.6}",
+                        cmp.group_a,
+                        cmp.group_b,
+                        cmp.p_adjusted,
+                        cmp.wilcoxon.rank_biserial,
+                        cmp.wilcoxon.median_diff
+                    );
+                }
+            }
+        }
     }
     println!(
         "analysis_json: {}",

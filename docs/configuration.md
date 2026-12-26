@@ -34,11 +34,11 @@ The solver maximizes `r2` and minimizes the other objectives. `mae_int` rounds p
 
 Set `algorithm.type` to `slim`, `gsgp` or `gp`. Put method settings inside `algorithm`.
 
-- SLIM defaults to `version` of `SLIM+SIG2`. Choose `+` or `*` with `SIG2`, `SIG1` or `ABS`. Inflation probability `p_inflate` defaults to 0.2 and `copy_parent` to true.
-- SLIM `max_depth` defaults to 15. Use `null` for no limit. A finite limit must reach `init_depth + 6` unless `allow_shallow_max_depth` is true. Then it must reach `init_depth`.
+- SLIM defaults to `version` of `SLIM+SIG2`. Choose `+` or `*` with `SIG2`, `SIG1` or `ABS`. Inflation probability `p_inflate` defaults to 0.2 and `copy_parent` to true. In binary classification with `ms_upper <= 1.0`, prefer `+` variants because multiplicative factors `1 + ms * delta` stay strictly positive and cannot flip raw score signs; on large-scale unscaled regression targets, either scale `ms_upper` and raise `max_depth` for `+` variants or use `*` variants.
+- SLIM `max_depth` defaults to 15. Use `null` for no limit. A finite limit must reach `init_depth + 6` unless `allow_shallow_max_depth` is true. Then it must reach `init_depth`. Shallow caps (such as `10`) keep models compact (~70 nodes) but restrict block count to `4–7` blocks and can underfit larger datasets.
 - SLIM and GSGP share mutation step bounds `ms_lower` and `ms_upper` (0 and 1). Keep `reconstruct` true to export a model.
-- GSGP defaults to crossover probability `p_xo` of 0 and `clamp_semantics` of `true` (clamping intermediate semantic vectors to `[-1e12, 1e12]` across all DAG evaluators; set `false` for v0.2.0 unclamped behavior). Choose `mutator` from `standard_two_trees` (default), `product_two_trees`, `standard_one_tree` or `product_one_tree`.
-- GP defaults to `max_depth` of 17, `p_xo` of 0.8, `parsimony_coefficient` of 0.0 (linear size penalty added for minimization or subtracted for maximization), and `lexicographic_parsimony` of `false` (breaks tournament ties within `1e-12` by smaller node count). With a finite `max_depth`, crossover retries when a child exceeds the limit. If every retry fails, it copies the parents.
+- GSGP defaults to crossover probability `p_xo` of 0 and `clamp_semantics` of `true` (clamping intermediate semantic vectors to `[-1e12, 1e12]` across all DAG evaluators; set `false` for v0.2.0 unclamped behavior). Choose `mutator` from `standard_two_trees` (default), `product_two_trees`, `standard_one_tree` or `product_one_tree`. On small binary datasets, pair GSGP with `early_stopping` to curb overfitting and sigmoid saturation.
+- GP defaults to `max_depth` of 17, `p_xo` of 0.8, `parsimony_coefficient` of 0.0 (linear size penalty added for minimization or subtracted for maximization), and `lexicographic_parsimony` of `false` (breaks tournament ties within `1e-12` by smaller node count). With a finite `max_depth`, crossover retries when a child exceeds the limit. If every retry fails, it copies the parents. On noisy regression datasets, use lexicographic parsimony and validation early stopping to guard against rare unseen-test division spikes. See [campaign insights](campaign-insights.md) for v0.3.0 vs. v0.4.0 benchmarks.
 
 ## Early stopping
 
@@ -57,7 +57,8 @@ When validation data is active, early stopping monitors validation fitness and r
 
 Set these fields in `preprocessing`.
 
-- `scale_features` defaults to false. The scaler fits training rows and transforms both partitions.
+- `scale_features` defaults to false. The scaler fits training rows (or internal sub-training rows when validation early stopping is enabled) and transforms all partitions.
+- `scale_targets` defaults to false (regression only; incompatible with `mae_int`). Fits a [`TargetScaler`](rust.md) strictly on training/sub-training targets, evolves in zero-mean unit-variance space, and inverse-transforms predictions back to original target units before computing `result.json`, `per_gen.csv`, `predictions.csv`, and reload-parity checks. Recommended for `SLIM+` and `GSGP` on unscaled large-magnitude regression targets.
 - For binary classification, `encode_minority_as_one` defaults to false. Enable it to label the less frequent class 1 using the full dataset before the split.
 - `imbalance_treatment` defaults to `none`. For classification, `smote` adds minority samples to the training set only. `smote_k_neighbors` defaults to 5.
 
@@ -91,8 +92,9 @@ slim_campaign run --config configs/regression_sweep.json --experiment slim_regre
 # Check live progress from manifest.json and attempts.jsonl
 slim_campaign status --out-dir ./results/campaigns/regression_sweep
 
-# Compute descriptive statistics and paired Wilcoxon + Holm-Bonferroni tables
+# Compute descriptive statistics and paired Wilcoxon + Holm-Bonferroni tables (optionally select --metric)
 slim_campaign analyze ./results/campaigns/regression_sweep
+slim_campaign analyze ./results/campaigns/regression_sweep --metric test_r2
 
 # Print CLI version
 slim_campaign --version

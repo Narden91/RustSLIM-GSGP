@@ -1,6 +1,6 @@
 [package]
 name = "slim_gsgp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
@@ -40,6 +40,10 @@ exclude = [
     "graft/",
     "log/",
     "results/",
+    "results_*/",
+    "results-*/",
+    "results.*/",
+    "results[0-9]*/",
     "scripts/__pycache__/",
     "*.csv",
 ]

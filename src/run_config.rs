@@ -16,7 +16,7 @@ use crate::classification::{derive_model_seed_31bit, sha256_hex};
 use crate::fs_io::{load_json, read_bounded, save_json_atomic};
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Result,
-    SlimError, SlimVersion,
+    SlimError, SlimOperator, SlimVersion,
 };
 use crate::utils::{validate_ms_bounds, validate_probability, MAX_INIT_DEPTH, MAX_TOURNAMENT_SIZE};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
@@ -1088,6 +1088,11 @@ pub struct PreprocessingConfig {
     /// Standardize features using training-only mean and population std (default: `false`).
     #[serde(default)]
     pub scale_features: bool,
+    /// Standardize regression targets using training-only mean and population std, and
+    /// inverse-transform predictions back to original target units for reporting (regression only,
+    /// default: `false`).
+    #[serde(default)]
+    pub scale_targets: bool,
     /// Re-encode binary labels so the minority class is `1.0` (classification only, default: `false`).
     #[serde(default)]
     pub encode_minority_as_one: bool,
@@ -1103,6 +1108,7 @@ impl Default for PreprocessingConfig {
     fn default() -> Self {
         Self {
             scale_features: false,
+            scale_targets: false,
             encode_minority_as_one: false,
             imbalance_treatment: ImbalanceTreatment::None,
             smote_k_neighbors: default_smote_k(),
@@ -1117,6 +1123,7 @@ impl PreprocessingConfig {
     pub const fn classification_default() -> Self {
         Self {
             scale_features: true,
+            scale_targets: false,
             encode_minority_as_one: true,
             imbalance_treatment: ImbalanceTreatment::None,
             smote_k_neighbors: default_smote_k(),
@@ -1127,8 +1134,9 @@ impl PreprocessingConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SlimError::InvalidConfig`] if `smote_k_neighbors == 0`, or if
-    /// `encode_minority_as_one` or `imbalance_treatment == Smote` is enabled on a regression task.
+    /// Returns [`SlimError::InvalidConfig`] if `smote_k_neighbors == 0`, if `scale_targets` is
+    /// enabled on a binary classification task, or if `encode_minority_as_one` or
+    /// `imbalance_treatment == Smote` is enabled on a regression task.
     pub fn validate(&self, task: TaskKind) -> Result<()> {
         if self.smote_k_neighbors == 0 {
             return Err(SlimError::InvalidConfig(
@@ -1146,6 +1154,10 @@ impl PreprocessingConfig {
                     "preprocessing.imbalance_treatment 'smote' is only valid for binary_classification tasks".into(),
                 ));
             }
+        } else if self.scale_targets {
+            return Err(SlimError::InvalidConfig(
+                "preprocessing.scale_targets is only valid for regression tasks".into(),
+            ));
         }
         Ok(())
     }
@@ -1636,6 +1648,7 @@ struct CanonicalExecutionParams<'a> {
     tree_constants: Vec<f64>,
     initializer: &'static str,
     scale_features: bool,
+    scale_targets: bool,
     encode_minority_as_one: bool,
     smote_k_neighbors: usize,
     allow_shallow_max_depth: Option<bool>,
@@ -1791,6 +1804,11 @@ impl SingleRunConfig {
         }
 
         self.preprocessing.validate(self.task)?;
+        if self.preprocessing.scale_targets && self.objective == ObjectiveKind::MaeInt {
+            return Err(SlimError::InvalidConfig(
+                "preprocessing.scale_targets cannot be combined with objective 'mae_int'".into(),
+            ));
+        }
         self.output.validate()?;
 
         validate_init_depth(self.init_depth)?;
@@ -1859,6 +1877,49 @@ impl SingleRunConfig {
         }
 
         Ok(())
+    }
+
+    /// Returns non-blocking diagnostic warnings for known configuration pitfalls (for example,
+    /// multiplicative SLIM in binary classification with `ms_upper <= 1.0`, very shallow SLIM
+    /// depth ceilings, or bundled datasets with known feature-leakage columns).
+    #[must_use]
+    pub fn diagnostic_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let AlgorithmConfig::Slim {
+            version,
+            max_depth,
+            allow_shallow_max_depth,
+            ms_upper,
+            ..
+        } = &self.algorithm
+        {
+            if self.task == TaskKind::BinaryClassification
+                && version.operator() == SlimOperator::Mul
+                && *ms_upper <= 1.0
+            {
+                warnings.push(format!(
+                    "SLIM multiplicative variant '{}' with ms_upper={ms_upper} <= 1.0 produces strictly positive factors (1 + ms * delta > 0) and cannot flip raw score signs across the 0 decision threshold; prefer additive SLIM+ variants or set ms_upper > 1.0",
+                    version.as_str()
+                ));
+            }
+            if *allow_shallow_max_depth {
+                if let Some(max_d) = max_depth {
+                    if *max_d <= self.init_depth.saturating_add(4) {
+                        warnings.push(format!(
+                            "SLIM max_depth={max_d} with init_depth={} limits models to only a few delta blocks and may underfit larger datasets; consider max_depth >= 20 or null",
+                            self.init_depth
+                        ));
+                    }
+                }
+            }
+        }
+        if self.task == TaskKind::Regression && self.dataset.eq_ignore_ascii_case("bike_sharing_day")
+        {
+            warnings.push(
+                "dataset 'bike_sharing_day' contains 'casual' and 'registered' columns whose sum equals the target; remove them in a separate file for realistic demand forecasting".into(),
+            );
+        }
+        warnings
     }
 
     /// Uses an explicit path first, then searches the data directory and its task subdirectory.
@@ -2069,6 +2130,7 @@ impl SingleRunConfig {
             tree_constants,
             initializer: self.initializer.name(),
             scale_features: self.preprocessing.scale_features,
+            scale_targets: self.preprocessing.scale_targets,
             encode_minority_as_one: self.preprocessing.encode_minority_as_one,
             smote_k_neighbors: self.preprocessing.smote_k_neighbors,
             allow_shallow_max_depth,
@@ -2434,12 +2496,21 @@ pub struct EvolutionaryDefaults {
     /// Standard GP crossover probability in `[0.0, 1.0]` (default: `0.8`).
     #[serde(default = "default_gp_p_xo")]
     pub gp_p_xo: f64,
+    /// Linear size penalty coefficient for Standard GP (`>= 0.0`, default: `0.0`).
+    #[serde(default)]
+    pub gp_parsimony_coefficient: f64,
+    /// Breaks Standard GP tournament ties within `1e-12` by preferring smaller trees (default: `false`).
+    #[serde(default)]
+    pub gp_lexicographic_parsimony: bool,
     /// Standard GSGP crossover probability in `[0.0, 1.0]` (default: `0.0`).
     #[serde(default)]
     pub gsgp_p_xo: f64,
     /// Geometric semantic mutation operator for Standard GSGP (default: [`GsgpMutatorKind::StandardTwoTrees`]).
     #[serde(default)]
     pub gsgp_mutator: GsgpMutatorKind,
+    /// Whether Standard GSGP clamps intermediate semantic vectors to `[-1e12, 1e12]` (default: `true`).
+    #[serde(default = "default_true")]
+    pub gsgp_clamp_semantics: bool,
     /// Whether SLIM copies the parent unchanged on blocked inflate/deflate (default: `true`).
     #[serde(default = "default_true")]
     pub copy_parent: bool,
@@ -2476,8 +2547,11 @@ impl Default for EvolutionaryDefaults {
             default_slim_max_depth: default_slim_max_depth(),
             default_gp_max_depth: default_gp_max_depth(),
             gp_p_xo: default_gp_p_xo(),
+            gp_parsimony_coefficient: 0.0,
+            gp_lexicographic_parsimony: false,
             gsgp_p_xo: 0.0,
             gsgp_mutator: GsgpMutatorKind::StandardTwoTrees,
+            gsgp_clamp_semantics: true,
             copy_parent: true,
             reconstruct_slim: true,
             reconstruct_gsgp: true,
@@ -2508,6 +2582,12 @@ impl EvolutionaryDefaults {
         validate_ms_bounds(self.ms_lower, self.default_ms_upper)?;
         validate_probability("default_p_inflate", self.default_p_inflate)?;
         validate_probability("gp_p_xo", self.gp_p_xo)?;
+        if !self.gp_parsimony_coefficient.is_finite() || self.gp_parsimony_coefficient < 0.0 {
+            return Err(SlimError::InvalidConfig(format!(
+                "gp_parsimony_coefficient must be finite and >= 0.0, got {}",
+                self.gp_parsimony_coefficient
+            )));
+        }
         validate_probability("gsgp_p_xo", self.gsgp_p_xo)?;
         if let Some(d) = self.default_slim_max_depth {
             if d < 2 {
@@ -2591,6 +2671,9 @@ pub struct ExperimentGridSpec {
     /// Optional per-experiment override for [`CampaignConfig::preprocessing`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preprocessing_override: Option<PreprocessingConfig>,
+    /// Optional per-experiment override for [`EvolutionaryDefaults::early_stopping`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_stopping_override: Option<EarlyStoppingConfig>,
 }
 
 impl ExperimentGridSpec {
@@ -2725,6 +2808,10 @@ impl ExperimentGridSpec {
         if let Some(preproc) = &self.preprocessing_override {
             preproc
                 .validate(task)
+                .map_err(|err| SlimError::InvalidConfig(format!("experiment '{ctx}': {err}")))?;
+        }
+        if let Some(es) = &self.early_stopping_override {
+            validate_early_stopping_bounds(es)
                 .map_err(|err| SlimError::InvalidConfig(format!("experiment '{ctx}': {err}")))?;
         }
 
@@ -3036,6 +3123,7 @@ struct CellParams<'a> {
     n_iter: usize,
     reconstruct: bool,
     base_preprocessing: &'a PreprocessingConfig,
+    early_stopping: &'a EarlyStoppingConfig,
 }
 
 struct CampaignExpandState<'a> {
@@ -3086,7 +3174,7 @@ impl<'a> CampaignExpandState<'a> {
                     p_xo: d.gsgp_p_xo,
                     mutator: d.gsgp_mutator,
                     reconstruct: params.reconstruct,
-                    clamp_semantics: true,
+                    clamp_semantics: d.gsgp_clamp_semantics,
                 }
             }
             MethodKind::Gp => {
@@ -3096,8 +3184,8 @@ impl<'a> CampaignExpandState<'a> {
                 AlgorithmConfig::Gp {
                     max_depth,
                     p_xo: d.gp_p_xo,
-                    parsimony_coefficient: 0.0,
-                    lexicographic_parsimony: false,
+                    parsimony_coefficient: d.gp_parsimony_coefficient,
+                    lexicographic_parsimony: d.gp_lexicographic_parsimony,
                 }
             }
         };
@@ -3133,7 +3221,7 @@ impl<'a> CampaignExpandState<'a> {
             algorithm,
             preprocessing,
             output: self.campaign.output.clone(),
-            early_stopping: d.early_stopping.clone(),
+            early_stopping: params.early_stopping.clone(),
         })
     }
 
@@ -3238,6 +3326,10 @@ impl<'a> CampaignExpandState<'a> {
             .preprocessing_override
             .as_ref()
             .unwrap_or(&self.campaign.preprocessing);
+        let eff_early_stopping = exp
+            .early_stopping_override
+            .as_ref()
+            .unwrap_or(&d.early_stopping);
 
         let eff_pop_size = exp.pop_size_override.unwrap_or(d.pop_size);
         let eff_n_iter = exp.n_iter_override.unwrap_or(d.n_iter);
@@ -3283,6 +3375,7 @@ impl<'a> CampaignExpandState<'a> {
                                                 n_iter: eff_n_iter,
                                                 reconstruct: eff_reconstruct,
                                                 base_preprocessing,
+                                                early_stopping: eff_early_stopping,
                                             };
                                             for (split_seed, model_seed) in exp.seed_pairs() {
                                                 let dedupe_key = DedupeKey {
@@ -3378,6 +3471,7 @@ impl CampaignConfig {
                     n_iter_override: None,
                     reconstruct_override: None,
                     preprocessing_override: None,
+                    early_stopping_override: None,
                 },
                 ExperimentGridSpec {
                     id: "gsgp_baseline".to_string(),
@@ -3399,6 +3493,7 @@ impl CampaignConfig {
                     n_iter_override: None,
                     reconstruct_override: None,
                     preprocessing_override: None,
+                    early_stopping_override: None,
                 },
                 ExperimentGridSpec {
                     id: "gp_baseline".to_string(),
@@ -3420,6 +3515,7 @@ impl CampaignConfig {
                     n_iter_override: None,
                     reconstruct_override: None,
                     preprocessing_override: None,
+                    early_stopping_override: None,
                 },
             ],
         }
@@ -3452,11 +3548,10 @@ impl CampaignConfig {
             experiments: vec![
                 ExperimentGridSpec {
                     id: "slim_variants".to_string(),
-                    description: "Additive and multiplicative SLIM-GSGP on balanced sigmoid RMSE"
-                        .to_string(),
+                    description: "Additive SLIM-GSGP variants on balanced sigmoid RMSE".to_string(),
                     datasets: datasets.clone(),
                     method: MethodKind::Slim,
-                    slim_variants: vec![SlimVersion::PlusSig2, SlimVersion::MulSig2],
+                    slim_variants: vec![SlimVersion::PlusSig2, SlimVersion::PlusSig1],
                     objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
                     imbalance_treatments: Vec::new(),
                     sigmas: vec![1.0],
@@ -3471,6 +3566,7 @@ impl CampaignConfig {
                     n_iter_override: None,
                     reconstruct_override: None,
                     preprocessing_override: None,
+                    early_stopping_override: None,
                 },
                 ExperimentGridSpec {
                     id: "gsgp_baseline".to_string(),
@@ -3492,6 +3588,7 @@ impl CampaignConfig {
                     n_iter_override: None,
                     reconstruct_override: None,
                     preprocessing_override: None,
+                    early_stopping_override: None,
                 },
                 ExperimentGridSpec {
                     id: "gp_baseline".to_string(),
@@ -3513,6 +3610,7 @@ impl CampaignConfig {
                     n_iter_override: None,
                     reconstruct_override: None,
                     preprocessing_override: None,
+                    early_stopping_override: None,
                 },
             ],
         }
@@ -3568,11 +3666,23 @@ impl CampaignConfig {
         let mut total_grid = 0usize;
         for exp in &self.experiments {
             exp.validate(self.task, &self.defaults)?;
-            if self.defaults.early_stopping.validation_fraction.is_some()
-                && !exp.effective_reconstruct(&self.defaults)
-            {
+            let eff_preproc = exp
+                .preprocessing_override
+                .as_ref()
+                .unwrap_or(&self.preprocessing);
+            if eff_preproc.scale_targets && exp.objectives.contains(&ObjectiveKind::MaeInt) {
                 return Err(SlimError::InvalidConfig(format!(
-                    "experiment '{}': defaults.early_stopping.validation_fraction requires reconstruct = true",
+                    "experiment '{}': preprocessing.scale_targets cannot be combined with objective 'mae_int'",
+                    exp.id
+                )));
+            }
+            let eff_es = exp
+                .early_stopping_override
+                .as_ref()
+                .unwrap_or(&self.defaults.early_stopping);
+            if eff_es.validation_fraction.is_some() && !exp.effective_reconstruct(&self.defaults) {
+                return Err(SlimError::InvalidConfig(format!(
+                    "experiment '{}': early_stopping.validation_fraction requires reconstruct = true",
                     exp.id
                 )));
             }
@@ -3597,6 +3707,76 @@ impl CampaignConfig {
         }
         let _ = total_grid;
         Ok(())
+    }
+
+    /// Returns non-blocking diagnostic warnings for known campaign configuration pitfalls.
+    #[must_use]
+    pub fn diagnostic_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut warned_bike = false;
+        for exp in &self.experiments {
+            if exp.method == MethodKind::Slim {
+                if self.task == TaskKind::BinaryClassification {
+                    let mul_variants: Vec<&str> = exp
+                        .slim_variants
+                        .iter()
+                        .filter(|v| v.operator() == SlimOperator::Mul)
+                        .map(|v| v.as_str())
+                        .collect();
+                    let eff_ms: Vec<f64> = if exp.ms_uppers.is_empty() {
+                        vec![self.defaults.default_ms_upper]
+                    } else {
+                        exp.ms_uppers.clone()
+                    };
+                    if !mul_variants.is_empty() && eff_ms.iter().any(|&u| u <= 1.0) {
+                        warnings.push(format!(
+                            "experiment '{}': multiplicative SLIM variant(s) [{}] with ms_upper <= 1.0 produce strictly positive factors (1 + ms * delta > 0) and cannot flip raw score signs across the 0 decision threshold; prefer additive SLIM+ variants or set ms_upper > 1.0",
+                            exp.id,
+                            mul_variants.join(", ")
+                        ));
+                    }
+                }
+                if self.defaults.allow_shallow_max_depth {
+                    let init_depths = exp.resolved_init_depths();
+                    let max_depths = exp.resolved_max_depths(&self.defaults);
+                    let mut tight_pair = None;
+                    'depth_check: for &raw_init in &init_depths {
+                        for &max_d in &max_depths {
+                            if let Some(md) = max_d {
+                                let eff_init = effective_init_depth(
+                                    raw_init,
+                                    max_d,
+                                    exp.clamp_init_depth_to_max,
+                                );
+                                if md <= eff_init.saturating_add(4) {
+                                    tight_pair = Some((md, eff_init));
+                                    break 'depth_check;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((md, eff_init)) = tight_pair {
+                        warnings.push(format!(
+                            "experiment '{}': SLIM max_depth={md} with init_depth={eff_init} limits models to only a few delta blocks and may underfit larger datasets; consider max_depth >= 20 or null",
+                            exp.id
+                        ));
+                    }
+                }
+            }
+            if !warned_bike
+                && self.task == TaskKind::Regression
+                && exp
+                    .datasets
+                    .iter()
+                    .any(|ds| ds.eq_ignore_ascii_case("bike_sharing_day"))
+            {
+                warned_bike = true;
+                warnings.push(
+                    "dataset 'bike_sharing_day' contains 'casual' and 'registered' columns whose sum equals the target; remove them in a separate file for realistic demand forecasting".into(),
+                );
+            }
+        }
+        warnings
     }
 
     /// Expands all experiment grids into deduplicated [`RunSpec`] entries and a summary report.

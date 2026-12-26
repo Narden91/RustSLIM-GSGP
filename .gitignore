@@ -5,7 +5,11 @@
 /development/
 /graft/
 /log/
-/results/
+results/
+results_*/
+results-*/
+results.*/
+results[0-9]*/
 /manuscript/
 *.csv
 !/data/regression/*.csv

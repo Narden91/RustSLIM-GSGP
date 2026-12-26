@@ -124,6 +124,7 @@ fn empty_grid(id: &str, method: MethodKind) -> ExperimentGridSpec {
         n_iter_override: None,
         reconstruct_override: None,
         preprocessing_override: None,
+        early_stopping_override: None,
     }
 }
 
@@ -283,6 +284,7 @@ fn build_classification_campaign(
                 reconstruct_override: Some(false),
                 preprocessing_override: Some(PreprocessingConfig {
                     scale_features: true,
+                    scale_targets: false,
                     encode_minority_as_one: false,
                     imbalance_treatment: ImbalanceTreatment::None,
                     smote_k_neighbors: 5,
@@ -2111,7 +2113,7 @@ fn cli_version_and_analyze_and_summarize_campaign_work_across_minimal_and_derive
             .expect("run slim_campaign --version");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(stdout.trim(), "slim_campaign 0.3.0");
+        assert_eq!(stdout.trim(), "slim_campaign 0.4.0");
     }
 
     let tmp = TempDir::new("analyze_minimal");
@@ -2168,6 +2170,7 @@ fn cli_version_and_analyze_and_summarize_campaign_work_across_minimal_and_derive
                 n_iter_override: None,
                 reconstruct_override: None,
                 preprocessing_override: None,
+                early_stopping_override: None,
             },
             ExperimentGridSpec {
                 id: "GSGP".into(),
@@ -2189,6 +2192,7 @@ fn cli_version_and_analyze_and_summarize_campaign_work_across_minimal_and_derive
                 n_iter_override: None,
                 reconstruct_override: None,
                 preprocessing_override: None,
+                early_stopping_override: None,
             },
             ExperimentGridSpec {
                 id: "GP".into(),
@@ -2210,6 +2214,7 @@ fn cli_version_and_analyze_and_summarize_campaign_work_across_minimal_and_derive
                 n_iter_override: None,
                 reconstruct_override: None,
                 preprocessing_override: None,
+                early_stopping_override: None,
             },
         ],
     };
@@ -2304,6 +2309,7 @@ fn campaign_early_stopping_smote_reconstruct_false_gen0_and_resume_work_end_to_e
     };
     cls_cfg.preprocessing = PreprocessingConfig {
         scale_features: true,
+        scale_targets: false,
         encode_minority_as_one: true,
         imbalance_treatment: ImbalanceTreatment::Smote,
         smote_k_neighbors: 3,
@@ -2444,6 +2450,7 @@ fn campaign_early_stopping_smote_reconstruct_false_gen0_and_resume_work_end_to_e
             n_iter_override: None,
             reconstruct_override: None,
             preprocessing_override: None,
+            early_stopping_override: None,
         }],
     };
     let rep1 = run_campaign(&camp_cfg).expect("gen-0 early stop campaign");
@@ -2590,4 +2597,129 @@ fn legacy_v020_result_json_and_dataset_digest_parity() {
     assert_eq!(legacy_res.best_generation, None);
     assert_eq!(legacy_res.validation_fitness, None);
     assert_eq!(legacy_res.last_generation, None);
+    assert_eq!(legacy_res.target_scaler, None);
+}
+
+#[test]
+fn v040_target_scaling_zero_leakage_reload_parity_and_analyze_metric_flag() {
+    use slim_gsgp::{summarize_campaign_metric, TargetScaler};
+
+    // 1. TargetScaler unit invariants (roundtrip + constant target).
+    let ts = TargetScaler::fit(&[100.0, 110.0, 120.0, 130.0]).unwrap();
+    assert!((ts.mean - 115.0).abs() < 1e-12);
+    let scaled = ts.transform(&[100.0, 115.0, 130.0]).unwrap();
+    assert!(scaled[1].abs() < 1e-12);
+    let restored = ts.inverse_transform(&scaled).unwrap();
+    for (a, b) in [100.0, 115.0, 130.0].iter().zip(restored.iter()) {
+        assert!((a - b).abs() < 1e-11);
+    }
+    let const_ts = TargetScaler::fit(&[42.0, 42.0, 42.0]).unwrap();
+    assert_eq!(const_ts.mean, 42.0);
+    assert_eq!(const_ts.std, 1.0);
+    assert_eq!(const_ts.transform(&[42.0]).unwrap(), vec![0.0]);
+    assert_eq!(const_ts.inverse_transform(&[0.0]).unwrap(), vec![42.0]);
+
+    // 2. End-to-end regression run with large target offset + scale_targets + validation early stopping + full reload parity.
+    let tmp = TempDir::new("v040_scale_targets");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let mut csv = String::from("x0,x1,y\n");
+    for i in 0..40usize {
+        let x0 = (i as f64) * 0.25;
+        let x1 = ((i % 7) as f64) - 3.0;
+        // Large offset (+1000) and wide scale (~200) that starves unscaled SLIM+SIG2 with ms_upper=1.
+        let y = 1000.0 + 40.0 * x0 - 15.0 * x1;
+        csv.push_str(&format!("{x0},{x1},{y}\n"));
+    }
+    fs::write(data.join("shifted.csv"), csv).unwrap();
+
+    let out = tmp.path().join("out");
+    let mut cfg = SingleRunConfig::regression_template("shifted", &data, &out);
+    cfg.pop_size = 16;
+    cfg.n_iter = 12;
+    cfg.init_depth = 3;
+    cfg.preprocessing.scale_features = true;
+    cfg.preprocessing.scale_targets = true;
+    cfg.early_stopping = EarlyStoppingConfig {
+        validation_fraction: Some(0.2),
+        patience: Some(6),
+        min_delta: 0.0,
+        target_fitness: None,
+    };
+    cfg.output = OutputConfig::with_profile(OutputProfile::Full);
+
+    let res = execute_single_run(
+        &cfg,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .expect("scaled-target regression run succeeds");
+    assert_eq!(res.status, AttemptStatus::Completed, "{:?}", res.validation);
+    assert_eq!(res.model_summary.reloaded_match, Some(true));
+    let recorded_ts = res.target_scaler.expect("target_scaler recorded");
+    assert!((recorded_ts.mean - 1195.0).abs() < 150.0);
+    assert!(recorded_ts.std > 10.0);
+
+    // 3. Campaign with secondary_metrics and CLI `analyze --metric test_r2`.
+    let camp_out = tmp.path().join("camp_out");
+    let mut camp = CampaignConfig::regression_sweep_template(&data, &camp_out);
+    camp.preprocessing.scale_features = true;
+    camp.preprocessing.scale_targets = true;
+    camp.execution.mode = ExecutionMode::Threads;
+    camp.execution.workers = 2;
+    camp.defaults.pop_size = 10;
+    camp.defaults.n_iter = 5;
+    camp.defaults.gp_lexicographic_parsimony = true;
+    camp.defaults.gp_parsimony_coefficient = 1e-4;
+    camp.output = OutputConfig::with_profile(OutputProfile::Minimal);
+    for exp in &mut camp.experiments {
+        exp.datasets = vec!["shifted".into()];
+        exp.split_seeds = vec![42, 43];
+        exp.init_depths = vec![3];
+        if exp.method == MethodKind::Slim {
+            exp.max_depths = vec![Some(9)];
+        } else if exp.method == MethodKind::Gp {
+            exp.max_depths = vec![Some(5)];
+        }
+    }
+
+    let report = run_campaign(&camp).expect("v040 regression campaign completes");
+    assert_eq!(report.completed, 8);
+
+    let default_analysis = summarize_campaign(&camp_out).unwrap();
+    assert_eq!(default_analysis.primary_metric, "test_rmse");
+    let sec_names: Vec<&str> = default_analysis
+        .secondary_metrics
+        .iter()
+        .map(|s| s.metric.as_str())
+        .collect();
+    assert_eq!(sec_names, vec!["test_r2", "test_mae"]);
+
+    let r2_analysis = summarize_campaign_metric(&camp_out, Some("test_r2")).unwrap();
+    assert_eq!(r2_analysis.primary_metric, "test_r2");
+    assert!(r2_analysis.higher_is_better);
+
+    let bin = worker_bin();
+    let custom_out = tmp.path().join("r2_out");
+    let cli = Command::new(&bin)
+        .args([
+            "analyze",
+            camp_out.to_str().unwrap(),
+            "--out-dir",
+            custom_out.to_str().unwrap(),
+            "--metric",
+            "test_r2",
+        ])
+        .output()
+        .expect("run slim_campaign analyze --metric test_r2");
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    assert!(stdout.contains("primary_metric: test_r2 (higher_is_better=true)"));
+    assert!(stdout.contains("secondary_metrics: 2"));
+    let csv = fs::read_to_string(custom_out.join("analysis.csv")).unwrap();
+    assert!(csv.contains(",test_r2,true,"));
 }

@@ -66,6 +66,7 @@ fn empty_grid(id: &str, method: MethodKind) -> ExperimentGridSpec {
         n_iter_override: None,
         reconstruct_override: None,
         preprocessing_override: None,
+        early_stopping_override: None,
     }
 }
 
@@ -368,6 +369,7 @@ fn def_003_filtered_slice_matches_unfiltered_split_hash_when_minority_encoding_d
         split_strategy: None,
         preprocessing: PreprocessingConfig {
             scale_features: false,
+            scale_targets: false,
             encode_minority_as_one: true,
             imbalance_treatment: ImbalanceTreatment::None,
             smote_k_neighbors: 5,
@@ -406,6 +408,7 @@ fn def_003_filtered_slice_matches_unfiltered_split_hash_when_minority_encoding_d
                 split_seeds: vec![42],
                 preprocessing_override: Some(PreprocessingConfig {
                     scale_features: false,
+                    scale_targets: false,
                     encode_minority_as_one: false,
                     imbalance_treatment: ImbalanceTreatment::None,
                     smote_k_neighbors: 5,

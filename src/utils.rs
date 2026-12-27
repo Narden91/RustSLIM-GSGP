@@ -662,11 +662,95 @@ mod tests {
             tournament_size: 2,
         };
         assert!(validate_common_inputs(&base).is_ok());
+
+        // Exercise core validate_common_inputs rejection branches.
         let mut bad = base;
         bad.tournament_size = MAX_TOURNAMENT_SIZE + 1;
         assert!(matches!(
             validate_common_inputs(&bad),
             Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.tournament_size = 1;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.pop_size = 0;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.n_iter = 0;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.init_depth = 1;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.init_depth = MAX_INIT_DEPTH + 1;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.tree_functions = &[];
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.tree_constants = &[];
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.tree_constants = &[f64::NAN];
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.n_jobs = 0;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.elitism = true;
+        bad.n_elites = 10;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        bad = base;
+        bad.x_test = None;
+        bad.y_test = Some(&y_te);
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidInput(_))
+        ));
+        let x_bad_cols = sample_matrix(2, 3);
+        bad = base;
+        bad.x_test = Some(&x_bad_cols);
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::ShapeMismatch { .. })
+        ));
+        let y_nan = [1.0, f64::NAN, 3.0, 4.0];
+        bad = base;
+        bad.y_train = &y_nan;
+        assert!(matches!(
+            validate_common_inputs(&bad),
+            Err(SlimError::InvalidInput(_))
         ));
 
         assert!(validate_ms_bounds(0.0, 1.0).is_ok());

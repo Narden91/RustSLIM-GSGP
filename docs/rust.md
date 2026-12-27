@@ -42,10 +42,11 @@ Set `early_stopping: EarlyStoppingConfig` on `GpConfig`, `GsgpConfig`, or `SlimC
 
 - `split_train_validation` deterministically splits `(x, y)` into sub-training and validation partitions (stratified for binary classification, uniform for regression).
 - `validate_early_stopping` checks `patience`, `min_delta`, `target_fitness`, `validation_fraction`, and class counts before training.
+- `TargetScaler` and `StandardScaler` fit strictly on training (or sub-training) partitions and transform or inverse-transform targets and features without test leakage.
 - `GpConfig` provides `parsimony_coefficient` (linear size penalty), `lexicographic_parsimony` (tie-breaking within `1e-12` by smaller node count), `covariant_parsimony` (Poli & McPhee scale-free parsimony), `erc_range`, `p_const_mutate`, `const_mutate_sigma`, and `grow_terminal_prob`.
 - `GsgpConfig::clamp_semantics` defaults to `true`, and `GsgpConfig` supports `grow_terminal_prob` and `erc_range`.
 - `SlimConfig` supports `step_strategy` (`SlimStepStrategy::{Uniform, Fitted, FittedWithReplacement}` for additive SLIM + RMSE/MSE), `informed_deflate`, `grow_terminal_prob`, and `erc_range`.
-- Direct tree builders (`create_grow_random_tree_with_options`, `create_full_random_tree_with_options`, `initialize_trees_with_options`, `mutate_tree_subtree_with_options`) accept [`TreeGrowOptions`] for dimension-invariant `Grow` sampling and continuous ERCs.
+- Direct tree builders (`slim_gsgp::tree::create_grow_random_tree_with_options`, `create_full_random_tree_with_options`, `initialize_trees_with_options`, `mutate_tree_subtree_with_options`) accept `TreeGrowOptions` for dimension-invariant `Grow` sampling and continuous ERCs.
 
 ## GP explainability and intron-filtered feature usage
 

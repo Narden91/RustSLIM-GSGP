@@ -44,7 +44,7 @@ exclude = [
     "results-*/",
     "results.*/",
     "results[0-9]*/",
-    "scripts/__pycache__/",
+    "**/__pycache__/",
     "*.csv",
 ]
 

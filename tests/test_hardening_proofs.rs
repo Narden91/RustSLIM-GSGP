@@ -601,4 +601,138 @@ fn single_run_cross_algorithm_validation_and_mixed_campaign_gating() {
             }
         }
     }
+
+    // CampaignConfig allows empty tree_constants when defaults.erc_range is set.
+    let erc_camp = CampaignConfig::from_json_str(
+        r#"{
+            "campaign_name": "erc_empty_consts",
+            "task": "regression",
+            "data_dir": "data",
+            "output_dir": "out",
+            "defaults": {
+                "tree_constants": [],
+                "erc_range": [-2.0, 2.0],
+                "prob_const": 0.4
+            },
+            "experiments": [
+                {
+                    "id": "slim_erc",
+                    "method": "slim",
+                    "datasets": ["housing"],
+                    "objectives": ["rmse"],
+                    "slim_variants": ["SLIM+SIG2"],
+                    "split_seeds": [42],
+                    "model_seeds": [1]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let (erc_specs, _) = erc_camp.expand_runs().unwrap();
+    assert_eq!(erc_specs.len(), 1);
+    erc_specs[0].config.validate().unwrap();
+}
+
+#[test]
+fn stats_observers_control_flow_break_and_memory_estimators_hold() {
+    use slim_gsgp::{
+        estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, gp_with_observer,
+        gp_with_observer_and_stats, gsgp_with_observer_and_stats, gsgp_with_stats,
+        slim_with_observer_and_stats, StopReason,
+    };
+    use std::ops::ControlFlow;
+
+    let x = Matrix::from_rows(&[
+        vec![1.0, 2.0],
+        vec![2.0, -1.0],
+        vec![-1.0, 3.0],
+        vec![0.5, 1.5],
+        vec![-2.0, -0.5],
+        vec![3.0, 0.5],
+    ])
+    .unwrap();
+    let y = vec![3.0, 1.0, 2.0, 2.0, -2.5, 3.5];
+
+    // 1. gp_with_observer captures every generation 0..=n_iter.
+    let gp_cfg = GpConfig {
+        pop_size: 8,
+        n_iter: 5,
+        init_depth: 3,
+        seed: 42,
+        ..GpConfig::default()
+    };
+    let mut gp_gens = Vec::new();
+    let _ = gp_with_observer(&x, &y, Some(&x), Some(&y), &gp_cfg, |snap| {
+        gp_gens.push(snap.generation);
+    })
+    .unwrap();
+    assert_eq!(gp_gens, vec![0, 1, 2, 3, 4, 5]);
+
+    // 2. ControlFlow::Break(()) stops GP, GSGP, and SLIM cleanly at generation 2 with accurate RunStats.
+    let (_, gp_stats) =
+        gp_with_observer_and_stats(&x, &y, Some(&x), Some(&y), &gp_cfg, |snap, _| {
+            if snap.generation >= 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(gp_stats.generations.len(), 3);
+    assert_eq!(gp_stats.generations.last().unwrap().generation, 2);
+    assert_eq!(gp_stats.stop_reason, StopReason::Completed);
+    assert!(gp_stats.total_evaluations() >= 8);
+
+    let gsgp_cfg = GsgpConfig {
+        pop_size: 8,
+        n_iter: 5,
+        init_depth: 3,
+        seed: 42,
+        ..GsgpConfig::default()
+    };
+    let (gsgp_full, gsgp_full_stats) =
+        gsgp_with_stats(&x, &y, Some(&x), Some(&y), &gsgp_cfg).unwrap();
+    assert!(gsgp_full.fitness.unwrap().is_finite());
+    assert_eq!(gsgp_full_stats.generations.len(), 6);
+    assert_eq!(gsgp_full_stats.stop_reason, StopReason::Completed);
+    let (_, gsgp_break_stats) =
+        gsgp_with_observer_and_stats(&x, &y, Some(&x), Some(&y), &gsgp_cfg, |snap, _| {
+            if snap.generation >= 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(gsgp_break_stats.generations.len(), 3);
+    assert_eq!(gsgp_break_stats.generations.last().unwrap().generation, 2);
+    assert_eq!(gsgp_break_stats.stop_reason, StopReason::Completed);
+
+    let slim_cfg = SlimConfig {
+        pop_size: 8,
+        n_iter: 5,
+        init_depth: 3,
+        seed: 42,
+        ..SlimConfig::default()
+    };
+    let (_, slim_break_stats) =
+        slim_with_observer_and_stats(&x, &y, Some(&x), Some(&y), &slim_cfg, false, |snap, _| {
+            if snap.generation >= 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(slim_break_stats.generations.len(), 3);
+    assert_eq!(slim_break_stats.generations.last().unwrap().generation, 2);
+    assert_eq!(slim_break_stats.stop_reason, StopReason::Completed);
+
+    // 3. Memory estimators return positive bounded breakdowns for GP, GSGP, and SLIM.
+    let m_gp = estimate_gp_memory(&gp_cfg, x.n_rows(), x.n_rows(), 15);
+    let m_gsgp = estimate_gsgp_memory(&gsgp_cfg, x.n_rows(), x.n_rows(), 15);
+    let m_slim = estimate_slim_memory(&slim_cfg, x.n_rows(), x.n_rows(), 15, 4);
+    assert!(m_gp.total_estimated_bytes > 0 && m_gp.baseline_8pn_bytes > 0);
+    assert!(m_gsgp.total_estimated_bytes > 0 && m_gsgp.baseline_8pn_bytes > 0);
+    assert!(m_slim.total_estimated_bytes > 0 && m_slim.baseline_8pn_bytes > 0);
 }

@@ -30,7 +30,7 @@ Zero new runtime Cargo dependencies added (retains `rand`, `rand_chacha`, `rayon
   - Added pure-Rust `friedman_test` and `FriedmanResult` (centered ANOVA sums of squares for tie-corrected $\chi^2_F$, exact Iman-Davenport $F_{ID}$, incomplete gamma $Q(a, x)$, and Demšar (2006) + Bonferroni Nemenyi $\text{CD}_{0.05}$).
   - Added `split_aggregated_pairwise` (per-split median pairing to prevent multi-seed pseudoreplication), `friedman` (`FriedmanAnalysis` and `MethodRankSummary`), and `per_dataset` (`DatasetMetricAnalysis`) to `CampaignAnalysis` and `MetricAnalysis`, plus CLI `analyze` output.
 - **Additive SLIM step-size fitting, block replacement, and informed deflation (`slim_gsgp::slim`)**
-  - Added opt-in `SlimStepStrategy::{Uniform, Fitted, FittedWithReplacement}` and `SlimConfig::informed_deflate` (validated for additive SLIM + RMSE/MSE minimization).
+  - Added opt-in `SlimStepStrategy::{Uniform, Fitted, FittedWithReplacement}` (validated for additive SLIM + RMSE/MSE minimization) and `SlimConfig::informed_deflate` (available across all SLIM variants and objectives).
   - Fitted modes solve bounded least-squares steps $a^* = \operatorname{clip}_{[l,u]}(r^\top h / h^\top h)$ with overflow/underflow scaling, redirect gen-1 `size == 1` deflates to inflate, and replace non-base blocks in place (`with_replaced_block` with exact left-fold `train_agg` and `deflates_since_refold = 0`), preserving bit-exact `n_jobs = 1` vs. `N` determinism via sequential RNG pre-draws.
 - **GP covariant parsimony and Gaussian constant mutation (`slim_gsgp::gp`)**
   - Added Poli & McPhee (2008) scale-free `covariant_parsimony` with overflow-safe selection rescaling, plus Box-Muller Gaussian constant perturbation (`p_const_mutate`, `const_mutate_sigma`) with zero RNG draws when `p_const_mutate == 0.0`.
@@ -44,7 +44,7 @@ Zero new runtime Cargo dependencies added (retains `rand`, `rand_chacha`, `rayon
   - Added binary `{0, 1}` target checks and overflow-safe mean fallbacks to `log_loss`, `balanced_log_loss`, `TiledFitnessAcc`, and `log_loss_scores`; fixed `std_dev` underflow on tiny scales (`1e-200`) used by `StandardScaler` and `TargetScaler`.
   - Fixed `validate_run_metrics` to verify `raw_scores.len() == n_test` and confusion positive counts against `saved_predictions`; flagged non-finite Youden validation scores as `INVALID_METRICS`.
   - Rejected cross-algorithm config combinations in `SingleRunConfig::validate` while scoping shared defaults by method during campaign expansion.
-- **Test suite cleanup and doc reconciliation**: Removed 8 superseded historical test files (`test_audit_regressions`, `test_challenger_probes`, `test_engine_upgrades`, `test_parity`, `test_budgets_and_memory`, `test_validate_inputs`, `test_utils`, `test_tree_sampling`), consolidated stability and fuzz proofs into `tests/test_hardening_proofs.rs`, and fixed broken doc links in `README.md`, `docs/rust.md`, and `docs/reproduction.md`.
+- **Test suite cleanup and doc reconciliation**: Removed 7 superseded tracked test files (`test_audit_regressions`, `test_challenger_probes`, `test_engine_upgrades`, `test_parity`, `test_budgets_and_memory`, `test_validate_inputs`, `test_utils`), consolidated stability and fuzz proofs into `tests/test_hardening_proofs.rs`, and fixed broken doc links in `README.md`, `docs/rust.md`, and `docs/reproduction.md`.
 
 ### Breaking Changes and Migration
 

@@ -1263,6 +1263,14 @@ fn copy_parent_offspring(
 }
 
 #[derive(Clone, Copy)]
+struct ParentResidual<'a> {
+    parent: &'a SlimIndividual,
+    agg: &'a [f64],
+    fit: f64,
+    r: &'a [f64],
+}
+
+#[derive(Clone, Copy)]
 struct ReplacementEvalCtx<'a> {
     max_depth: Option<usize>,
     ms_bounds: (f64, f64),
@@ -1272,80 +1280,78 @@ struct ReplacementEvalCtx<'a> {
     eager_x_test: Option<&'a Matrix>,
 }
 
-fn try_replace_best_candidate(
-    parent: &SlimIndividual,
-    parent_agg: &[f64],
-    parent_fit: f64,
-    r: &[f64],
-    unit_block: &SlimBlock,
-    h: &[f64],
-    replace_cands: ([usize; 2], usize),
-    rep_ctx: ReplacementEvalCtx<'_>,
-    w: &mut SlimWorkerScratch,
-) -> Result<(Option<SlimIndividual>, usize)> {
-    let (cands, n_cands) = replace_cands;
-    let train_sems = parent.train_semantics();
-    let mut r_j_buf = Vec::new();
-    let mut best: Option<(usize, f64, f64, f64)> = None;
+impl ReplacementEvalCtx<'_> {
+    fn try_replace_best_candidate(
+        self,
+        src: ParentResidual<'_>,
+        unit_block: &SlimBlock,
+        h: &[f64],
+        replace_cands: ([usize; 2], usize),
+        w: &mut SlimWorkerScratch,
+    ) -> Result<(Option<SlimIndividual>, usize)> {
+        let (cands, n_cands) = replace_cands;
+        let train_sems = src.parent.train_semantics();
+        let mut r_j_buf = Vec::new();
+        let mut best: Option<(usize, f64, f64, f64)> = None;
 
-    for &idx in &cands[..n_cands] {
-        if idx == 0 || idx >= parent.size || idx >= train_sems.len() {
-            continue;
-        }
-        if rep_ctx
-            .max_depth
-            .is_some_and(|max_d| parent.predicted_depth_with_replaced(idx, unit_block) > max_d)
-        {
-            continue;
-        }
-        if let Some((a_j, delta_scaled, max_term)) = score_replacement_candidate(
-            rep_ctx.y_train,
-            parent_agg,
-            r,
-            &train_sems[idx],
-            h,
-            &mut r_j_buf,
-            rep_ctx.ms_bounds,
-        ) {
-            if best.map_or(true, |(_, _, best_delta, best_scale)| {
-                is_better_scaled_delta(delta_scaled, max_term, best_delta, best_scale)
+        for &idx in &cands[..n_cands] {
+            if idx == 0 || idx >= src.parent.size || idx >= train_sems.len() {
+                continue;
+            }
+            if self.max_depth.is_some_and(|max_d| {
+                src.parent.predicted_depth_with_replaced(idx, unit_block) > max_d
             }) {
-                best = Some((idx, a_j, delta_scaled, max_term));
+                continue;
+            }
+            if let Some((a_j, delta_scaled, max_term)) = score_replacement_candidate(
+                self.y_train,
+                src.agg,
+                src.r,
+                &train_sems[idx],
+                h,
+                &mut r_j_buf,
+                self.ms_bounds,
+            ) {
+                if best.map_or(true, |(_, _, best_delta, best_scale)| {
+                    is_better_scaled_delta(delta_scaled, max_term, best_delta, best_scale)
+                }) {
+                    best = Some((idx, a_j, delta_scaled, max_term));
+                }
             }
         }
-    }
 
-    let Some((rep_idx, a_star, _, _)) = best else {
-        return Ok((None, 0));
-    };
-    let rep_block = block_with_ms(unit_block, a_star);
-    let scaled_sem: Vec<f64> = h.iter().map(|&v| a_star * v).collect();
-    let mut child = parent.with_replaced_block(
-        rep_idx,
-        InflatedBlock {
-            block: rep_block.clone(),
-            train_sem: scaled_sem,
-            test_sem: None,
-        },
-        rep_ctx.reconstruct,
-        rep_ctx.y_train,
-        rep_ctx.train_metric,
-        &mut w.clamp_buf,
-    )?;
+        let Some((rep_idx, a_star, _, _)) = best else {
+            return Ok((None, 0));
+        };
+        let rep_block = block_with_ms(unit_block, a_star);
+        let scaled_sem: Vec<f64> = h.iter().map(|&v| a_star * v).collect();
+        let mut child = src.parent.with_replaced_block(
+            rep_idx,
+            InflatedBlock {
+                block: rep_block.clone(),
+                train_sem: scaled_sem,
+                test_sem: None,
+            },
+            self.reconstruct,
+            self.y_train,
+            self.train_metric,
+            &mut w.clamp_buf,
+        )?;
 
-    if rep_ctx.max_depth.is_some_and(|max_d| child.depth > max_d)
-        || !child
-            .fitness
-            .is_some_and(|f| f.is_finite() && is_strictly_better_fit(f, parent_fit, true))
-    {
-        return Ok((None, 1));
-    }
+        if self.max_depth.is_some_and(|max_d| child.depth > max_d)
+            || !child
+                .fitness
+                .is_some_and(|f| f.is_finite() && is_strictly_better_fit(f, src.fit, true))
+        {
+            return Ok((None, 1));
+        }
 
-    if let (Some(parent_te), Some(xt)) = (parent.test_semantics(), rep_ctx.eager_x_test) {
-        let test_sem = rep_block.eval_with_scratch(xt, &mut w.eval, &mut w.tmp_buf)?;
-        child.attach_replaced_test_sem(parent_te, rep_idx, test_sem);
+        if let (Some(parent_te), Some(xt)) = (src.parent.test_semantics(), self.eager_x_test) {
+            let test_sem = rep_block.eval_with_scratch(xt, &mut w.eval, &mut w.tmp_buf)?;
+            child.attach_replaced_test_sem(parent_te, rep_idx, test_sem);
+        }
+        Ok((Some(child), 1))
     }
-    Ok((Some(child), 1))
 }
 
 fn evolve_generation<R: Rng>(
@@ -1575,18 +1581,15 @@ fn evolve_generation<R: Rng>(
                         train_metric: &train_metric,
                         eager_x_test,
                     };
+                    let src = ParentResidual {
+                        parent,
+                        agg: parent_agg,
+                        fit: parent_fit,
+                        r: &r,
+                    };
                     if let Some(cands) = replace_cands {
-                        let (rep_child, rep_evals) = try_replace_best_candidate(
-                            parent,
-                            parent_agg,
-                            parent_fit,
-                            &r,
-                            &unit_block,
-                            &h,
-                            cands,
-                            rep_ctx,
-                            w,
-                        )?;
+                        let (rep_child, rep_evals) =
+                            rep_ctx.try_replace_best_candidate(src, &unit_block, &h, cands, w)?;
                         evals_done += rep_evals;
                         if let Some(child) = rep_child {
                             return Ok((child, cache_update, evals_done, 0, 0));
@@ -1648,15 +1651,17 @@ fn evolve_generation<R: Rng>(
                         train_metric: &train_metric,
                         eager_x_test,
                     };
-                    let (rep_child, rep_evals) = try_replace_best_candidate(
+                    let src = ParentResidual {
                         parent,
-                        parent_agg,
-                        parent_fit,
-                        &r,
+                        agg: parent_agg,
+                        fit: parent_fit,
+                        r: &r,
+                    };
+                    let (rep_child, rep_evals) = rep_ctx.try_replace_best_candidate(
+                        src,
                         &unit_block,
                         &h,
                         replace_cands,
-                        rep_ctx,
                         w,
                     )?;
                     if let Some(child) = rep_child {

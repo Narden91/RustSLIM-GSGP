@@ -2819,7 +2819,11 @@ impl EvolutionaryDefaults {
             test_fraction: self.test_fraction,
             prob_const: self.prob_const,
             tree_functions: &self.tree_functions,
-            tree_constants: &self.tree_constants,
+            tree_constants: if self.tree_constants.is_empty() && self.erc_range.is_some() {
+                &[0.0]
+            } else {
+                &self.tree_constants
+            },
         })?;
         validate_ms_bounds(self.ms_lower, self.default_ms_upper)?;
         validate_probability("default_p_inflate", self.default_p_inflate)?;

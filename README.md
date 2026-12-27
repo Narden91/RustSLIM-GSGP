@@ -1,6 +1,6 @@
 # RustSLIM-GSGP
 
-[![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.4.0-orange?logo=rust)](Cargo.toml)
+[![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.5.0-orange?logo=rust)](Cargo.toml)
 [![Docs](https://img.shields.io/badge/docs-docs.rs-blue?logo=docs.rs)](https://docs.rs/slim_gsgp)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584?logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
@@ -12,9 +12,9 @@ Deterministic multi-threaded Rust library (`slim_gsgp`) and JSON experiment runn
 
 ## Highlights
 
-- **Three evolutionary families**: Standard GP (with optional linear and lexicographic parsimony pressure), Standard GSGP (four geometric semantic mutators, topological DAG crossover, and default `[-1e12, 1e12]` semantic clamping), and all six SLIM-GSGP variants (`SLIM+SIG2`, `SLIM+SIG1`, `SLIM+ABS`, `SLIM*SIG2`, `SLIM*SIG1`, `SLIM*ABS`).
-- **Regression, binary classification, and calibration**: Overflow-safe `mse`, `rmse`, `mae`, `mae_int`, `r2`, `sigmoid_rmse`, and `balanced_sigmoid_rmse`, plus `softplus`-stabilized `log_loss_scores`, `brier_score_scores`, Youden threshold tuning (`optimal_threshold_youden`), confusion matrices, stratified splits, feature scaling, minority encoding, and SMOTE oversampling.
-- **Leakage-free preprocessing, early stopping, and pure-Rust statistics**: Zero-leakage feature and regression target standardization (`StandardScaler`, `TargetScaler` / `preprocessing.scale_targets`), internal stratified or uniform validation splits (`EarlyStoppingConfig`) run before SMOTE and scaling across GP, GSGP, and SLIM, paired with zero-dependency `stats` (`summarize_sample` with Student-$t$ 95% CIs, exact/asymptotic `wilcoxon_signed_rank` + rank-biserial effect size, and `holm_bonferroni`).
+- **Three evolutionary families**: Standard GP (linear, lexicographic, and Poli & McPhee covariant parsimony, continuous ERCs, and Gaussian constant mutation), Standard GSGP (four geometric semantic mutators, topological DAG crossover, and default `[-1e12, 1e12]` semantic clamping), and all six SLIM-GSGP variants (`SLIM+SIG2`, `SLIM+SIG1`, `SLIM+ABS`, `SLIM*SIG2`, `SLIM*SIG1`, `SLIM*ABS`) with optional dimension-invariant `Grow` sampling (`TreeGrowOptions`), least-squares step fitting, in-place block replacement (`SlimStepStrategy`), and informed deflation.
+- **Regression, binary classification, and calibration**: Overflow-safe `mse`, `rmse`, `mae`, `mae_int`, `r2`, `sigmoid_rmse`, `balanced_sigmoid_rmse`, `log_loss`, and `balanced_log_loss`, plus `softplus`-stabilized `log_loss_scores`, `brier_score_scores`, maximum-margin Youden threshold tuning (`optimal_threshold_youden`, `preprocessing.threshold_strategy: "youden"`), confusion matrices, stratified splits, feature scaling, minority encoding, and SMOTE oversampling.
+- **Leakage-free preprocessing, early stopping, and pure-Rust statistics**: Zero-leakage feature and regression target standardization (`StandardScaler`, `TargetScaler` / `preprocessing.scale_targets`), internal stratified or uniform validation splits (`EarlyStoppingConfig`) run before SMOTE and scaling across GP, GSGP, and SLIM, paired with zero-dependency `stats` (`summarize_sample` with Student-$t$ 95% CIs, exact/asymptotic `wilcoxon_signed_rank` + rank-biserial effect size, `holm_bonferroni`, and the tie-corrected `friedman_test` with Iman-Davenport $F$ and Nemenyi CD).
 - **Thread-count-invariant determinism**: Separates sequential `ChaCha8Rng` planning from Rayon parallel tiled evaluation (`TILE = 256`) and deterministic population assembly, with five runtime dependencies and runtime AVX2+FMA sigmoid / SSE4.1 `mae_int` kernels.
 - **Model inspection and Search Trajectory Networks (STNs)**: Exact IEEE-754-safe expression simplification, infix/LaTeX/DOT/tree formatters, GP and SLIM explainability with algebraic-intron-filtered feature counts (`effective_count`), exact leave-one-block-out (LOO) block ablation, and native Genotype, Phenotype, and Structural STNs.
 - **Reproducible experiment runner**: Validate (with diagnostic warnings), run, slice, resume, and run multi-metric statistical analyses on single experiments or sweeps via `slim_campaign` (`--version`, `analyze --metric`) with SHA-256 dataset and split hashes, generation histories, and reloadable models.
@@ -42,10 +42,10 @@ Or add the dependency directly in `Cargo.toml`:
 slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
 ```
 
-Once `0.4.0` is published on crates.io:
+Once `0.5.0` is published on crates.io:
 
 ```sh
-cargo add slim_gsgp@0.4.0
+cargo add slim_gsgp@0.5.0
 ```
 
 | Feature | Default | Effect |
@@ -227,7 +227,7 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 
 | Topic | Guide |
 | --- | --- |
-| Release history and v0.4.0 changes | [CHANGELOG.md](CHANGELOG.md) |
+| Release history and v0.5.0 changes | [CHANGELOG.md](CHANGELOG.md) |
 | Install crate, features, and prebuilt binary | [docs/installation.md](docs/installation.md) |
 | Direct Rust solvers, observers, telemetry, and memory estimates | [docs/rust.md](docs/rust.md) |
 | CLI subcommands, overrides, and sweep slicing | [docs/cli.md](docs/cli.md) |
@@ -236,7 +236,7 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 | Campaign insights (v0.3.0 → v0.4.0 fixes & benchmarks) | [docs/campaign-insights.md](docs/campaign-insights.md) |
 | Output layout, confusion matrices, tree plotting, and determinism | [docs/results.md](docs/results.md) |
 | Dataset formatting, split strategies, and Liver / TELO presets | [docs/datasets.md](docs/datasets.md) · [data/README.md](data/README.md) |
-| Study figures, release reproduction, and operator studies | [docs/plotting.md](docs/plotting.md) · [docs/reproduction.md](docs/reproduction.md) · [docs/rust-study.md](docs/rust-study.md) |
+| Study figures and release reproduction | [docs/plotting.md](docs/plotting.md) · [docs/reproduction.md](docs/reproduction.md) |
 | Third-party dataset attributions and redistribution terms | [docs/redistribution.md](docs/redistribution.md) |
 
 ## Citation
@@ -248,7 +248,7 @@ If you use `RustSLIM-GSGP` (`slim_gsgp`) in academic work, cite the software and
   author  = {Nardone, Emanuele},
   title   = {RustSlimGSGP: Deterministic Multi-Threaded SLIM-GSGP with Block Ablation and Search Trajectory Networks},
   year    = {2026},
-  version = {0.4.0},
+  version = {0.5.0},
   note    = {Rust crate \texttt{slim\_gsgp}; manuscript in preparation for ACM Trans. Evol. Learn. Optim.}
 }
 ```

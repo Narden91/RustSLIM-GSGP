@@ -788,6 +788,43 @@ USAGE:
             cmp.significant_05
         );
     }
+    if !analysis.split_aggregated_pairwise.is_empty() {
+        println!(
+            "split_aggregated_pairwise: {}",
+            analysis.split_aggregated_pairwise.len()
+        );
+        for cmp in &analysis.split_aggregated_pairwise {
+            println!(
+                "  {} vs {}: n_pairs={}, w={:.4}, p={:.4e}, p_adj={:.4e}, r_rb={:.4}, sig_05={}",
+                cmp.group_a,
+                cmp.group_b,
+                cmp.n_pairs,
+                cmp.wilcoxon.w_stat,
+                cmp.wilcoxon.p_value,
+                cmp.p_adjusted,
+                cmp.wilcoxon.rank_biserial,
+                cmp.significant_05
+            );
+        }
+    }
+    if let Some(friedman) = &analysis.friedman {
+        println!(
+            "friedman: n_blocks={}, n_methods={}, chi2={:.4}, p_chi2={:.4e}, iman_davenport_f={:.4}, p_f={:.4e}, nemenyi_cd_05={:.4}",
+            friedman.result.n_blocks,
+            friedman.result.n_methods,
+            friedman.result.chi2_stat,
+            friedman.result.p_value_chi2,
+            friedman.result.iman_davenport_f,
+            friedman.result.p_value_f,
+            friedman.result.nemenyi_cd_05
+        );
+        for rank in &friedman.method_ranks {
+            println!(
+                "  {}: avg_rank={:.4}, wins={}, ties={}, losses={}",
+                rank.group, rank.avg_rank, rank.wins, rank.ties, rank.losses
+            );
+        }
+    }
     if !analysis.secondary_metrics.is_empty() {
         println!("secondary_metrics: {}", analysis.secondary_metrics.len());
         for sec in &analysis.secondary_metrics {

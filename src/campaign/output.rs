@@ -558,6 +558,7 @@ mod tests {
             best_generation: None,
             validation_fitness: None,
             last_generation: None,
+            decision_threshold: None,
         }
     }
 

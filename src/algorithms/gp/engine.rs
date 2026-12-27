@@ -14,10 +14,11 @@ use crate::selection::{
     tournament_select_index, tournament_select_index_with_size,
 };
 use crate::tree::{
-    crossover_trees, crossover_trees_bounded_counted, initialize_trees, mutate_tree_subtree,
-    mutate_tree_subtree_bounded_counted, EvalScratch, ExprKey, TreeSpec,
+    crossover_trees, crossover_trees_bounded_counted, initialize_trees_with_options,
+    mutate_tree_subtree_bounded_counted_with_options, mutate_tree_subtree_with_options,
+    EvalScratch, ExprKey, ExprNode, TreeGrowOptions, TreeSpec,
 };
-use crate::types::{Matrix, Result};
+use crate::types::{FunctionOp, Matrix, Result, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -667,11 +668,12 @@ fn initialize_population<R: Rng>(
     rng: &mut R,
 ) -> Result<(GpPopulation, f64, GpEvalCounts)> {
     let start = Instant::now();
-    let initial_trees = initialize_trees(
+    let initial_trees = initialize_trees_with_options(
         ctx.config.initializer,
         ctx.config.pop_size,
         ctx.config.init_depth,
         &ctx.spec,
+        ctx.config.grow_options(),
         rng,
     );
     let mut population = GpPopulation::new(
@@ -768,6 +770,214 @@ fn evolve_generation<R: Rng>(
     Ok((next_pop, gen_elapsed, eval_counts, breed_stats))
 }
 
+fn compute_covariant_parsimony_coeff(
+    fits: &[f64],
+    individuals: &[GpIndividual],
+    minimization: bool,
+) -> f64 {
+    let mut m = 0usize;
+    let mut sum_l = 0.0_f64;
+    let mut sum_f = 0.0_f64;
+    let mut max_abs_f = 0.0_f64;
+    let mut min_f = f64::INFINITY;
+    let mut max_f = f64::NEG_INFINITY;
+
+    for (&fit, ind) in fits.iter().zip(individuals) {
+        if fit.is_finite() {
+            m += 1;
+            sum_l += ind.node_count as f64;
+            sum_f += fit;
+            max_abs_f = max_abs_f.max(fit.abs());
+            if fit < min_f {
+                min_f = fit;
+            }
+            if fit > max_f {
+                max_f = fit;
+            }
+        }
+    }
+
+    // Exact constant-fitness short-circuit prevents spurious 1-ULP mean rounding noise.
+    if m < 2 || max_abs_f == 0.0 || min_f == max_f {
+        return 0.0;
+    }
+
+    let m_f = m as f64;
+    let mean_l = sum_l / m_f;
+    let mean_f = if sum_f.is_finite() {
+        sum_f / m_f
+    } else {
+        let scaled_sum_f: f64 = fits
+            .iter()
+            .filter(|&&fit| fit.is_finite())
+            .map(|&fit| fit / max_abs_f)
+            .sum();
+        max_abs_f * (scaled_sum_f / m_f)
+    };
+    if !mean_f.is_finite() {
+        return 0.0;
+    }
+
+    let mut scale_f = 0.0_f64;
+    for &fit in fits {
+        if fit.is_finite() {
+            let dev = (fit - mean_f).abs();
+            if !dev.is_finite() {
+                scale_f = f64::INFINITY;
+                break;
+            }
+            if dev > scale_f {
+                scale_f = dev;
+            }
+        }
+    }
+    if scale_f == 0.0 {
+        return 0.0;
+    }
+
+    let mut cov_lf_tilde = 0.0_f64;
+    let mut var_l = 0.0_f64;
+
+    if scale_f.is_finite() {
+        for (&fit, ind) in fits.iter().zip(individuals) {
+            if fit.is_finite() {
+                let dl = (ind.node_count as f64) - mean_l;
+                let df_tilde = (fit - mean_f) / scale_f;
+                cov_lf_tilde += dl * df_tilde;
+                var_l += dl * dl;
+            }
+        }
+        if var_l <= 0.0 || !var_l.is_finite() || !cov_lf_tilde.is_finite() {
+            return 0.0;
+        }
+        let slope = (cov_lf_tilde / var_l) * scale_f;
+        let c_t = if minimization { -slope } else { slope };
+        if c_t.is_finite() && c_t > 0.0 {
+            c_t
+        } else {
+            0.0
+        }
+    } else {
+        let mean_f_scaled = mean_f / max_abs_f;
+        for (&fit, ind) in fits.iter().zip(individuals) {
+            if fit.is_finite() {
+                let dl = (ind.node_count as f64) - mean_l;
+                let df_tilde = (fit / max_abs_f) - mean_f_scaled;
+                cov_lf_tilde += dl * df_tilde;
+                var_l += dl * dl;
+            }
+        }
+        if var_l <= 0.0 || !var_l.is_finite() || !cov_lf_tilde.is_finite() {
+            return 0.0;
+        }
+        let slope = (cov_lf_tilde / var_l) * max_abs_f;
+        let c_t = if minimization { -slope } else { slope };
+        if c_t.is_finite() && c_t > 0.0 {
+            c_t
+        } else {
+            0.0
+        }
+    }
+}
+
+fn build_parsimony_selection_fits(
+    fits: &[f64],
+    individuals: &[GpIndividual],
+    linear_coeff: f64,
+    cov_coeff: f64,
+    minimization: bool,
+) -> Option<Vec<f64>> {
+    if linear_coeff <= 0.0 && cov_coeff <= 0.0 {
+        return None;
+    }
+
+    let max_nodes_f = individuals
+        .iter()
+        .map(|ind| ind.node_count)
+        .max()
+        .unwrap_or(0) as f64;
+    let max_abs_fit = fits
+        .iter()
+        .filter(|f| f.is_finite())
+        .fold(0.0_f64, |acc, &f| acc.max(f.abs()));
+    let effective = linear_coeff + cov_coeff;
+    let max_pen = effective * max_nodes_f;
+
+    // Fast path: bit-exact unscaled evaluation whenever no finite score can overflow.
+    if effective.is_finite()
+        && max_pen.is_finite()
+        && max_abs_fit <= f64::MAX * 0.25
+        && max_pen <= f64::MAX * 0.25
+    {
+        return Some(
+            fits.iter()
+                .zip(individuals)
+                .map(|(&fit, ind)| {
+                    if !fit.is_finite() {
+                        // Never turn -Inf/+Inf into NaN via Inf - Inf.
+                        fit
+                    } else {
+                        let penalty = effective * (ind.node_count as f64);
+                        if minimization {
+                            fit + penalty
+                        } else {
+                            fit - penalty
+                        }
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    // Overflow-safe rescaling preserves exact relative ordering across all finite individuals.
+    let max_c = linear_coeff.max(cov_coeff);
+    let max_nodes_pos = max_nodes_f.max(1.0);
+    let pen_scale = max_c * max_nodes_pos;
+    if pen_scale.is_finite() {
+        let s = max_abs_fit.max(pen_scale);
+        let c_scaled = (linear_coeff / s) + (cov_coeff / s);
+        Some(
+            fits.iter()
+                .zip(individuals)
+                .map(|(&fit, ind)| {
+                    if !fit.is_finite() {
+                        fit
+                    } else {
+                        let fit_s = fit / s;
+                        let pen_s = c_scaled * (ind.node_count as f64);
+                        if minimization {
+                            fit_s + pen_s
+                        } else {
+                            fit_s - pen_s
+                        }
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        // Even `max_c * max_nodes` overflows f64::MAX: divide sequentially by `max_c` then `max_nodes_pos`.
+        let c_unit = (linear_coeff / max_c) + (cov_coeff / max_c);
+        Some(
+            fits.iter()
+                .zip(individuals)
+                .map(|(&fit, ind)| {
+                    if !fit.is_finite() {
+                        fit
+                    } else {
+                        let fit_s = (fit / max_c) / max_nodes_pos;
+                        let pen_s = c_unit * ((ind.node_count as f64) / max_nodes_pos);
+                        if minimization {
+                            fit_s + pen_s
+                        } else {
+                            fit_s - pen_s
+                        }
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
 fn breed_population<R: Rng>(
     population: &GpPopulation,
     elites: Vec<GpIndividual>,
@@ -777,25 +987,22 @@ fn breed_population<R: Rng>(
     rng: &mut R,
     mut parents: Option<&mut Vec<[usize; 2]>>,
 ) -> (GpPopulation, GpBreedStats) {
-    let selection_fits: Option<Vec<f64>> = if parsimony_coeff > 0.0 {
-        Some(
-            population
-                .fit
-                .iter()
-                .zip(&population.individuals)
-                .map(|(&fit, ind)| {
-                    let penalty = parsimony_coeff * (ind.node_count as f64);
-                    if config.minimization {
-                        fit + penalty
-                    } else {
-                        fit - penalty
-                    }
-                })
-                .collect(),
+    let c_t = if config.covariant_parsimony {
+        compute_covariant_parsimony_coeff(
+            &population.fit,
+            &population.individuals,
+            config.minimization,
         )
     } else {
-        None
+        0.0
     };
+    let selection_fits = build_parsimony_selection_fits(
+        &population.fit,
+        &population.individuals,
+        parsimony_coeff,
+        c_t,
+        config.minimization,
+    );
     let fits_for_selection = selection_fits.as_deref().unwrap_or(&population.fit);
     let node_counts: Option<Vec<usize>> = if config.lexicographic_parsimony {
         Some(
@@ -925,6 +1132,9 @@ fn breed_mutation<R: Rng>(
         config.init_depth,
         config.max_depth,
         spec,
+        config.grow_options(),
+        config.p_const_mutate,
+        config.const_mutate_sigma,
         rng,
     );
     offspring.push(child);
@@ -976,6 +1186,90 @@ fn push_crossover_children<R: Rng>(
     (false, retries, 1 + usize::from(need_second))
 }
 
+fn count_constants(expr: &ExprNode) -> usize {
+    let mut count = 0usize;
+    let mut cur = expr;
+    let mut small = [expr; 32];
+    let mut small_len = 0usize;
+    let mut overflow: Vec<&ExprNode> = Vec::new();
+
+    loop {
+        match cur {
+            ExprNode::Constant(_) => count += 1,
+            ExprNode::Terminal(_) => {}
+            ExprNode::Binary { left, right, .. } => {
+                if overflow.is_empty() && small_len < small.len() {
+                    small[small_len] = right;
+                    small_len += 1;
+                } else {
+                    overflow.push(right);
+                }
+                cur = left;
+                continue;
+            }
+        }
+        if let Some(next) = overflow.pop() {
+            cur = next;
+        } else if small_len > 0 {
+            small_len -= 1;
+            cur = small[small_len];
+        } else {
+            return count;
+        }
+    }
+}
+
+fn perturb_kth_constant(expr: &ExprNode, target_k: usize, delta: f64) -> ExprNode {
+    enum Frame<'a> {
+        Visit(&'a ExprNode),
+        Build(FunctionOp),
+    }
+
+    let mut frames = Vec::with_capacity(64);
+    let mut values: Vec<ExprNode> = Vec::with_capacity(64);
+    let mut seen = 0usize;
+    frames.push(Frame::Visit(expr));
+
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Visit(node) => {
+                if seen > target_k {
+                    values.push(node.clone());
+                    continue;
+                }
+                match node {
+                    ExprNode::Terminal(i) => values.push(ExprNode::Terminal(*i)),
+                    ExprNode::Constant(c) => {
+                        let val = if seen == target_k {
+                            (*c + delta).clamp(CLAMP_MIN, CLAMP_MAX)
+                        } else {
+                            *c
+                        };
+                        seen += 1;
+                        values.push(ExprNode::Constant(val));
+                    }
+                    ExprNode::Binary { op, left, right } => {
+                        frames.push(Frame::Build(*op));
+                        frames.push(Frame::Visit(right));
+                        frames.push(Frame::Visit(left));
+                    }
+                }
+            }
+            Frame::Build(op) => {
+                let right = values.pop().expect("right child built");
+                let left = values.pop().expect("left child built");
+                values.push(ExprNode::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                });
+            }
+        }
+    }
+
+    values.pop().expect("perturbed root node")
+}
+
 #[cfg(test)]
 fn perform_mutation<R: Rng>(
     parent: &GpIndividual,
@@ -984,30 +1278,64 @@ fn perform_mutation<R: Rng>(
     spec: &TreeSpec<'_>,
     rng: &mut R,
 ) -> GpIndividual {
-    perform_mutation_counted(parent, init_depth, max_depth, spec, rng).0
+    perform_mutation_counted(
+        parent,
+        init_depth,
+        max_depth,
+        spec,
+        TreeGrowOptions::default(),
+        0.0,
+        0.1,
+        rng,
+    )
+    .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn perform_mutation_counted<R: Rng>(
     parent: &GpIndividual,
     init_depth: usize,
     max_depth: Option<usize>,
     spec: &TreeSpec<'_>,
+    grow_options: TreeGrowOptions,
+    p_const_mutate: f64,
+    const_mutate_sigma: f64,
     rng: &mut R,
 ) -> (GpIndividual, usize, usize) {
+    if p_const_mutate > 0.0 && rng.gen::<f64>() < p_const_mutate {
+        let n_consts = count_constants(&parent.expr);
+        if n_consts > 0 {
+            let target_k = rng.gen_range(0..n_consts);
+            let u1 = rng.gen::<f64>().max(f64::MIN_POSITIVE);
+            let u2 = rng.gen::<f64>();
+            let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            let delta = const_mutate_sigma * z;
+            let mutated = perturb_kth_constant(&parent.expr, target_k, delta);
+            return (GpIndividual::from_expr(mutated), 0, 0);
+        }
+    }
+
     let Some(limit) = max_depth else {
         return (
-            GpIndividual::from_expr(mutate_tree_subtree(&parent.expr, init_depth, spec, rng)),
+            GpIndividual::from_expr(mutate_tree_subtree_with_options(
+                &parent.expr,
+                init_depth,
+                spec,
+                grow_options,
+                rng,
+            )),
             0,
             0,
         );
     };
 
-    let (result, retries) = mutate_tree_subtree_bounded_counted(
+    let (result, retries) = mutate_tree_subtree_bounded_counted_with_options(
         &parent.expr,
         parent.node_count,
         init_depth,
         limit,
         spec,
+        grow_options,
         MAX_OPERATOR_RETRIES,
         rng,
     );
@@ -1228,5 +1556,446 @@ mod tests {
             elite_lazy.test_fitness.unwrap().to_bits(),
             elite_logged.test_fitness.unwrap().to_bits()
         );
+    }
+
+    fn make_ind(nodes: usize, fit: f64) -> (GpIndividual, f64) {
+        assert!(
+            nodes >= 1 && nodes % 2 == 1,
+            "binary tree node count is odd"
+        );
+        let mut expr = ExprNode::Terminal(0);
+        for _ in 0..(nodes - 1) / 2 {
+            expr = ExprNode::Binary {
+                op: FunctionOp::Add,
+                left: Box::new(expr),
+                right: Box::new(ExprNode::Terminal(1)),
+            };
+        }
+        let mut ind = GpIndividual::from_expr(expr);
+        ind.fitness = Some(fit);
+        assert_eq!(ind.node_count, nodes);
+        (ind, fit)
+    }
+
+    #[test]
+    fn covariant_parsimony_signs_guards_and_scale_invariance() {
+        // Minimization: negative Cov(L, F) -> c_t = -Cov(L, F) / Var(L) > 0.
+        let pairs_min = [
+            make_ind(1, 10.0),
+            make_ind(3, 7.0),
+            make_ind(5, 4.0),
+            make_ind(7, 1.0),
+        ];
+        let inds_min: Vec<GpIndividual> = pairs_min.iter().map(|(i, _)| i.clone()).collect();
+        let fits_min: Vec<f64> = pairs_min.iter().map(|(_, f)| *f).collect();
+        let c_min = compute_covariant_parsimony_coeff(&fits_min, &inds_min, true);
+        assert!((c_min - 1.5).abs() < 1e-12, "expected 1.5, got {c_min}");
+
+        // Under minimization, positive Cov(L, F) (bigger trees already worse) clamps to 0.0.
+        assert_eq!(
+            compute_covariant_parsimony_coeff(&fits_min, &inds_min, false),
+            0.0
+        );
+
+        // Maximization: positive Cov(L, F) -> c_t = +Cov(L, F) / Var(L) > 0.
+        let pairs_max = [
+            make_ind(1, 1.0),
+            make_ind(3, 4.0),
+            make_ind(5, 7.0),
+            make_ind(7, 10.0),
+        ];
+        let inds_max: Vec<GpIndividual> = pairs_max.iter().map(|(i, _)| i.clone()).collect();
+        let fits_max: Vec<f64> = pairs_max.iter().map(|(_, f)| *f).collect();
+        let c_max = compute_covariant_parsimony_coeff(&fits_max, &inds_max, false);
+        assert!((c_max - 1.5).abs() < 1e-12, "expected 1.5, got {c_max}");
+        assert_eq!(
+            compute_covariant_parsimony_coeff(&fits_max, &inds_max, true),
+            0.0
+        );
+
+        // Non-finite individuals are ignored without affecting finite c_t.
+        let mut inds_nan = inds_min.clone();
+        let mut fits_nan = fits_min.clone();
+        inds_nan.push(make_ind(9, f64::NAN).0);
+        fits_nan.push(f64::NAN);
+        inds_nan.push(make_ind(11, f64::INFINITY).0);
+        fits_nan.push(f64::INFINITY);
+        inds_nan.push(make_ind(13, f64::NEG_INFINITY).0);
+        fits_nan.push(f64::NEG_INFINITY);
+        let c_nan = compute_covariant_parsimony_coeff(&fits_nan, &inds_nan, true);
+        assert!((c_nan - 1.5).abs() < 1e-12, "expected 1.5, got {c_nan}");
+
+        // Fewer than 2 finite individuals -> 0.0.
+        assert_eq!(
+            compute_covariant_parsimony_coeff(&[1.0, f64::NAN], &inds_min[..2], true),
+            0.0
+        );
+
+        // Var(L) == 0 guard -> 0.0.
+        let same_len_inds = vec![make_ind(3, 1.0).0, make_ind(3, 5.0).0, make_ind(3, 9.0).0];
+        assert_eq!(
+            compute_covariant_parsimony_coeff(&[1.0, 5.0, 9.0], &same_len_inds, true),
+            0.0
+        );
+
+        // Overflow safety on huge finite fitnesses.
+        let huge_fits = [1e307, 7e306, 4e306, 1e306];
+        let c_huge = compute_covariant_parsimony_coeff(&huge_fits, &inds_min, true);
+        assert!(c_huge.is_finite() && c_huge > 0.0);
+
+        // 10^3 target scaling invariance: c_t scales by 10^3 and selection rankings stay identical.
+        let raw_pairs = [
+            make_ind(1, 5.2),
+            make_ind(3, 4.1),
+            make_ind(5, 2.3),
+            make_ind(7, 1.9),
+            make_ind(9, 1.5),
+        ];
+        let inds_scale: Vec<GpIndividual> = raw_pairs.iter().map(|(i, _)| i.clone()).collect();
+        let fits_1: Vec<f64> = raw_pairs.iter().map(|(_, f)| *f).collect();
+        let fits_1k: Vec<f64> = fits_1.iter().map(|&f| f * 1000.0).collect();
+
+        let c_1 = compute_covariant_parsimony_coeff(&fits_1, &inds_scale, true);
+        let c_1k = compute_covariant_parsimony_coeff(&fits_1k, &inds_scale, true);
+        assert!(c_1 > 0.0);
+        assert!(((c_1k / c_1) - 1000.0).abs() < 1e-9);
+
+        let sel_1: Vec<f64> = fits_1
+            .iter()
+            .zip(&inds_scale)
+            .map(|(&f, i)| f + c_1 * i.node_count as f64)
+            .collect();
+        let sel_1k: Vec<f64> = fits_1k
+            .iter()
+            .zip(&inds_scale)
+            .map(|(&f, i)| f + c_1k * i.node_count as f64)
+            .collect();
+        for a in 0..sel_1.len() {
+            for b in 0..sel_1.len() {
+                assert_eq!(
+                    sel_1[a].total_cmp(&sel_1[b]),
+                    sel_1k[a].total_cmp(&sel_1k[b])
+                );
+            }
+        }
+
+        // End-to-end pedigree invariance under 10^3 scaling of linear homogeneous problem.
+        let x1 = Matrix::from_rows(&[
+            vec![1.0, 2.0],
+            vec![2.0, 0.5],
+            vec![3.0, 1.5],
+            vec![4.0, 3.0],
+            vec![5.0, 2.5],
+        ])
+        .unwrap();
+        let y1: Vec<f64> = (0..x1.n_rows())
+            .map(|r| 2.0 * x1.get(r, 0) + x1.get(r, 1))
+            .collect();
+        let x1k = Matrix::from_rows(
+            &(0..x1.n_rows())
+                .map(|r| vec![x1.get(r, 0) * 1000.0, x1.get(r, 1) * 1000.0])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let y1k: Vec<f64> = y1.iter().map(|&v| v * 1000.0).collect();
+
+        let cov_cfg = GpConfig {
+            pop_size: 20,
+            n_iter: 6,
+            init_depth: 4,
+            max_depth: Some(7),
+            prob_const: 0.0,
+            tree_functions: vec![FunctionOp::Add, FunctionOp::Subtract],
+            covariant_parsimony: true,
+            seed: 42,
+            ..GpConfig::default()
+        };
+        let ped1 = gp_pedigree(&x1, &y1, &cov_cfg, 0.0, |_| {}).unwrap();
+        let ped1k = gp_pedigree(&x1k, &y1k, &cov_cfg, 0.0, |_| {}).unwrap();
+        assert_eq!(ped1.parents, ped1k.parents);
+        assert_eq!(ped1.best, ped1k.best);
+    }
+
+    #[test]
+    fn constant_mutation_zero_rng_parity_perturbation_and_deep_safety() {
+        let funcs = FunctionOp::default_set();
+        let consts = crate::types::default_constants();
+        let spec = TreeSpec {
+            functions: &funcs,
+            n_features: 3,
+            constants: &consts,
+            prob_const: 0.4,
+        };
+        let parent = GpIndividual::from_expr(ExprNode::Binary {
+            op: FunctionOp::Multiply,
+            left: Box::new(ExprNode::Binary {
+                op: FunctionOp::Add,
+                left: Box::new(ExprNode::Terminal(0)),
+                right: Box::new(ExprNode::Constant(2.0)),
+            }),
+            right: Box::new(ExprNode::Binary {
+                op: FunctionOp::Subtract,
+                left: Box::new(ExprNode::Terminal(1)),
+                right: Box::new(ExprNode::Constant(-3.0)),
+            }),
+        });
+
+        // 1. p_const_mutate == 0.0 consumes zero extra RNG draws vs legacy perform_mutation.
+        let mut r_legacy = ChaCha8Rng::seed_from_u64(999);
+        let mut r_v05 = ChaCha8Rng::seed_from_u64(999);
+        let c_legacy = perform_mutation(&parent, 3, Some(6), &spec, &mut r_legacy);
+        let (c_v05, retries, fallbacks) = perform_mutation_counted(
+            &parent,
+            3,
+            Some(6),
+            &spec,
+            TreeGrowOptions::default(),
+            0.0,
+            0.5,
+            &mut r_v05,
+        );
+        assert_eq!(retries, 0);
+        assert_eq!(fallbacks, 0);
+        assert_eq!(c_legacy.expr, c_v05.expr);
+        assert_eq!(r_legacy.gen::<u64>(), r_v05.gen::<u64>());
+
+        // 2. p_const_mutate == 1.0 with sigma > 0 perturbs exactly one constant leaf while preserving shape.
+        let mut r_pert = ChaCha8Rng::seed_from_u64(1234);
+        let mut first_changed = 0usize;
+        let mut second_changed = 0usize;
+        for _ in 0..40 {
+            let (child, ret, fb) = perform_mutation_counted(
+                &parent,
+                3,
+                Some(6),
+                &spec,
+                TreeGrowOptions::default(),
+                1.0,
+                0.5,
+                &mut r_pert,
+            );
+            assert_eq!(ret, 0);
+            assert_eq!(fb, 0);
+            assert_eq!(child.node_count, parent.node_count);
+            assert_eq!(child.depth, parent.depth);
+            if let ExprNode::Binary { left, right, .. } = &child.expr {
+                let c0 = match left.as_ref() {
+                    ExprNode::Binary { right, .. } => match right.as_ref() {
+                        ExprNode::Constant(v) => *v,
+                        _ => panic!("expected left constant"),
+                    },
+                    _ => panic!("expected left binary"),
+                };
+                let c1 = match right.as_ref() {
+                    ExprNode::Binary { right, .. } => match right.as_ref() {
+                        ExprNode::Constant(v) => *v,
+                        _ => panic!("expected right constant"),
+                    },
+                    _ => panic!("expected right binary"),
+                };
+                assert!(c0.is_finite() && (CLAMP_MIN..=CLAMP_MAX).contains(&c0));
+                assert!(c1.is_finite() && (CLAMP_MIN..=CLAMP_MAX).contains(&c1));
+                if c0 != 2.0 {
+                    assert_eq!(c1, -3.0);
+                    first_changed += 1;
+                } else if c1 != -3.0 {
+                    second_changed += 1;
+                }
+            } else {
+                panic!("expected binary root");
+            }
+        }
+        assert!(first_changed > 5 && second_changed > 5);
+
+        // 3. p_const_mutate == 1.0 with sigma == 0.0 is an exact no-op on constants in bounds.
+        let (noop_child, ret, fb) = perform_mutation_counted(
+            &parent,
+            3,
+            Some(6),
+            &spec,
+            TreeGrowOptions::default(),
+            1.0,
+            0.0,
+            &mut r_pert,
+        );
+        assert_eq!(ret, 0);
+        assert_eq!(fb, 0);
+        assert_eq!(noop_child.expr, parent.expr);
+
+        // 4. Tree with no constants falls back to subtree mutation even when p_const_mutate == 1.0.
+        let no_const_parent = GpIndividual::from_expr(ExprNode::Binary {
+            op: FunctionOp::Add,
+            left: Box::new(ExprNode::Terminal(0)),
+            right: Box::new(ExprNode::Terminal(1)),
+        });
+        let (fallback_child, _, _) = perform_mutation_counted(
+            &no_const_parent,
+            3,
+            Some(4),
+            &spec,
+            TreeGrowOptions::default(),
+            1.0,
+            0.5,
+            &mut r_pert,
+        );
+        assert!(fallback_child.depth <= 4);
+
+        // 5. Deep tree (> RECURSIVE_DEPTH_LIMIT) constant perturbation is stack-safe.
+        let mut deep_expr = ExprNode::Constant(1.0);
+        for _ in 0..80 {
+            deep_expr = ExprNode::Binary {
+                op: FunctionOp::Add,
+                left: Box::new(deep_expr),
+                right: Box::new(ExprNode::Terminal(0)),
+            };
+        }
+        assert_eq!(count_constants(&deep_expr), 1);
+        let deep_mut = perturb_kth_constant(&deep_expr, 0, 2.5);
+        assert_eq!(deep_mut.depth(), 81);
+        assert_eq!(count_constants(&deep_mut), 1);
+        let mut cur = &deep_mut;
+        while let ExprNode::Binary { left, .. } = cur {
+            cur = left;
+        }
+        assert_eq!(*cur, ExprNode::Constant(3.5));
+    }
+
+    #[test]
+    fn default_parity_erc_and_thread_invariance_with_v05_features() {
+        let x_train = Matrix::from_rows(&[
+            vec![1.0, 2.0, 0.5, -1.0],
+            vec![2.0, 1.0, 1.5, 0.5],
+            vec![3.0, 4.0, 2.5, -0.5],
+            vec![4.0, 3.0, 3.5, 1.5],
+            vec![5.0, 6.0, 4.5, -2.0],
+            vec![6.0, 5.0, 5.5, 2.0],
+        ])
+        .unwrap();
+        let y_train = vec![3.5, 4.5, 9.5, 10.5, 15.5, 16.5];
+        let x_test =
+            Matrix::from_rows(&[vec![2.5, 3.5, 1.0, 0.0], vec![7.0, 8.0, 6.0, 1.0]]).unwrap();
+        let y_test = vec![7.0, 21.0];
+
+        // 1. Thread-count invariance (n_jobs = 1 vs 4) with all v0.5 GP features enabled (minimization).
+        let v05_min_1 = GpConfig {
+            pop_size: 24,
+            n_iter: 6,
+            init_depth: 4,
+            max_depth: Some(8),
+            prob_const: 0.4,
+            covariant_parsimony: true,
+            erc_range: Some((-3.0, 3.0)),
+            p_const_mutate: 0.4,
+            const_mutate_sigma: 0.25,
+            grow_terminal_prob: Some(0.5),
+            seed: 2026,
+            n_jobs: 1,
+            ..GpConfig::default()
+        };
+        let v05_min_4 = GpConfig {
+            n_jobs: 4,
+            ..v05_min_1.clone()
+        };
+        let e1 = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &v05_min_1).unwrap();
+        let e4 = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &v05_min_4).unwrap();
+        assert_eq!(e1.expr, e4.expr);
+        assert_eq!(e1.fitness.unwrap().to_bits(), e4.fitness.unwrap().to_bits());
+        assert_eq!(
+            e1.test_fitness.unwrap().to_bits(),
+            e4.test_fitness.unwrap().to_bits()
+        );
+        assert_eq!(e1.predict(&x_test).unwrap(), e4.predict(&x_test).unwrap());
+
+        // 2. Thread-count invariance under R2 maximization + covariant parsimony.
+        let v05_max_1 = GpConfig {
+            minimization: false,
+            fitness_function: crate::types::FitnessMetric::Builtin(crate::types::FitnessKind::R2),
+            n_jobs: 1,
+            ..v05_min_1.clone()
+        };
+        let v05_max_4 = GpConfig {
+            n_jobs: 4,
+            ..v05_max_1.clone()
+        };
+        let m1 = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &v05_max_1).unwrap();
+        let m4 = gp(&x_train, &y_train, Some(&x_test), Some(&y_test), &v05_max_4).unwrap();
+        assert_eq!(m1.expr, m4.expr);
+        assert_eq!(m1.fitness.unwrap().to_bits(), m4.fitness.unwrap().to_bits());
+
+        // 3. ERC sampling produces continuous non-integer constants in [-3.0, 3.0].
+        fn collect_consts(node: &ExprNode, out: &mut Vec<f64>) {
+            match node {
+                ExprNode::Constant(c) => out.push(*c),
+                ExprNode::Terminal(_) => {}
+                ExprNode::Binary { left, right, .. } => {
+                    collect_consts(left, out);
+                    collect_consts(right, out);
+                }
+            }
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+        let spec = TreeSpec {
+            functions: &v05_min_1.tree_functions,
+            n_features: x_train.n_cols(),
+            constants: &v05_min_1.tree_constants,
+            prob_const: v05_min_1.prob_const,
+        };
+        let init_trees = initialize_trees_with_options(
+            v05_min_1.initializer,
+            30,
+            v05_min_1.init_depth,
+            &spec,
+            v05_min_1.grow_options(),
+            &mut rng,
+        );
+        let mut sampled_consts = Vec::new();
+        for t in &init_trees {
+            collect_consts(t, &mut sampled_consts);
+        }
+        assert!(!sampled_consts.is_empty());
+        assert!(sampled_consts.iter().any(|c| c.fract() != 0.0));
+        assert!(sampled_consts
+            .iter()
+            .all(|&c| c.is_finite() && (-3.0..3.0).contains(&c)));
+    }
+
+    #[test]
+    fn covariant_parsimony_constant_fitness_is_exact_zero_and_selection_never_overflows() {
+        let small = GpIndividual::from_expr(ExprNode::Terminal(0)); // 1 node
+        let med = GpIndividual::from_expr(ExprNode::Binary {
+            op: FunctionOp::Add,
+            left: Box::new(ExprNode::Terminal(0)),
+            right: Box::new(ExprNode::Terminal(1)),
+        }); // 3 nodes
+        let large = GpIndividual::from_expr(ExprNode::Binary {
+            op: FunctionOp::Add,
+            left: Box::new(med.expr.clone()),
+            right: Box::new(ExprNode::Terminal(0)),
+        }); // 5 nodes
+
+        // Constant fitness [0.1, 0.1, 0.1] with varying sizes must produce exact c_t = 0.0.
+        let const_inds = vec![med.clone(), med.clone(), large.clone()];
+        assert_eq!(
+            compute_covariant_parsimony_coeff(&[0.1, 0.1, 0.1], &const_inds, true),
+            0.0
+        );
+        assert_eq!(
+            compute_covariant_parsimony_coeff(&[0.1, 0.1, 0.1], &const_inds, false),
+            0.0
+        );
+
+        // Extreme fitnesses [-1e308, 1e308] + large linear parsimony + -Inf/NaN never produce
+        // spurious NaN or collapse distinct finite individuals to +Inf.
+        let extreme_inds = vec![large.clone(), small.clone(), med.clone(), small.clone()];
+        let extreme_fits = [-1e308, 1e308, f64::NEG_INFINITY, f64::NAN];
+        let c_t = compute_covariant_parsimony_coeff(&extreme_fits, &extreme_inds, true);
+        assert!(c_t.is_finite() && c_t > 0.0);
+        let sel =
+            build_parsimony_selection_fits(&extreme_fits, &extreme_inds, f64::MAX * 0.6, c_t, true)
+                .expect("selection fits built");
+        assert!(sel[0].is_finite(), "finite ind 0 overflowed: {}", sel[0]);
+        assert!(sel[1].is_finite(), "finite ind 1 overflowed: {}", sel[1]);
+        assert!(sel[2] == f64::NEG_INFINITY, "-Inf corrupted to {}", sel[2]);
+        assert!(sel[3].is_nan(), "NaN corrupted to {}", sel[3]);
     }
 }

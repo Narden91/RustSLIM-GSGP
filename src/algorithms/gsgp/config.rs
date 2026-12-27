@@ -1,5 +1,6 @@
 use crate::algorithms::common::{validate_early_stopping, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
+use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Result, SlimError,
@@ -108,6 +109,10 @@ pub struct GsgpConfig {
     pub clamp_semantics: bool,
     /// Early-stopping and internal validation-split configuration.
     pub early_stopping: EarlyStoppingConfig,
+    /// Optional override for recursive terminal-selection probability in `Grow` trees (`None` preserves legacy proportion).
+    pub grow_terminal_prob: Option<f64>,
+    /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs) instead of `tree_constants`.
+    pub erc_range: Option<(f64, f64)>,
 }
 
 impl Default for GsgpConfig {
@@ -139,6 +144,8 @@ impl Default for GsgpConfig {
             test_elite: true,
             clamp_semantics: true,
             early_stopping: EarlyStoppingConfig::default(),
+            grow_terminal_prob: None,
+            erc_range: None,
         }
     }
 }
@@ -157,6 +164,12 @@ impl GsgpConfig {
         x_test: Option<&Matrix>,
         y_test: Option<&[f64]>,
     ) -> Result<()> {
+        let effective_constants: &[f64] =
+            if self.tree_constants.is_empty() && self.erc_range.is_some() {
+                &[0.0]
+            } else {
+                &self.tree_constants
+            };
         validate_common_inputs(&CommonValidation {
             x_train,
             y_train,
@@ -169,7 +182,7 @@ impl GsgpConfig {
             init_depth: self.init_depth,
             prob_const: self.prob_const,
             tree_functions: &self.tree_functions,
-            tree_constants: &self.tree_constants,
+            tree_constants: effective_constants,
             n_jobs: self.n_jobs,
             tournament_size: self.tournament_size,
         })?;
@@ -182,6 +195,7 @@ impl GsgpConfig {
                 "early_stopping.validation_fraction requires reconstruct = true".into(),
             ));
         }
+        self.grow_options().validate()?;
         validate_early_stopping(
             &self.early_stopping,
             x_train.n_rows(),
@@ -189,6 +203,14 @@ impl GsgpConfig {
             self.fitness_function.is_binary_classification(),
         )?;
         Ok(())
+    }
+
+    #[inline]
+    pub(super) fn grow_options(&self) -> TreeGrowOptions {
+        TreeGrowOptions {
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
+        }
     }
 }
 
@@ -203,6 +225,10 @@ pub(super) struct GsgpSettingsExtra {
     test_elite: bool,
     clamp_semantics: bool,
     fitness_sigma: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grow_terminal_prob: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    erc_range: Option<(f64, f64)>,
     early_stopping: EarlyStoppingConfig,
 }
 
@@ -240,6 +266,8 @@ pub(super) fn settings_summary(
             test_elite: effective_test_elite,
             clamp_semantics: config.clamp_semantics,
             fitness_sigma: config.fitness_function.sigma(),
+            grow_terminal_prob: config.grow_terminal_prob,
+            erc_range: config.erc_range,
             early_stopping: config.early_stopping.clone(),
         },
     }
@@ -388,5 +416,54 @@ mod tests {
         };
         let sig_val = serde_json::to_value(settings_summary(&sig_cfg, 0, false)).unwrap();
         assert_eq!(sig_val["fitness_sigma"], 2.0);
+    }
+
+    #[test]
+    fn v05_defaults_and_grow_erc_validation() {
+        let cfg = GsgpConfig::default();
+        assert_eq!(cfg.grow_terminal_prob, None);
+        assert_eq!(cfg.erc_range, None);
+
+        let default_json = serde_json::to_value(settings_summary(&cfg, 1, true)).unwrap();
+        let obj = default_json.as_object().unwrap();
+        assert!(!obj.contains_key("grow_terminal_prob"));
+        assert!(!obj.contains_key("erc_range"));
+
+        let x = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+        let y = [1.0, 2.0];
+        let base = GsgpConfig {
+            pop_size: 4,
+            n_iter: 2,
+            init_depth: 3,
+            ..GsgpConfig::default()
+        };
+        let ok = GsgpConfig {
+            grow_terminal_prob: Some(0.5),
+            erc_range: Some((-2.0, 2.0)),
+            ..base.clone()
+        };
+        assert!(ok.validate(&x, &y, None, None).is_ok());
+
+        for bad_prob in [0.0, 1.0, -0.2, f64::NAN, f64::INFINITY] {
+            let bad = GsgpConfig {
+                grow_terminal_prob: Some(bad_prob),
+                ..base.clone()
+            };
+            assert!(matches!(
+                bad.validate(&x, &y, None, None),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
+
+        for bad_erc in [(3.0, -1.0), (f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+            let bad = GsgpConfig {
+                erc_range: Some(bad_erc),
+                ..base.clone()
+            };
+            assert!(matches!(
+                bad.validate(&x, &y, None, None),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
     }
 }

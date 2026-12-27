@@ -11,9 +11,10 @@
 use crate::algorithms::common::{validate_early_stopping_bounds, EarlyStoppingConfig};
 use crate::algorithms::gp::GpConfig;
 use crate::algorithms::gsgp::{GsgpConfig, GsgpMutator};
-use crate::algorithms::slim::SlimConfig;
+use crate::algorithms::slim::{SlimConfig, SlimStepStrategy};
 use crate::classification::{derive_model_seed_31bit, sha256_hex};
 use crate::fs_io::{load_json, read_bounded, save_json_atomic};
+use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Result,
     SlimError, SlimOperator, SlimVersion,
@@ -176,6 +177,10 @@ pub enum ObjectiveKind {
     BalancedSigmoidRmse,
     /// Ordinary sigmoid RMSE (`sqrt(mean((S_sigma(P(x)) - y)^2))`, binary classification, minimized).
     SigmoidRmse,
+    /// Binary cross-entropy / log-loss (`mean(softplus((1 - 2 * y) * sigma * P(x)))`, binary classification, minimized).
+    LogLoss,
+    /// Class-balanced binary cross-entropy / log-loss (`0.5 * (BCE_1 + BCE_0)`, binary classification, minimized).
+    BalancedLogLoss,
 }
 
 impl ObjectiveKind {
@@ -190,13 +195,19 @@ impl ObjectiveKind {
             Self::R2 => "r2",
             Self::BalancedSigmoidRmse => "balanced_sigmoid_rmse",
             Self::SigmoidRmse => "sigmoid_rmse",
+            Self::LogLoss => "log_loss",
+            Self::BalancedLogLoss => "balanced_log_loss",
         }
     }
 
-    /// Returns `true` for binary classification objectives (`balanced_sigmoid_rmse`, `sigmoid_rmse`).
+    /// Returns `true` for binary classification objectives (`balanced_sigmoid_rmse`,
+    /// `sigmoid_rmse`, `log_loss`, `balanced_log_loss`).
     #[must_use]
     pub const fn is_classification(self) -> bool {
-        matches!(self, Self::BalancedSigmoidRmse | Self::SigmoidRmse)
+        matches!(
+            self,
+            Self::BalancedSigmoidRmse | Self::SigmoidRmse | Self::LogLoss | Self::BalancedLogLoss
+        )
     }
 
     /// Returns `true` for continuous regression objectives (`rmse`, `mse`, `mae`, `mae_int`, `r2`).
@@ -250,6 +261,14 @@ impl ObjectiveKind {
                 let s = require_classification_sigma(self, sigma)?;
                 FitnessMetric::sigmoid_rmse(s)
             }
+            Self::LogLoss => {
+                let s = require_classification_sigma(self, sigma)?;
+                FitnessMetric::log_loss(s)
+            }
+            Self::BalancedLogLoss => {
+                let s = require_classification_sigma(self, sigma)?;
+                FitnessMetric::balanced_log_loss(s)
+            }
         }
     }
 }
@@ -298,9 +317,13 @@ impl FromStr for ObjectiveKind {
             Ok(Self::BalancedSigmoidRmse)
         } else if s.eq_ignore_ascii_case("sigmoid_rmse") {
             Ok(Self::SigmoidRmse)
+        } else if s.eq_ignore_ascii_case("log_loss") {
+            Ok(Self::LogLoss)
+        } else if s.eq_ignore_ascii_case("balanced_log_loss") {
+            Ok(Self::BalancedLogLoss)
         } else {
             Err(SlimError::InvalidConfig(format!(
-                "unknown objective '{s}'; expected rmse, mse, mae, mae_int, r2, balanced_sigmoid_rmse, or sigmoid_rmse"
+                "unknown objective '{s}'; expected rmse, mse, mae, mae_int, r2, balanced_sigmoid_rmse, sigmoid_rmse, log_loss, or balanced_log_loss"
             )))
         }
     }
@@ -1081,6 +1104,50 @@ impl AlgorithmConfig {
     }
 }
 
+/// Probability thresholding strategy used for binary classification predictions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThresholdStrategy {
+    /// Fixed `0.5` probability threshold (equivalent to `score > 0.0`, default).
+    #[default]
+    FixedZeroFive,
+    /// Fit Youden's $J$-maximizing threshold on validation or un-SMOTEd training scores.
+    Youden,
+}
+
+impl ThresholdStrategy {
+    /// Returns the canonical lowercase `snake_case` threshold strategy identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FixedZeroFive => "fixed_zero_five",
+            Self::Youden => "youden",
+        }
+    }
+}
+
+impl fmt::Display for ThresholdStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThresholdStrategy {
+    type Err = SlimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s.eq_ignore_ascii_case("fixed_zero_five") {
+            Ok(Self::FixedZeroFive)
+        } else if s.eq_ignore_ascii_case("youden") {
+            Ok(Self::Youden)
+        } else {
+            Err(SlimError::InvalidConfig(format!(
+                "unknown threshold_strategy '{s}'; expected fixed_zero_five or youden"
+            )))
+        }
+    }
+}
+
 /// Zero-leakage training-partition preprocessing options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1102,6 +1169,9 @@ pub struct PreprocessingConfig {
     /// Number of nearest minority neighbors used by SMOTE (`>= 1`, default: `5`).
     #[serde(default = "default_smote_k")]
     pub smote_k_neighbors: usize,
+    /// Binary classification probability thresholding strategy (classification only, default: [`ThresholdStrategy::FixedZeroFive`]).
+    #[serde(default)]
+    pub threshold_strategy: ThresholdStrategy,
 }
 
 impl Default for PreprocessingConfig {
@@ -1112,6 +1182,7 @@ impl Default for PreprocessingConfig {
             encode_minority_as_one: false,
             imbalance_treatment: ImbalanceTreatment::None,
             smote_k_neighbors: default_smote_k(),
+            threshold_strategy: ThresholdStrategy::FixedZeroFive,
         }
     }
 }
@@ -1127,6 +1198,7 @@ impl PreprocessingConfig {
             encode_minority_as_one: true,
             imbalance_treatment: ImbalanceTreatment::None,
             smote_k_neighbors: default_smote_k(),
+            threshold_strategy: ThresholdStrategy::FixedZeroFive,
         }
     }
 
@@ -1135,8 +1207,9 @@ impl PreprocessingConfig {
     /// # Errors
     ///
     /// Returns [`SlimError::InvalidConfig`] if `smote_k_neighbors == 0`, if `scale_targets` is
-    /// enabled on a binary classification task, or if `encode_minority_as_one` or
-    /// `imbalance_treatment == Smote` is enabled on a regression task.
+    /// enabled on a binary classification task, or if `encode_minority_as_one`,
+    /// `imbalance_treatment == Smote`, or `threshold_strategy == Youden` is enabled on a
+    /// regression task.
     pub fn validate(&self, task: TaskKind) -> Result<()> {
         if self.smote_k_neighbors == 0 {
             return Err(SlimError::InvalidConfig(
@@ -1152,6 +1225,11 @@ impl PreprocessingConfig {
             if self.imbalance_treatment == ImbalanceTreatment::Smote {
                 return Err(SlimError::InvalidConfig(
                     "preprocessing.imbalance_treatment 'smote' is only valid for binary_classification tasks".into(),
+                ));
+            }
+            if self.threshold_strategy == ThresholdStrategy::Youden {
+                return Err(SlimError::InvalidConfig(
+                    "preprocessing.threshold_strategy 'youden' is only valid for binary_classification tasks".into(),
                 ));
             }
         } else if self.scale_targets {
@@ -1630,6 +1708,25 @@ pub struct SingleRunConfig {
     /// Early-stopping and internal validation-split configuration.
     #[serde(default)]
     pub early_stopping: EarlyStoppingConfig,
+    /// Optional override for recursive terminal-selection probability in `Grow` trees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grow_terminal_prob: Option<f64>,
+    /// Whether to apply Poli & McPhee (2008) covariant parsimony pressure in GP (`false` preserves v0.4.0).
+    #[serde(default)]
+    pub gp_covariant_parsimony: bool,
+    /// Strategy controlling SLIM-GSGP mutation step sizing and fallback block replacement.
+    #[serde(default)]
+    pub slim_step_strategy: SlimStepStrategy,
+    /// Whether SLIM deflate evaluates up to 2 candidate removals and keeps the strictly better one.
+    #[serde(default)]
+    pub slim_informed_deflate: bool,
+    /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erc_range: Option<(f64, f64)>,
+}
+
+fn is_fixed_threshold(strategy: &ThresholdStrategy) -> bool {
+    *strategy == ThresholdStrategy::FixedZeroFive
 }
 
 #[derive(Serialize)]
@@ -1664,6 +1761,18 @@ struct CanonicalExecutionParams<'a> {
     early_stopping_patience: Option<usize>,
     early_stopping_min_delta: f64,
     early_stopping_target_fitness: Option<f64>,
+    #[serde(skip_serializing_if = "is_fixed_threshold")]
+    threshold_strategy: ThresholdStrategy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grow_terminal_prob: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    gp_covariant_parsimony: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slim_step_strategy: Option<SlimStepStrategy>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    slim_informed_deflate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    erc_range: Option<(f64, f64)>,
 }
 
 impl SingleRunConfig {
@@ -1703,6 +1812,11 @@ impl SingleRunConfig {
             preprocessing: PreprocessingConfig::default(),
             output: OutputConfig::default(),
             early_stopping: EarlyStoppingConfig::default(),
+            grow_terminal_prob: None,
+            gp_covariant_parsimony: false,
+            slim_step_strategy: SlimStepStrategy::Uniform,
+            slim_informed_deflate: false,
+            erc_range: None,
         }
     }
 
@@ -1743,6 +1857,11 @@ impl SingleRunConfig {
             preprocessing: PreprocessingConfig::classification_default(),
             output: OutputConfig::default(),
             early_stopping: EarlyStoppingConfig::default(),
+            grow_terminal_prob: None,
+            gp_covariant_parsimony: false,
+            slim_step_strategy: SlimStepStrategy::Uniform,
+            slim_informed_deflate: false,
+            erc_range: None,
         }
     }
 
@@ -1821,14 +1940,24 @@ impl SingleRunConfig {
             test_fraction: self.test_fraction,
             prob_const: self.prob_const,
             tree_functions: &self.tree_functions,
-            tree_constants: &self.tree_constants,
+            tree_constants: if self.tree_constants.is_empty() && self.erc_range.is_some() {
+                &[0.0]
+            } else {
+                &self.tree_constants
+            },
         })?;
         if self.n_jobs == 0 {
             return Err(SlimError::InvalidConfig("n_jobs must be at least 1".into()));
         }
+        TreeGrowOptions {
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
+        }
+        .validate()?;
 
         match &self.algorithm {
             AlgorithmConfig::Slim {
+                version,
                 max_depth,
                 allow_shallow_max_depth,
                 p_inflate,
@@ -1839,6 +1968,26 @@ impl SingleRunConfig {
                 validate_probability("algorithm.p_inflate", *p_inflate)?;
                 validate_ms_bounds(*ms_lower, *ms_upper)?;
                 validate_slim_depth_bounds(self.init_depth, *max_depth, *allow_shallow_max_depth)?;
+                if self.gp_covariant_parsimony {
+                    return Err(SlimError::InvalidConfig(
+                        "gp_covariant_parsimony is only valid for algorithm 'gp'".into(),
+                    ));
+                }
+                if self.slim_step_strategy != SlimStepStrategy::Uniform {
+                    if version.operator() != SlimOperator::Sum {
+                        return Err(SlimError::InvalidConfig(format!(
+                            "slim_step_strategy {:?} requires an additive SLIM version (SLIM+SIG2, SLIM+SIG1, or SLIM+ABS), got {}",
+                            self.slim_step_strategy,
+                            version.as_str()
+                        )));
+                    }
+                    if !matches!(self.objective, ObjectiveKind::Rmse | ObjectiveKind::Mse) {
+                        return Err(SlimError::InvalidConfig(format!(
+                            "slim_step_strategy {:?} requires objective 'rmse' or 'mse', got '{}'",
+                            self.slim_step_strategy, self.objective
+                        )));
+                    }
+                }
             }
             AlgorithmConfig::Gsgp {
                 ms_lower,
@@ -1848,6 +1997,22 @@ impl SingleRunConfig {
             } => {
                 validate_ms_bounds(*ms_lower, *ms_upper)?;
                 validate_probability("algorithm.p_xo", *p_xo)?;
+                if self.gp_covariant_parsimony {
+                    return Err(SlimError::InvalidConfig(
+                        "gp_covariant_parsimony is only valid for algorithm 'gp'".into(),
+                    ));
+                }
+                if self.slim_step_strategy != SlimStepStrategy::Uniform {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "slim_step_strategy {:?} is only valid for algorithm 'slim'",
+                        self.slim_step_strategy
+                    )));
+                }
+                if self.slim_informed_deflate {
+                    return Err(SlimError::InvalidConfig(
+                        "slim_informed_deflate is only valid for algorithm 'slim'".into(),
+                    ));
+                }
             }
             AlgorithmConfig::Gp {
                 max_depth,
@@ -1866,6 +2031,17 @@ impl SingleRunConfig {
                     return Err(SlimError::InvalidConfig(format!(
                         "algorithm.parsimony_coefficient must be finite and >= 0.0, got {parsimony_coefficient}"
                     )));
+                }
+                if self.slim_step_strategy != SlimStepStrategy::Uniform {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "slim_step_strategy {:?} is only valid for algorithm 'slim'",
+                        self.slim_step_strategy
+                    )));
+                }
+                if self.slim_informed_deflate {
+                    return Err(SlimError::InvalidConfig(
+                        "slim_informed_deflate is only valid for algorithm 'slim'".into(),
+                    ));
                 }
             }
         }
@@ -1913,10 +2089,16 @@ impl SingleRunConfig {
                 }
             }
         }
-        if self.task == TaskKind::Regression && self.dataset.eq_ignore_ascii_case("bike_sharing_day")
+        if self.task == TaskKind::Regression
+            && self.dataset.eq_ignore_ascii_case("bike_sharing_day")
         {
             warnings.push(
                 "dataset 'bike_sharing_day' contains 'casual' and 'registered' columns whose sum equals the target; remove them in a separate file for realistic demand forecasting".into(),
+            );
+        }
+        if self.erc_range.is_some() && self.prob_const == 0.0 {
+            warnings.push(
+                "erc_range is set while prob_const == 0.0; continuous ERCs will never be sampled unless prob_const > 0.0".into(),
             );
         }
         warnings
@@ -2114,6 +2296,29 @@ impl SingleRunConfig {
             .target_fitness
             .map(|v| normalize_finite_f64("early_stopping.target_fitness", v))
             .transpose()?;
+        let is_slim = matches!(self.algorithm, AlgorithmConfig::Slim { .. });
+        let is_gp = matches!(self.algorithm, AlgorithmConfig::Gp { .. });
+        let grow_terminal_prob = self
+            .grow_terminal_prob
+            .map(|v| normalize_finite_f64("grow_terminal_prob", v))
+            .transpose()?;
+        let erc_range = self
+            .erc_range
+            .map(|(lo, hi)| {
+                Ok::<(f64, f64), SlimError>((
+                    normalize_finite_f64("erc_range.0", lo)?,
+                    normalize_finite_f64("erc_range.1", hi)?,
+                ))
+            })
+            .transpose()?;
+        let slim_step_strategy = if is_slim && self.slim_step_strategy != SlimStepStrategy::Uniform
+        {
+            Some(self.slim_step_strategy)
+        } else {
+            None
+        };
+        let slim_informed_deflate = is_slim && self.slim_informed_deflate;
+        let gp_covariant_parsimony = is_gp && self.gp_covariant_parsimony;
 
         let payload = CanonicalExecutionParams {
             key_canonical: &key_canonical,
@@ -2146,6 +2351,12 @@ impl SingleRunConfig {
             early_stopping_patience: self.early_stopping.patience,
             early_stopping_min_delta,
             early_stopping_target_fitness,
+            threshold_strategy: self.preprocessing.threshold_strategy,
+            grow_terminal_prob,
+            gp_covariant_parsimony,
+            slim_step_strategy,
+            slim_informed_deflate,
+            erc_range,
         };
         let canonical = serde_json::to_string(&payload)?;
         Ok(sha256_hex(canonical.as_bytes()))
@@ -2209,6 +2420,10 @@ impl SingleRunConfig {
             tournament_size: self.tournament_size,
             test_elite: true,
             early_stopping: self.early_stopping.clone(),
+            step_strategy: self.slim_step_strategy,
+            informed_deflate: self.slim_informed_deflate,
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
         })
     }
 
@@ -2266,6 +2481,8 @@ impl SingleRunConfig {
             test_elite: true,
             clamp_semantics: *clamp_semantics,
             early_stopping: self.early_stopping.clone(),
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
         })
     }
 
@@ -2319,6 +2536,11 @@ impl SingleRunConfig {
             early_stopping: self.early_stopping.clone(),
             parsimony_coefficient: *parsimony_coefficient,
             lexicographic_parsimony: *lexicographic_parsimony,
+            covariant_parsimony: self.gp_covariant_parsimony,
+            erc_range: self.erc_range,
+            p_const_mutate: 0.0,
+            const_mutate_sigma: 0.1,
+            grow_terminal_prob: self.grow_terminal_prob,
         })
     }
 
@@ -2526,6 +2748,21 @@ pub struct EvolutionaryDefaults {
     /// Default early-stopping and internal validation-split configuration.
     #[serde(default)]
     pub early_stopping: EarlyStoppingConfig,
+    /// Optional override for recursive terminal-selection probability in `Grow` trees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grow_terminal_prob: Option<f64>,
+    /// Whether to apply Poli & McPhee (2008) covariant parsimony pressure in GP (`false` preserves v0.4.0).
+    #[serde(default)]
+    pub gp_covariant_parsimony: bool,
+    /// Strategy controlling SLIM-GSGP mutation step sizing and fallback block replacement.
+    #[serde(default)]
+    pub slim_step_strategy: SlimStepStrategy,
+    /// Whether SLIM deflate evaluates up to 2 candidate removals and keeps the strictly better one.
+    #[serde(default)]
+    pub slim_informed_deflate: bool,
+    /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erc_range: Option<(f64, f64)>,
 }
 
 impl Default for EvolutionaryDefaults {
@@ -2557,6 +2794,11 @@ impl Default for EvolutionaryDefaults {
             reconstruct_gsgp: true,
             allow_shallow_max_depth: false,
             early_stopping: EarlyStoppingConfig::default(),
+            grow_terminal_prob: None,
+            gp_covariant_parsimony: false,
+            slim_step_strategy: SlimStepStrategy::Uniform,
+            slim_informed_deflate: false,
+            erc_range: None,
         }
     }
 }
@@ -2603,6 +2845,11 @@ impl EvolutionaryDefaults {
             )));
         }
         validate_early_stopping_bounds(&self.early_stopping)?;
+        TreeGrowOptions {
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
+        }
+        .validate()?;
         Ok(())
     }
 }
@@ -2869,6 +3116,25 @@ impl ExperimentGridSpec {
                 }
                 for &u in &self.ms_uppers {
                     validate_ms_bounds(defaults.ms_lower, u)?;
+                }
+                if defaults.slim_step_strategy != SlimStepStrategy::Uniform {
+                    for &v in &self.slim_variants {
+                        if v.operator() != SlimOperator::Sum {
+                            return Err(SlimError::InvalidConfig(format!(
+                                "experiment '{ctx}': slim_step_strategy {:?} requires additive SLIM variants, got {}",
+                                defaults.slim_step_strategy,
+                                v.as_str()
+                            )));
+                        }
+                    }
+                    for &obj in &self.objectives {
+                        if !matches!(obj, ObjectiveKind::Rmse | ObjectiveKind::Mse) {
+                            return Err(SlimError::InvalidConfig(format!(
+                                "experiment '{ctx}': slim_step_strategy {:?} requires objective 'rmse' or 'mse', got '{}'",
+                                defaults.slim_step_strategy, obj
+                            )));
+                        }
+                    }
                 }
             }
             MethodKind::Gsgp => {
@@ -3222,6 +3488,15 @@ impl<'a> CampaignExpandState<'a> {
             preprocessing,
             output: self.campaign.output.clone(),
             early_stopping: params.early_stopping.clone(),
+            grow_terminal_prob: d.grow_terminal_prob,
+            gp_covariant_parsimony: dedupe_key.method == MethodKind::Gp && d.gp_covariant_parsimony,
+            slim_step_strategy: if dedupe_key.method == MethodKind::Slim {
+                d.slim_step_strategy
+            } else {
+                SlimStepStrategy::Uniform
+            },
+            slim_informed_deflate: dedupe_key.method == MethodKind::Slim && d.slim_informed_deflate,
+            erc_range: d.erc_range,
         })
     }
 
@@ -3775,6 +4050,11 @@ impl CampaignConfig {
                     "dataset 'bike_sharing_day' contains 'casual' and 'registered' columns whose sum equals the target; remove them in a separate file for realistic demand forecasting".into(),
                 );
             }
+        }
+        if self.defaults.erc_range.is_some() && self.defaults.prob_const == 0.0 {
+            warnings.push(
+                "defaults.erc_range is set while defaults.prob_const == 0.0; continuous ERCs will never be sampled unless defaults.prob_const > 0.0".into(),
+            );
         }
         warnings
     }

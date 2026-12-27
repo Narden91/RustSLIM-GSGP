@@ -17,7 +17,7 @@ For repeated runs, build once with `cargo build --release --bin slim_campaign`. 
 | `run --config FILE` | Run a [single experiment](configuration.md) or [sweep](sweeps.md). A positional JSON path also works. |
 | `run-single --config FILE` | Accept only a single experiment. |
 | `status --out-dir DIR` | Read sweep progress. |
-| `analyze <campaign_dir> [--out-dir DIR] [--metric NAME]` | Compute grouped descriptive summaries (`median`, `IQR`, `mean`, `std`, 95% CI) and paired Wilcoxon + Holm-Bonferroni tests for the selected metric plus automatic secondary metrics, writing `analysis.json` and `analysis.csv`. Also accepts `--campaign-dir DIR`. |
+| `analyze <campaign_dir> [--out-dir DIR] [--metric NAME]` | Compute grouped descriptive summaries (`median`, `IQR`, `mean`, `std`, 95% CI), paired Wilcoxon + Holm-Bonferroni tests (plus `split_aggregated_pairwise` when multiple model seeds share splits), Friedman / Iman-Davenport omnibus rank tests, per-dataset breakdowns, and automatic secondary metrics, writing `analysis.json` and 12-column `analysis.csv`. Also accepts `--campaign-dir DIR`. |
 
 Use `--out-dir`, `--splits-dir` or `--output-profile` with `run` to override the corresponding settings. Sweep runs also accept `--workers`, `--mode`, `--no-resume` and `--timeout-secs`.
 

@@ -5,11 +5,20 @@ mod node;
 mod operators;
 mod serde;
 
-pub use init::{create_full_random_tree, create_grow_random_tree, initialize_trees, TreeSpec};
+pub use init::{
+    create_full_random_tree, create_full_random_tree_with_options, create_grow_random_tree,
+    create_grow_random_tree_with_options, initialize_trees, initialize_trees_with_options,
+    TreeGrowOptions, TreeSpec,
+};
 pub use node::{EvalScratch, ExprKey, ExprNode};
-pub use operators::{crossover_trees, mutate_tree_node, mutate_tree_subtree, prune_tree};
+pub use operators::{
+    crossover_trees, mutate_tree_node, mutate_tree_subtree, mutate_tree_subtree_with_options,
+    prune_tree,
+};
 
-pub(crate) use operators::{crossover_trees_bounded_counted, mutate_tree_subtree_bounded_counted};
+pub(crate) use operators::{
+    crossover_trees_bounded_counted, mutate_tree_subtree_bounded_counted_with_options,
+};
 
 #[cfg(test)]
 mod test_helpers {

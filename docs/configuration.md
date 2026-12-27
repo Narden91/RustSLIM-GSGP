@@ -9,7 +9,7 @@ Edit [config.json](../config.json) and run `cargo run --release -- config.json`.
 | `schema_version` | 1 |
 | `dataset`, `data_dir`, `dataset_path` | [Dataset name and location](datasets.md). An explicit path takes precedence. |
 | `output_dir`, `splits_dir` | Results directory and optional shared split directory |
-| `task`, `objective` | Regression (default task) accepts `rmse`, `mse`, `mae`, `mae_int` or `r2`. Use `binary_classification` with `balanced_sigmoid_rmse` or `sigmoid_rmse`. |
+| `task`, `objective` | Regression (default task) accepts `rmse`, `mse`, `mae`, `mae_int` or `r2`. Use `binary_classification` with `balanced_sigmoid_rmse`, `sigmoid_rmse`, `log_loss` or `balanced_log_loss`. |
 | `sigma` | Positive sigmoid slope, default 1. Omit for regression. |
 | `split_strategy` | `random` for regression. Classification accepts `stratified` (default) or `random`. |
 | `test_fraction`, `split_seed` | Holdout fraction between 0 and 1, default 0.3. Seed defaults to 42. |
@@ -28,7 +28,12 @@ The solver maximizes `r2` and minimizes the other objectives. `mae_int` rounds p
 | `initializer`, `init_depth` | `rhh`, 6 | Ramped half-and-half, `grow` or `full`. Depth range 2 to 20. |
 | `prob_const` | 0.2 | Probability of a constant terminal |
 | `tree_functions` | `["add", "subtract", "multiply", "divide"]` | Allowed operators |
-| `tree_constants` | `[2, 3, 4, 5, -1]` | Constant terminals |
+| `tree_constants` | `[2, 3, 4, 5, -1]` | Constant terminals (may be empty when `erc_range` is set) |
+| `grow_terminal_prob` | `null` | Optional terminal probability in `(0, 1)` for `Grow` trees (set `0.5` on high-dimensional datasets to avoid 3-node stump collapse) |
+| `erc_range` | `null` | Optional `[lo, hi]` interval for continuous Ephemeral Random Constants instead of `tree_constants` |
+| `gp_covariant_parsimony` | `false` | Poli & McPhee scale-free parsimony pressure (valid for `gp` only) |
+| `slim_step_strategy` | `uniform` | SLIM step sizing: `uniform`, `fitted`, or `fitted_with_replacement` (additive `SLIM+` with `rmse` or `mse` only) |
+| `slim_informed_deflate` | `false` | Evaluate up to 2 candidate block removals during SLIM deflate and keep the better one (`slim` only) |
 
 ## Algorithm
 
@@ -61,6 +66,7 @@ Set these fields in `preprocessing`.
 - `scale_targets` defaults to false (regression only; incompatible with `mae_int`). Fits a [`TargetScaler`](rust.md) strictly on training/sub-training targets, evolves in zero-mean unit-variance space, and inverse-transforms predictions back to original target units before computing `result.json`, `per_gen.csv`, `predictions.csv`, and reload-parity checks. Recommended for `SLIM+` and `GSGP` on unscaled large-magnitude regression targets.
 - For binary classification, `encode_minority_as_one` defaults to false. Enable it to label the less frequent class 1 using the full dataset before the split.
 - `imbalance_treatment` defaults to `none`. For classification, `smote` adds minority samples to the training set only. `smote_k_neighbors` defaults to 5.
+- `threshold_strategy` defaults to `fixed_zero_five` (`score > 0.0`). For binary classification, set `youden` to fit a maximum-margin Youden threshold strictly on validation scores (when `early_stopping.validation_fraction` is set) or un-SMOTEd training rows (`0..n_train`), saved to `result.json` as `decision_threshold`.
 
 ## Output
 

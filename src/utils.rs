@@ -152,7 +152,9 @@ pub fn std_dev(values: &[f64]) -> f64 {
         })
         .sum::<f64>()
         / n;
-    if var.is_finite() || !values.iter().all(|v| v.is_finite()) {
+    // Guard against both overflow (!is_finite) and underflow into subnormals/zero on tiny
+    // non-constant finite scales (e.g. [1e-200, 2e-200]).
+    if (var.is_finite() && var >= 1e-280) || !values.iter().all(|v| v.is_finite()) {
         return var.sqrt();
     }
 
@@ -243,7 +245,10 @@ pub(crate) fn validate_fitness_direction(metric: &FitnessMetric, minimization: b
             "{} is a minimization metric; set minimization = true",
             kind.name()
         ))),
-        FitnessMetric::SigmoidRmse { sigma } | FitnessMetric::BalancedSigmoidRmse { sigma } => {
+        FitnessMetric::SigmoidRmse { sigma }
+        | FitnessMetric::BalancedSigmoidRmse { sigma }
+        | FitnessMetric::LogLoss { sigma }
+        | FitnessMetric::BalancedLogLoss { sigma } => {
             if !sigma.is_finite() || *sigma <= 0.0 {
                 return Err(SlimError::InvalidConfig(format!(
                     "{} requires a finite strictly positive sigma (> 0.0), got {sigma}",
@@ -264,9 +269,10 @@ pub(crate) fn validate_fitness_direction(metric: &FitnessMetric, minimization: b
 
 /// Validates target vectors against metric-specific domain constraints.
 ///
-/// For binary classification metrics (`SigmoidRmse` and `BalancedSigmoidRmse`), requires `y_train`
-/// to contain only `{0.0, 1.0}` labels with at least one sample of each class, and requires any
-/// provided `y_test` to contain only `{0.0, 1.0}` labels (allowing single-class test folds).
+/// For binary classification metrics (`SigmoidRmse`, `BalancedSigmoidRmse`, `LogLoss`, and
+/// `BalancedLogLoss`), requires `y_train` to contain only `{0.0, 1.0}` labels with at least one
+/// sample of each class, and requires any provided `y_test` to contain only `{0.0, 1.0}` labels
+/// (allowing single-class test folds).
 ///
 /// # Errors
 ///
@@ -631,8 +637,7 @@ mod tests {
 
     #[test]
     fn validate_tournament_cap_ms_bounds_and_fitness_direction() {
-        // The full validate_common_inputs case list lives in tests/test_validate_inputs.rs;
-        // this keeps only the private MAX_TOURNAMENT_SIZE cap it cannot reach.
+        // Covers private MAX_TOURNAMENT_SIZE alongside validate_common_inputs boundary checks.
         let x_tr = sample_matrix(4, 2);
         let y_tr = [1.0, 2.0, 3.0, 4.0];
         let x_te = sample_matrix(2, 2);
@@ -684,6 +689,8 @@ mod tests {
         for metric in [
             FitnessMetric::sigmoid_rmse(1.0).unwrap(),
             FitnessMetric::balanced_sigmoid_rmse(0.01).unwrap(),
+            FitnessMetric::log_loss(1.0).unwrap(),
+            FitnessMetric::balanced_log_loss(0.01).unwrap(),
         ] {
             assert!(validate_fitness_direction(&metric, true).is_ok());
             assert!(matches!(
@@ -699,6 +706,17 @@ mod tests {
             assert!(matches!(
                 validate_fitness_direction(
                     &FitnessMetric::BalancedSigmoidRmse { sigma: bad_sigma },
+                    true
+                ),
+                Err(SlimError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                validate_fitness_direction(&FitnessMetric::LogLoss { sigma: bad_sigma }, true),
+                Err(SlimError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                validate_fitness_direction(
+                    &FitnessMetric::BalancedLogLoss { sigma: bad_sigma },
                     true
                 ),
                 Err(SlimError::InvalidConfig(_))
@@ -742,6 +760,8 @@ mod tests {
         for metric in [
             FitnessMetric::sigmoid_rmse(1.0).unwrap(),
             FitnessMetric::balanced_sigmoid_rmse(0.5).unwrap(),
+            FitnessMetric::log_loss(1.0).unwrap(),
+            FitnessMetric::balanced_log_loss(0.5).unwrap(),
         ] {
             assert!(validate_fitness_targets(&metric, &valid_train, None).is_ok());
             assert!(validate_fitness_targets(&metric, &valid_train, Some(&[0.0, 1.0])).is_ok());

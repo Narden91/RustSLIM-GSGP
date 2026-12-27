@@ -22,12 +22,14 @@ use crate::algorithms::gsgp::{gsgp_with_validation_and_observer_and_stats, GsgpT
 use crate::algorithms::slim::{slim_with_validation_and_observer_and_stats, SlimIndividual};
 use crate::classification::{
     count_gp_features, count_slim_features, encode_minority_as_one,
-    evaluate_binary_classification_allow_nonfinite, evaluate_regression_allow_nonfinite,
-    fit_resample_smote, predict_binary_from_scores, random_train_test_split,
-    stratified_train_test_split, validate_full_run_metrics, validate_regression_run_metrics,
-    BinaryMetrics, ClassificationDiagnostics, MinorityEncoding, RegressionMetrics,
-    RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler, StratifiedSplit,
-    TargetScaler,
+    evaluate_binary_classification_allow_nonfinite,
+    evaluate_binary_classification_at_threshold_allow_nonfinite,
+    evaluate_regression_allow_nonfinite, fit_resample_smote, optimal_threshold_youden,
+    predict_binary_from_scores, predict_binary_from_scores_at_threshold, random_train_test_split,
+    stratified_train_test_split, validate_full_run_metrics, validate_full_run_metrics_at_threshold,
+    validate_regression_run_metrics, BinaryMetrics, ClassificationDiagnostics, MinorityEncoding,
+    RegressionMetrics, RunValidationInput, RunValidationReport, SmoteConfig, StandardScaler,
+    StratifiedSplit, TargetScaler,
 };
 use crate::datasets::{load_delimited_str, DelimitedOptions, Delimiter};
 use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
@@ -35,10 +37,11 @@ use crate::fs_io::{ensure_parent_dir, load_json, save_json_atomic, write_atomic}
 use crate::run_config::{
     CampaignConfig, CampaignExpansionSummary, ConfigDocument, ExecutionMode, ImbalanceTreatment,
     MethodKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy,
-    TaskKind,
+    TaskKind, ThresholdStrategy,
 };
 use crate::stats::{
-    holm_bonferroni, summarize_sample, wilcoxon_signed_rank, GroupMetricSummary, PairwiseComparison,
+    friedman_test, holm_bonferroni, summarize_sample, wilcoxon_signed_rank, FriedmanResult,
+    GroupMetricSummary, PairwiseComparison,
 };
 use crate::types::{Dataset, Matrix, Result, SlimError};
 use output::{
@@ -47,7 +50,7 @@ use output::{
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as _};
@@ -509,6 +512,46 @@ pub struct RunResult {
     /// Final generation completed during this run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_generation: Option<usize>,
+    /// Fitted binary decision threshold in `[0.0, 1.0]` when `ThresholdStrategy::Youden` is active (`None` for `FixedZeroFive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_threshold: Option<f64>,
+}
+
+/// Per-method rank and win/tie/loss summary across matched Friedman blocks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MethodRankSummary {
+    /// Method group label (matching [`GroupMetricSummary::group`]).
+    pub group: String,
+    /// Mean within-block rank (`1` = best).
+    #[serde(with = "crate::fs_io::f64_serde")]
+    pub avg_rank: f64,
+    /// Number of blocks where this method is strictly uniquely best.
+    pub wins: usize,
+    /// Number of blocks where this method ties for best with at least one other method.
+    pub ties: usize,
+    /// Number of blocks where another method is strictly better.
+    pub losses: usize,
+}
+
+/// Friedman omnibus rank test summary across complete `(dataset, split_seed)` blocks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FriedmanAnalysis {
+    /// Underlying Friedman / Iman-Davenport / Nemenyi test result.
+    #[serde(flatten)]
+    pub result: FriedmanResult,
+    /// Ordered method group labels corresponding to `result.avg_ranks` and `method_ranks`.
+    pub groups: Vec<String>,
+    /// Per-method rank and win/tie/loss breakdown.
+    pub method_ranks: Vec<MethodRankSummary>,
+}
+
+/// Per-dataset grouped descriptive metric summaries across splits and seeds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatasetMetricAnalysis {
+    /// Dataset identifier.
+    pub dataset: String,
+    /// Per-method descriptive summaries on this dataset ordered deterministically by group name.
+    pub groups: Vec<GroupMetricSummary>,
 }
 
 /// Grouped descriptive summaries and paired Wilcoxon + Holm-Bonferroni comparisons for one metric.
@@ -522,6 +565,15 @@ pub struct MetricAnalysis {
     pub groups: Vec<GroupMetricSummary>,
     /// Paired Wilcoxon signed-rank comparisons with Holm-Bonferroni adjusted $p$-values.
     pub pairwise: Vec<PairwiseComparison>,
+    /// Pseudoreplication-free paired Wilcoxon comparisons aggregated by median per `(dataset, split_seed)` when replicates exist across multiple blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_aggregated_pairwise: Vec<PairwiseComparison>,
+    /// Friedman omnibus rank test across complete `(dataset, split_seed)` blocks (`B >= 2`, `k >= 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friedman: Option<FriedmanAnalysis>,
+    /// Per-dataset grouped descriptive summaries across splits and seeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_dataset: Vec<DatasetMetricAnalysis>,
 }
 
 /// Descriptive group statistics and paired inferential comparisons for a completed campaign.
@@ -539,6 +591,15 @@ pub struct CampaignAnalysis {
     pub groups: Vec<GroupMetricSummary>,
     /// Paired Wilcoxon signed-rank comparisons with Holm-Bonferroni adjusted $p$-values.
     pub pairwise: Vec<PairwiseComparison>,
+    /// Pseudoreplication-free paired Wilcoxon comparisons aggregated by median per `(dataset, split_seed)` when replicates exist across multiple blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_aggregated_pairwise: Vec<PairwiseComparison>,
+    /// Friedman omnibus rank test across complete `(dataset, split_seed)` blocks (`B >= 2`, `k >= 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friedman: Option<FriedmanAnalysis>,
+    /// Per-dataset grouped descriptive summaries across splits and seeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_dataset: Vec<DatasetMetricAnalysis>,
     /// Additional scale-invariant or calibration metrics automatically summarized alongside
     /// `primary_metric` (`test_r2` / `test_mae` for regression; `test_roc_auc` / `test_log_loss` /
     /// `test_brier_score` for binary classification).
@@ -1477,6 +1538,14 @@ enum TrainedElite {
     Gp(GpIndividual),
 }
 
+fn predict_elite_scores(elite: &TrainedElite, x: &Matrix) -> Result<Vec<f64>> {
+    match elite {
+        TrainedElite::Slim(ind) => ind.predict(x),
+        TrainedElite::Gsgp(tree) => tree.predict(x),
+        TrainedElite::Gp(ind) => ind.predict(x),
+    }
+}
+
 fn should_record_per_gen(generation: usize, n_iter: usize, stride: usize) -> bool {
     let step = stride.max(1);
     generation == 0 || generation == n_iter || generation % step == 0
@@ -2015,20 +2084,20 @@ fn execute_single_run_inner(
         };
 
     // Fit optional TargetScaler strictly on sub-training (or training) targets — never validation or test.
-    let (target_scaler, y_subtrain, val_proc_pair) =
-        if effective_config.task == TaskKind::Regression
-            && effective_config.preprocessing.scale_targets
-        {
-            let ts = TargetScaler::fit(&y_subtrain_raw)?;
-            let y_sub_scaled = ts.transform(&y_subtrain_raw)?;
-            let val_scaled = match val_proc_raw {
-                Some((xv, yv)) => Some((xv, ts.transform(&yv)?)),
-                None => None,
-            };
-            (Some(ts), y_sub_scaled, val_scaled)
-        } else {
-            (None, y_subtrain_raw, val_proc_raw)
+    let (target_scaler, y_subtrain, val_proc_pair) = if effective_config.task
+        == TaskKind::Regression
+        && effective_config.preprocessing.scale_targets
+    {
+        let ts = TargetScaler::fit(&y_subtrain_raw)?;
+        let y_sub_scaled = ts.transform(&y_subtrain_raw)?;
+        let val_scaled = match val_proc_raw {
+            Some((xv, yv)) => Some((xv, ts.transform(&yv)?)),
+            None => None,
         };
+        (Some(ts), y_sub_scaled, val_scaled)
+    } else {
+        (None, y_subtrain_raw, val_proc_raw)
+    };
 
     let smote_resampled = match effective_config.preprocessing.imbalance_treatment {
         ImbalanceTreatment::None => None,
@@ -2186,47 +2255,107 @@ fn execute_single_run_inner(
         extracted.test_scores = ts.inverse_transform_allow_nonfinite(&extracted.test_scores);
     }
 
-    let (task_metrics, binary_test_preds) = match effective_config.task {
-        TaskKind::Regression => {
-            let train_metrics =
-                evaluate_regression_allow_nonfinite(&y_train_raw, &extracted.train_scores)?;
-            let test_metrics =
-                evaluate_regression_allow_nonfinite(&y_test_raw, &extracted.test_scores)?;
-            (
-                TaskMetrics::Regression {
-                    train: train_metrics,
-                    test: test_metrics,
-                },
-                None,
-            )
-        }
-        TaskKind::BinaryClassification => {
-            let sigma = effective_sigma.ok_or_else(|| {
-                SlimError::InvalidConfig("missing sigma for binary classification run".into())
-            })?;
-            let test_preds = predict_binary_from_scores(&extracted.test_scores);
-            let (train_metrics, train_diagnostics) =
-                evaluate_binary_classification_allow_nonfinite(
-                    &y_train_raw,
-                    &extracted.train_scores,
-                    sigma,
-                )?;
-            let (test_metrics, test_diagnostics) = evaluate_binary_classification_allow_nonfinite(
-                &y_test_raw,
-                &extracted.test_scores,
-                sigma,
-            )?;
-            (
-                TaskMetrics::BinaryClassification {
-                    train: train_metrics,
-                    train_diagnostics,
-                    test: test_metrics,
-                    test_diagnostics,
-                },
-                Some(test_preds),
-            )
-        }
-    };
+    let (task_metrics, binary_test_preds, decision_threshold, val_scores_nonfinite) =
+        match effective_config.task {
+            TaskKind::Regression => {
+                let train_metrics =
+                    evaluate_regression_allow_nonfinite(&y_train_raw, &extracted.train_scores)?;
+                let test_metrics =
+                    evaluate_regression_allow_nonfinite(&y_test_raw, &extracted.test_scores)?;
+                (
+                    TaskMetrics::Regression {
+                        train: train_metrics,
+                        test: test_metrics,
+                    },
+                    None,
+                    None,
+                    false,
+                )
+            }
+            TaskKind::BinaryClassification => {
+                let sigma = effective_sigma.ok_or_else(|| {
+                    SlimError::InvalidConfig("missing sigma for binary classification run".into())
+                })?;
+                match effective_config.preprocessing.threshold_strategy {
+                    ThresholdStrategy::FixedZeroFive => {
+                        let test_preds = predict_binary_from_scores(&extracted.test_scores);
+                        let (train_metrics, train_diagnostics) =
+                            evaluate_binary_classification_allow_nonfinite(
+                                &y_train_raw,
+                                &extracted.train_scores,
+                                sigma,
+                            )?;
+                        let (test_metrics, test_diagnostics) =
+                            evaluate_binary_classification_allow_nonfinite(
+                                &y_test_raw,
+                                &extracted.test_scores,
+                                sigma,
+                            )?;
+                        (
+                            TaskMetrics::BinaryClassification {
+                                train: train_metrics,
+                                train_diagnostics,
+                                test: test_metrics,
+                                test_diagnostics,
+                            },
+                            Some(test_preds),
+                            None,
+                            false,
+                        )
+                    }
+                    ThresholdStrategy::Youden => {
+                        let (threshold, val_nonfinite) = match &val_proc_pair {
+                            Some((x_val, y_val)) => {
+                                let val_scores = predict_elite_scores(&elite, x_val)?;
+                                let nonfinite = val_scores.iter().any(|s| !s.is_finite());
+                                let thr = optimal_threshold_youden(y_val, &val_scores, sigma)
+                                    .unwrap_or(0.5);
+                                (thr, nonfinite)
+                            }
+                            None => (
+                                optimal_threshold_youden(
+                                    &y_train_raw,
+                                    &extracted.train_scores,
+                                    sigma,
+                                )
+                                .unwrap_or(0.5),
+                                false,
+                            ),
+                        };
+                        let test_preds = predict_binary_from_scores_at_threshold(
+                            &extracted.test_scores,
+                            sigma,
+                            threshold,
+                        )?;
+                        let (train_metrics, train_diagnostics) =
+                            evaluate_binary_classification_at_threshold_allow_nonfinite(
+                                &y_train_raw,
+                                &extracted.train_scores,
+                                sigma,
+                                threshold,
+                            )?;
+                        let (test_metrics, test_diagnostics) =
+                            evaluate_binary_classification_at_threshold_allow_nonfinite(
+                                &y_test_raw,
+                                &extracted.test_scores,
+                                sigma,
+                                threshold,
+                            )?;
+                        (
+                            TaskMetrics::BinaryClassification {
+                                train: train_metrics,
+                                train_diagnostics,
+                                test: test_metrics,
+                                test_diagnostics,
+                            },
+                            Some(test_preds),
+                            Some(threshold),
+                            val_nonfinite,
+                        )
+                    }
+                }
+            }
+        };
     let predict_secs = t_pred.elapsed().as_secs_f64();
 
     // Stage 5: Configurable artifact serialization, optional reload parity check, validation, commit.
@@ -2333,30 +2462,65 @@ fn execute_single_run_inner(
     let validation = match &task_metrics {
         TaskMetrics::BinaryClassification { train, test, .. } => {
             let test_preds = binary_test_preds.as_deref().unwrap_or(&[]);
-            let reloaded_binary = reloaded_scores.as_deref().map(predict_binary_from_scores);
-            let val_input = RunValidationInput {
-                metrics: test,
-                raw_scores: &extracted.test_scores,
-                saved_predictions: test_preds,
-                n_test: y_test_raw.len(),
-                reloaded_predictions: reloaded_binary.as_deref(),
-                last_generation: observed_last_gen,
-                expected_generations: Some(effective_config.n_iter),
-                early_stopped,
-            };
             let pass_row_count =
                 if resolved_output.save_per_gen && resolved_output.per_gen_stride == 1 {
                     Some(capture.rows.len())
                 } else {
                     None
                 };
-            let mut report = validate_full_run_metrics(
-                &val_input,
-                Some(train),
-                Some(&extracted.train_scores),
-                per_gen_finite,
-                pass_row_count,
-            );
+            let mut report = match decision_threshold {
+                Some(thr) => {
+                    let sigma = effective_sigma.ok_or_else(|| {
+                        SlimError::InvalidConfig(
+                            "missing sigma for binary classification run".into(),
+                        )
+                    })?;
+                    let reloaded_binary = reloaded_scores
+                        .as_deref()
+                        .map(|rs| predict_binary_from_scores_at_threshold(rs, sigma, thr))
+                        .transpose()?;
+                    let val_input = RunValidationInput {
+                        metrics: test,
+                        raw_scores: &extracted.test_scores,
+                        saved_predictions: test_preds,
+                        n_test: y_test_raw.len(),
+                        reloaded_predictions: reloaded_binary.as_deref(),
+                        last_generation: observed_last_gen,
+                        expected_generations: Some(effective_config.n_iter),
+                        early_stopped,
+                    };
+                    validate_full_run_metrics_at_threshold(
+                        &val_input,
+                        Some(train),
+                        Some(&extracted.train_scores),
+                        per_gen_finite,
+                        pass_row_count,
+                        sigma,
+                        thr,
+                    )
+                }
+                None => {
+                    let reloaded_binary =
+                        reloaded_scores.as_deref().map(predict_binary_from_scores);
+                    let val_input = RunValidationInput {
+                        metrics: test,
+                        raw_scores: &extracted.test_scores,
+                        saved_predictions: test_preds,
+                        n_test: y_test_raw.len(),
+                        reloaded_predictions: reloaded_binary.as_deref(),
+                        last_generation: observed_last_gen,
+                        expected_generations: Some(effective_config.n_iter),
+                        early_stopped,
+                    };
+                    validate_full_run_metrics(
+                        &val_input,
+                        Some(train),
+                        Some(&extracted.train_scores),
+                        per_gen_finite,
+                        pass_row_count,
+                    )
+                }
+            };
             if resolved_output.save_per_gen
                 && resolved_output.per_gen_stride > 1
                 && capture.rows.len() != expected_rows
@@ -2369,6 +2533,12 @@ fn execute_single_run_inner(
             if reloaded_match == Some(false) {
                 report.failures.push(
                     "reloaded model raw scores differ bit-for-bit from original test scores".into(),
+                );
+            }
+            if val_scores_nonfinite {
+                report.failures.push(
+                    "validation scores used for Youden threshold calibration contain non-finite values"
+                        .into(),
                 );
             }
             report.valid = report.failures.is_empty();
@@ -2440,6 +2610,7 @@ fn execute_single_run_inner(
         best_generation: Some(run_stats.best_generation),
         validation_fitness: run_stats.best_validation_fitness,
         last_generation: observed_last_gen,
+        decision_threshold,
     };
 
     // Write result.json last as the atomic commit marker for resumability.
@@ -4349,54 +4520,12 @@ fn extract_manifest_metric(
     val.is_finite().then_some(val)
 }
 
-fn compute_metric_analysis(
-    manifest: &CampaignManifest,
+fn compute_pairwise_from_split_maps(
+    groups: &[GroupMetricSummary],
+    by_group_split: &BTreeMap<String, BTreeMap<(String, u64), Vec<f64>>>,
     metric: &str,
     higher_is_better: bool,
-) -> Result<MetricAnalysis> {
-    type ReplicateEntry = (u64, String, f64);
-    let mut group_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut by_group_split: BTreeMap<String, BTreeMap<(String, u64), Vec<ReplicateEntry>>> =
-        BTreeMap::new();
-
-    for row in &manifest.rows {
-        if row.status != AttemptStatus::Completed {
-            continue;
-        }
-        let Some(summary) = row.summary.as_ref() else {
-            continue;
-        };
-        let Some(metric_val) = extract_manifest_metric(manifest.task, summary, metric) else {
-            continue;
-        };
-        let group = method_group_label(&row.key);
-        group_values
-            .entry(group.clone())
-            .or_default()
-            .push(metric_val);
-        by_group_split
-            .entry(group)
-            .or_default()
-            .entry((row.key.dataset.clone(), row.key.split_seed))
-            .or_default()
-            .push((row.key.model_seed, row.run_id.clone(), metric_val));
-    }
-
-    for split_map in by_group_split.values_mut() {
-        for reps in split_map.values_mut() {
-            reps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        }
-    }
-
-    let mut groups = Vec::with_capacity(group_values.len());
-    for (group, values) in group_values {
-        groups.push(GroupMetricSummary {
-            group,
-            metric: metric.to_string(),
-            summary: summarize_sample(&values)?,
-        });
-    }
-
+) -> Result<Vec<PairwiseComparison>> {
     let mut raw_pairs = Vec::new();
     let mut raw_p_values = Vec::new();
     for i in 0..groups.len() {
@@ -4415,8 +4544,8 @@ fn compute_metric_analysis(
                 if let Some(reps_b) = map_b.get(split_key) {
                     let k = reps_a.len().min(reps_b.len());
                     for idx in 0..k {
-                        paired_a.push(reps_a[idx].2);
-                        paired_b.push(reps_b[idx].2);
+                        paired_a.push(reps_a[idx]);
+                        paired_b.push(reps_b[idx]);
                     }
                 }
             }
@@ -4442,12 +4571,180 @@ fn compute_metric_analysis(
             significant_05: p_adjusted.is_finite() && p_adjusted < 0.05,
         });
     }
+    Ok(pairwise)
+}
+
+fn compute_metric_analysis(
+    manifest: &CampaignManifest,
+    metric: &str,
+    higher_is_better: bool,
+) -> Result<MetricAnalysis> {
+    type ReplicateEntry = (u64, String, f64);
+    let mut group_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut by_group_split: BTreeMap<String, BTreeMap<(String, u64), Vec<ReplicateEntry>>> =
+        BTreeMap::new();
+    let mut by_dataset_group: BTreeMap<String, BTreeMap<String, Vec<f64>>> = BTreeMap::new();
+
+    for row in &manifest.rows {
+        if row.status != AttemptStatus::Completed {
+            continue;
+        }
+        let Some(summary) = row.summary.as_ref() else {
+            continue;
+        };
+        let Some(metric_val) = extract_manifest_metric(manifest.task, summary, metric) else {
+            continue;
+        };
+        let group = method_group_label(&row.key);
+        group_values
+            .entry(group.clone())
+            .or_default()
+            .push(metric_val);
+        by_group_split
+            .entry(group.clone())
+            .or_default()
+            .entry((row.key.dataset.clone(), row.key.split_seed))
+            .or_default()
+            .push((row.key.model_seed, row.run_id.clone(), metric_val));
+        by_dataset_group
+            .entry(row.key.dataset.clone())
+            .or_default()
+            .entry(group)
+            .or_default()
+            .push(metric_val);
+    }
+
+    let mut groups = Vec::with_capacity(group_values.len());
+    for (group, values) in group_values {
+        groups.push(GroupMetricSummary {
+            group,
+            metric: metric.to_string(),
+            summary: summarize_sample(&values)?,
+        });
+    }
+
+    let mut split_raw_values: BTreeMap<String, BTreeMap<(String, u64), Vec<f64>>> = BTreeMap::new();
+    let mut split_medians: BTreeMap<String, BTreeMap<(String, u64), Vec<f64>>> = BTreeMap::new();
+    let mut distinct_splits: BTreeSet<(String, u64)> = BTreeSet::new();
+    let mut any_multi_replicate = false;
+
+    for (group, split_map) in &mut by_group_split {
+        let raw_entry = split_raw_values.entry(group.clone()).or_default();
+        let med_entry = split_medians.entry(group.clone()).or_default();
+        for (split_key, reps) in split_map.iter_mut() {
+            reps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            distinct_splits.insert(split_key.clone());
+            if reps.len() > 1 {
+                any_multi_replicate = true;
+            }
+            let vals: Vec<f64> = reps.iter().map(|r| r.2).collect();
+            let med = summarize_sample(&vals)?.median;
+            raw_entry.insert(split_key.clone(), vals);
+            med_entry.insert(split_key.clone(), vec![med]);
+        }
+    }
+
+    let pairwise =
+        compute_pairwise_from_split_maps(&groups, &split_raw_values, metric, higher_is_better)?;
+
+    let split_aggregated_pairwise = if distinct_splits.len() > 1 && any_multi_replicate {
+        compute_pairwise_from_split_maps(&groups, &split_medians, metric, higher_is_better)?
+    } else {
+        Vec::new()
+    };
+
+    let friedman = if groups.len() >= 2 && distinct_splits.len() >= 2 {
+        let method_names: Vec<String> = groups.iter().map(|g| g.group.clone()).collect();
+        let mut blocks = Vec::new();
+        for split_key in &distinct_splits {
+            let mut row = Vec::with_capacity(method_names.len());
+            let mut complete = true;
+            for name in &method_names {
+                if let Some(med_vec) = split_medians.get(name).and_then(|m| m.get(split_key)) {
+                    row.push(med_vec[0]);
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                blocks.push(row);
+            }
+        }
+        if blocks.len() >= 2 {
+            let result = friedman_test(&blocks, higher_is_better)?;
+            let k = method_names.len();
+            let mut wins = vec![0usize; k];
+            let mut ties = vec![0usize; k];
+            let mut losses = vec![0usize; k];
+            for row in &blocks {
+                let Some(best_val) = (if higher_is_better {
+                    row.iter().copied().max_by(f64::total_cmp)
+                } else {
+                    row.iter().copied().min_by(f64::total_cmp)
+                }) else {
+                    continue;
+                };
+                let best_count = row.iter().filter(|&&v| v == best_val).count();
+                for (m_idx, &v) in row.iter().enumerate() {
+                    if v == best_val {
+                        if best_count == 1 {
+                            wins[m_idx] += 1;
+                        } else {
+                            ties[m_idx] += 1;
+                        }
+                    } else {
+                        losses[m_idx] += 1;
+                    }
+                }
+            }
+            let method_ranks = method_names
+                .iter()
+                .enumerate()
+                .map(|(m_idx, name)| MethodRankSummary {
+                    group: name.clone(),
+                    avg_rank: result.avg_ranks[m_idx],
+                    wins: wins[m_idx],
+                    ties: ties[m_idx],
+                    losses: losses[m_idx],
+                })
+                .collect();
+            Some(FriedmanAnalysis {
+                result,
+                groups: method_names,
+                method_ranks,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut per_dataset = Vec::with_capacity(by_dataset_group.len());
+    for (dataset, group_map) in by_dataset_group {
+        let mut ds_groups = Vec::with_capacity(group_map.len());
+        for (group, values) in group_map {
+            ds_groups.push(GroupMetricSummary {
+                group,
+                metric: metric.to_string(),
+                summary: summarize_sample(&values)?,
+            });
+        }
+        per_dataset.push(DatasetMetricAnalysis {
+            dataset,
+            groups: ds_groups,
+        });
+    }
 
     Ok(MetricAnalysis {
         metric: metric.to_string(),
         higher_is_better,
         groups,
         pairwise,
+        split_aggregated_pairwise,
+        friedman,
+        per_dataset,
     })
 }
 
@@ -4546,6 +4843,9 @@ pub fn summarize_campaign_to_dir_with_metric(
         higher_is_better: primary.higher_is_better,
         groups: primary.groups,
         pairwise: primary.pairwise,
+        split_aggregated_pairwise: primary.split_aggregated_pairwise,
+        friedman: primary.friedman,
+        per_dataset: primary.per_dataset,
         secondary_metrics,
     };
 
@@ -5219,7 +5519,7 @@ mod tests {
     fn def_003_filtered_slice_preserves_canonical_stratified_split() {
         use crate::run_config::{
             EvolutionaryDefaults, ExecutionConfig, OutputConfig, OutputProfile,
-            PreprocessingConfig, RUN_CONFIG_SCHEMA_VERSION,
+            PreprocessingConfig, ThresholdStrategy, RUN_CONFIG_SCHEMA_VERSION,
         };
 
         let dir = temp_dir("def_003");
@@ -5252,6 +5552,7 @@ mod tests {
                 encode_minority_as_one: true,
                 imbalance_treatment: ImbalanceTreatment::None,
                 smote_k_neighbors: 5,
+                threshold_strategy: ThresholdStrategy::FixedZeroFive,
             },
             execution: ExecutionConfig {
                 mode: ExecutionMode::Threads,
@@ -5291,6 +5592,7 @@ mod tests {
                         encode_minority_as_one: false,
                         imbalance_treatment: ImbalanceTreatment::None,
                         smote_k_neighbors: 5,
+                        threshold_strategy: ThresholdStrategy::FixedZeroFive,
                     }),
                     ..unit_empty_grid("EXP_B_NOFLIP", MethodKind::Gp)
                 },

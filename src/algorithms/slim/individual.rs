@@ -378,6 +378,12 @@ impl SlimIndividual {
         self.train_agg.as_deref().map(Vec::as_slice)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn deflates_since_refold(&self) -> u8 {
+        self.deflates_since_refold
+    }
+
     /// Returns the aggregated, clamped training semantics if cached.
     #[must_use]
     pub fn aggregated_train_semantics(&self) -> Option<Vec<f64>> {
@@ -768,6 +774,135 @@ impl SlimIndividual {
         child
     }
 
+    /// Replaces non-base delta block at `replace_idx` in place, recomputes `train_agg` via
+    /// exact left-fold (`aggregate_unclamped_and_eval`), scores training fitness, and resets
+    /// `deflates_since_refold = 0` so `predict()` matches cached `train_agg` bit-for-bit.
+    pub(super) fn with_replaced_block(
+        &self,
+        replace_idx: usize,
+        replacement: InflatedBlock,
+        reconstruct: bool,
+        y_train: &[f64],
+        metric: &PreparedMetric<'_>,
+        clamp_buf: &mut Vec<f64>,
+    ) -> Result<Self> {
+        if replace_idx == 0 || replace_idx >= self.size {
+            return Err(SlimError::InvalidInput(format!(
+                "replace_idx ({replace_idx}) must be in 1..{} (cannot replace base block 0)",
+                self.size
+            )));
+        }
+        if matches!(replacement.block, SlimBlock::Base(_)) {
+            return Err(SlimError::InvalidInput(
+                "replacement block cannot be SlimBlock::Base".into(),
+            ));
+        }
+        if replace_idx >= self.train_semantics.len() {
+            return Err(SlimError::InvalidInput(format!(
+                "cannot replace block {replace_idx}: cached train_semantics has length {}",
+                self.train_semantics.len()
+            )));
+        }
+        if reconstruct {
+            match self.blocks.as_deref() {
+                None => {
+                    return Err(SlimError::PredictionUnavailable(
+                        "reconstruct requires the parent to keep its blocks",
+                    ));
+                }
+                Some(parent_blocks) if replace_idx >= parent_blocks.len() => {
+                    return Err(SlimError::InvalidInput(format!(
+                        "cannot replace block {replace_idx}: parent blocks has length {}",
+                        parent_blocks.len()
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(parent_te) = self.test_semantics.as_deref() {
+            if replace_idx >= parent_te.len() {
+                return Err(SlimError::InvalidInput(format!(
+                    "cannot replace block {replace_idx}: cached test_semantics has length {}",
+                    parent_te.len()
+                )));
+            }
+        }
+
+        let InflatedBlock {
+            block,
+            train_sem: train_block_sem,
+            test_sem: test_block_sem,
+        } = replacement;
+        let (block_depth, block_nodes) = block.depth_and_node_count();
+        let operator = self.version.operator();
+
+        let mut train_semantics = self.train_semantics.clone();
+        train_semantics[replace_idx] = Arc::new(train_block_sem);
+        let (new_agg, score) =
+            aggregate_unclamped_and_eval(&train_semantics, operator, y_train, metric, clamp_buf);
+
+        let test_semantics = match (&self.test_semantics, test_block_sem) {
+            (Some(parent_te), Some(block_te)) => {
+                let mut next = parent_te.to_vec();
+                next[replace_idx] = Arc::new(block_te);
+                Some(next)
+            }
+            _ => None,
+        };
+
+        let blocks = if reconstruct {
+            self.blocks.as_deref().map(|parent_blocks| {
+                let mut next = parent_blocks.to_vec();
+                next[replace_idx] = Arc::new(block);
+                next
+            })
+        } else {
+            None
+        };
+
+        let mut nodes_collection = self.nodes_collection.clone();
+        nodes_collection[replace_idx] = block_nodes;
+
+        let mut depth_collection = self.depth_collection.clone();
+        depth_collection[replace_idx] = block_depth;
+
+        let mut child = Self::from_parts(
+            self.version,
+            blocks,
+            nodes_collection,
+            depth_collection,
+            train_semantics,
+            Some(Arc::new(new_agg)),
+            test_semantics,
+        );
+        child.n_features = self.n_features;
+        child.fitness = Some(score);
+        child.deflates_since_refold = 0;
+        Ok(child)
+    }
+
+    pub(super) fn attach_inflated_test_sem(
+        &mut self,
+        parent_te: &[Arc<Vec<f64>>],
+        test_sem: Vec<f64>,
+    ) {
+        let mut next = Vec::with_capacity(parent_te.len() + 1);
+        next.extend(parent_te.iter().cloned());
+        next.push(Arc::new(test_sem));
+        self.test_semantics = Some(next);
+    }
+
+    pub(super) fn attach_replaced_test_sem(
+        &mut self,
+        parent_te: &[Arc<Vec<f64>>],
+        replace_idx: usize,
+        test_sem: Vec<f64>,
+    ) {
+        let mut next = parent_te.to_vec();
+        next[replace_idx] = Arc::new(test_sem);
+        self.test_semantics = Some(next);
+    }
+
     pub(super) fn predicted_depth_with(&self, block: &SlimBlock) -> usize {
         let len = self.depth_collection.len();
         let new_d = block.depth() as i128;
@@ -789,6 +924,35 @@ impl SlimIndividual {
             })
             .fold(new_adj, i128::max);
         let total = max_adjusted + (len as i128);
+        if total <= 0 {
+            0
+        } else {
+            usize::try_from(total).unwrap_or(usize::MAX)
+        }
+    }
+
+    pub(super) fn predicted_depth_with_replaced(
+        &self,
+        replace_idx: usize,
+        block: &SlimBlock,
+    ) -> usize {
+        let size = self.depth_collection.len() as i128;
+        let new_d = block.depth() as i128;
+        let max_adjusted = self
+            .depth_collection
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| {
+                let d_eff = if i == replace_idx { new_d } else { d as i128 };
+                if i == 0 {
+                    d_eff
+                } else {
+                    d_eff - ((i as i128) - 1)
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let total = max_adjusted + (size - 1);
         if total <= 0 {
             0
         } else {
@@ -1458,5 +1622,181 @@ mod tests {
         }
         let mul_def = mul_ind.without_block(1, true, &y_train, &prepared, &mut clamp_buf);
         assert_eq!(mul_def.deflates_since_refold, 0);
+    }
+
+    #[test]
+    fn with_replaced_block_preserves_base_size_resets_refold_and_matches_predict_bit_exact() {
+        let x_train = Matrix::from_rows(&[
+            vec![1.0, 2.0],
+            vec![-3.0, 0.5],
+            vec![2.5, -1.25],
+            vec![0.75, 4.0],
+        ])
+        .unwrap();
+        let y_train = [1.5, -2.0, 0.5, 3.0];
+        let x_test = Matrix::from_rows(&[vec![0.5, 1.5], vec![-1.0, 2.0]]).unwrap();
+        let metric = FitnessMetric::Builtin(FitnessKind::Rmse);
+        let prepared = PreparedMetric::prepare(&metric, &y_train);
+        let mut scratch = EvalScratch::new();
+        let mut tmp_buf = Vec::new();
+        let mut clamp_buf = Vec::new();
+
+        let base_expr = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(1.0),
+        );
+        let mut ind = SlimIndividual::from_base_expr(
+            SlimVersion::PlusSig2,
+            base_expr.clone(),
+            &x_train,
+            Some(&x_test),
+            true,
+        )
+        .unwrap()
+        .with_n_features(2);
+
+        for k in 0..5 {
+            let block = SlimBlock::TwoTreeDelta {
+                tree1: bin(
+                    FunctionOp::Add,
+                    ExprNode::Terminal(0),
+                    ExprNode::Constant((k as f64) * 0.2),
+                ),
+                tree2: ExprNode::Terminal(1),
+                ms: 0.4,
+                operator: SlimOperator::Sum,
+            };
+            let train_sem = block
+                .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+                .unwrap();
+            let test_sem = block
+                .eval_with_scratch(&x_test, &mut scratch, &mut tmp_buf)
+                .unwrap();
+            ind = ind.with_inflated_block(
+                InflatedBlock {
+                    block,
+                    train_sem,
+                    test_sem: Some(test_sem),
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            );
+        }
+        // Trigger a fast additive deflate so deflates_since_refold > 0 before replacement.
+        ind = ind.without_block(2, true, &y_train, &prepared, &mut clamp_buf);
+        assert_eq!(ind.size, 5);
+        assert_eq!(ind.deflates_since_refold, 1);
+
+        let replacement = SlimBlock::TwoTreeDelta {
+            tree1: ExprNode::Terminal(1),
+            tree2: ExprNode::Constant(-2.0),
+            ms: 0.75,
+            operator: SlimOperator::Sum,
+        };
+        let rep_train = replacement
+            .eval_with_scratch(&x_train, &mut scratch, &mut tmp_buf)
+            .unwrap();
+        let rep_test = replacement
+            .eval_with_scratch(&x_test, &mut scratch, &mut tmp_buf)
+            .unwrap();
+
+        // Rejects index 0 and out-of-range indices.
+        assert!(ind
+            .with_replaced_block(
+                0,
+                InflatedBlock {
+                    block: replacement.clone(),
+                    train_sem: rep_train.clone(),
+                    test_sem: Some(rep_test.clone()),
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            )
+            .is_err());
+        assert!(ind
+            .with_replaced_block(
+                ind.size,
+                InflatedBlock {
+                    block: replacement.clone(),
+                    train_sem: rep_train.clone(),
+                    test_sem: Some(rep_test.clone()),
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            )
+            .is_err());
+
+        // Rejects replacing with SlimBlock::Base.
+        assert!(ind
+            .with_replaced_block(
+                1,
+                InflatedBlock {
+                    block: SlimBlock::Base(base_expr.clone()),
+                    train_sem: rep_train.clone(),
+                    test_sem: None,
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            )
+            .is_err());
+
+        let expected_depth = ind.predicted_depth_with_replaced(2, &replacement);
+        let replaced = ind
+            .with_replaced_block(
+                2,
+                InflatedBlock {
+                    block: replacement.clone(),
+                    train_sem: rep_train,
+                    test_sem: Some(rep_test),
+                },
+                true,
+                &y_train,
+                &prepared,
+                &mut clamp_buf,
+            )
+            .unwrap();
+
+        assert_eq!(replaced.size, ind.size);
+        assert_eq!(replaced.depth, expected_depth);
+        assert_eq!(replaced.deflates_since_refold, 0);
+        assert_eq!(
+            *replaced.blocks.as_ref().unwrap()[0],
+            SlimBlock::Base(base_expr)
+        );
+        assert_eq!(*replaced.blocks.as_ref().unwrap()[2], replacement);
+
+        let pred_train = replaced.predict(&x_train).unwrap();
+        let cached_train = replaced.aggregated_train_semantics().unwrap();
+        assert_eq!(
+            pred_train.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cached_train.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+        let exact_unclamped =
+            aggregate_unclamped_arc(replaced.train_semantics(), SlimOperator::Sum);
+        assert_eq!(
+            replaced
+                .train_agg_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            exact_unclamped
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            replaced.predict(&x_test).unwrap(),
+            replaced.aggregated_test_semantics().unwrap()
+        );
     }
 }

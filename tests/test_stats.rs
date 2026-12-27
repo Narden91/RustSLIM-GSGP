@@ -323,3 +323,97 @@ fn stats_structs_roundtrip_json_cleanly() {
 
     let _unused: WilcoxonResult = cmp_back.wilcoxon;
 }
+
+#[test]
+fn friedman_test_matches_analytical_and_demsar_references_handles_ties_and_roundtrips() {
+    use slim_gsgp::{friedman_test, FriedmanResult};
+
+    // 1. Textbook untied 4-block x 3-method example (canonical strict ordering per block).
+    // Ranks in every block are [1, 2, 3], mean ranks [1, 2, 3], chi2_F = 2 * B = 8.0,
+    // B*(k-1) - chi2_F = 8 - 8 = 0 => iman_davenport_f = +Infinity, p_value_f = 0.0.
+    let perfect_blocks = vec![
+        vec![1.0, 2.0, 3.0],
+        vec![10.0, 20.0, 30.0],
+        vec![0.1, 0.2, 0.3],
+        vec![5.0, 6.0, 7.0],
+    ];
+    let res_perf = friedman_test(&perfect_blocks, false).unwrap();
+    assert_eq!(res_perf.n_blocks, 4);
+    assert_eq!(res_perf.n_methods, 3);
+    assert_eq!(res_perf.avg_ranks, vec![1.0, 2.0, 3.0]);
+    assert!((res_perf.chi2_stat - 8.0).abs() < 1e-12);
+    assert!(
+        res_perf.iman_davenport_f.is_infinite() && res_perf.iman_davenport_f.is_sign_positive()
+    );
+    assert_eq!(res_perf.p_value_f, 0.0);
+    // Demsar (2006) Table 5(a): q_0.05(k=3) = 2.343, CD = 2.343 * sqrt(3*4 / (6*4)) = 2.343 / sqrt(2).
+    let expected_cd3 = 2.343 * (3.0_f64 * 4.0 / (6.0 * 4.0)).sqrt();
+    assert!((res_perf.nemenyi_cd_05 - expected_cd3).abs() < 1e-12);
+
+    // JSON round-trip preserves +Infinity via f64_serde without producing `null`.
+    let json = serde_json::to_string(&res_perf).unwrap();
+    assert!(
+        !json.contains("null"),
+        "Inf must not serialize as null: {json}"
+    );
+    let back: FriedmanResult = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, res_perf);
+
+    // 2. General untied + tied analytical check (B = 5, k = 4, higher_is_better = true).
+    // Block 0: [10, 8, 8, 4] -> ranks (1=highest): [1.0, 2.5, 2.5, 4.0], T_0 = 2^3 - 2 = 6
+    // Block 1: [9, 7, 5, 3]  -> ranks: [1.0, 2.0, 3.0, 4.0], T_1 = 0
+    // Block 2: [6, 8, 4, 2]  -> ranks: [2.0, 1.0, 3.0, 4.0], T_2 = 0
+    // Block 3: [12, 6, 9, 3] -> ranks: [1.0, 3.0, 2.0, 4.0], T_3 = 0
+    // Block 4: [7, 7, 7, 1]  -> ranks: [2.0, 2.0, 2.0, 4.0], T_4 = 3^3 - 3 = 24
+    let mixed_blocks = vec![
+        vec![10.0, 8.0, 8.0, 4.0],
+        vec![9.0, 7.0, 5.0, 3.0],
+        vec![6.0, 8.0, 4.0, 2.0],
+        vec![12.0, 6.0, 9.0, 3.0],
+        vec![7.0, 7.0, 7.0, 1.0],
+    ];
+    let res_mix = friedman_test(&mixed_blocks, true).unwrap();
+    let expected_ranks = [1.4, 2.1, 2.5, 4.0];
+    for (g, e) in res_mix.avg_ranks.iter().zip(expected_ranks.iter()) {
+        assert!((g - e).abs() < 1e-12, "got {g}, expected {e}");
+    }
+    let rank_sum: f64 = res_mix.avg_ranks.iter().sum();
+    assert!((rank_sum - 10.0).abs() < 1e-12); // k*(k+1)/2 = 10
+    let sum_t = 30.0_f64;
+    let denom = 4.0 * 5.0 - sum_t / (5.0 * 3.0);
+    let ss_r = expected_ranks.iter().map(|r| r * r).sum::<f64>() - 4.0 * 25.0 / 4.0;
+    let expected_chi2 = (12.0 * 5.0 / denom) * ss_r;
+    let expected_f = (4.0 * expected_chi2) / (5.0 * 3.0 - expected_chi2);
+    assert!((res_mix.chi2_stat - expected_chi2).abs() < 1e-11);
+    assert!((res_mix.iman_davenport_f - expected_f).abs() < 1e-11);
+    assert!(res_mix.p_value_chi2 > 0.0 && res_mix.p_value_chi2 < 0.05);
+    assert!(res_mix.p_value_f > 0.0 && res_mix.p_value_f < 0.05);
+    let expected_cd4 = 2.569 * (4.0_f64 * 5.0 / (6.0 * 5.0)).sqrt();
+    assert!((res_mix.nemenyi_cd_05 - expected_cd4).abs() < 1e-12);
+
+    // 3. All-tied blocks return chi2 = 0, F = 0, p = 1.0.
+    let all_tied = vec![vec![5.0, 5.0, 5.0], vec![2.0, 2.0, 2.0]];
+    let res_tied = friedman_test(&all_tied, false).unwrap();
+    assert_eq!(res_tied.chi2_stat, 0.0);
+    assert_eq!(res_tied.iman_davenport_f, 0.0);
+    assert_eq!(res_tied.p_value_chi2, 1.0);
+    assert_eq!(res_tied.p_value_f, 1.0);
+
+    // 4. Error handling.
+    assert!(matches!(
+        friedman_test(&[vec![1.0, 2.0]], false),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        friedman_test(&[vec![1.0], vec![2.0]], false),
+        Err(SlimError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        friedman_test(&[vec![1.0, 2.0], vec![1.0, 2.0, 3.0]], false),
+        Err(SlimError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        friedman_test(&[vec![1.0, f64::NAN], vec![2.0, 3.0]], false),
+        Err(SlimError::InvalidInput(_))
+    ));
+}

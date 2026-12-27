@@ -288,6 +288,7 @@ fn build_classification_campaign(
                     encode_minority_as_one: false,
                     imbalance_treatment: ImbalanceTreatment::None,
                     smote_k_neighbors: 5,
+                    ..PreprocessingConfig::default()
                 }),
                 ..empty_grid("CLS_GSGP_NORECON_NOFLIP", MethodKind::Gsgp)
             },
@@ -2113,7 +2114,10 @@ fn cli_version_and_analyze_and_summarize_campaign_work_across_minimal_and_derive
             .expect("run slim_campaign --version");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(stdout.trim(), "slim_campaign 0.4.0");
+        assert_eq!(
+            stdout.trim(),
+            concat!("slim_campaign ", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     let tmp = TempDir::new("analyze_minimal");
@@ -2313,6 +2317,7 @@ fn campaign_early_stopping_smote_reconstruct_false_gen0_and_resume_work_end_to_e
         encode_minority_as_one: true,
         imbalance_treatment: ImbalanceTreatment::Smote,
         smote_k_neighbors: 3,
+        ..PreprocessingConfig::default()
     };
     cls_cfg.early_stopping = EarlyStoppingConfig {
         validation_fraction: Some(0.25),
@@ -2722,4 +2727,298 @@ fn v040_target_scaling_zero_leakage_reload_parity_and_analyze_metric_flag() {
     assert!(stdout.contains("secondary_metrics: 2"));
     let csv = fs::read_to_string(custom_out.join("analysis.csv")).unwrap();
     assert!(csv.contains(",test_r2,true,"));
+}
+
+#[test]
+fn v05_classification_logloss_youden_smote_zero_leakage_and_validation() {
+    use slim_gsgp::classification::{
+        evaluate_binary_classification_at_threshold, predict_binary_from_scores_at_threshold,
+        validate_full_run_metrics_at_threshold, RunValidationInput,
+    };
+    use slim_gsgp::ThresholdStrategy;
+
+    let tmp = TempDir::new("v05_cls_youden");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Imbalanced binary dataset (36 class-0, 14 class-1 -> 50 rows).
+    let mut rows: Vec<(f64, f64, usize)> = Vec::with_capacity(50);
+    for i in 0..50usize {
+        let label = if i < 36 { 0 } else { 1 };
+        let x0 = if label == 0 {
+            -1.5 + (i as f64) * 0.05
+        } else {
+            0.6 + ((i - 36) as f64) * 0.1
+        };
+        let x1 = ((i % 5) as f64) * 0.2 - 0.4;
+        rows.push((x0, x1, label));
+    }
+    let write_cls_csv = |path: &Path, items: &[(f64, f64, usize)]| {
+        let mut s = String::from("x0,x1,y\n");
+        for (x0, x1, y) in items {
+            s.push_str(&format!("{x0},{x1},{y}\n"));
+        }
+        fs::write(path, s).unwrap();
+    };
+    write_cls_csv(&data.join("imb.csv"), &rows);
+
+    // 1. FixedZeroFive leaves decision_threshold == None.
+    let out_fixed = tmp.path().join("out_fixed");
+    let mut cfg_fixed = SingleRunConfig::classification_template("imb", &data, &out_fixed);
+    cfg_fixed.objective = ObjectiveKind::LogLoss;
+    cfg_fixed.pop_size = 14;
+    cfg_fixed.n_iter = 4;
+    cfg_fixed.init_depth = 3;
+    cfg_fixed.preprocessing.imbalance_treatment = ImbalanceTreatment::Smote;
+    cfg_fixed.preprocessing.threshold_strategy = ThresholdStrategy::FixedZeroFive;
+    cfg_fixed.output = OutputConfig::with_profile(OutputProfile::Full);
+
+    let res_fixed = execute_single_run(
+        &cfg_fixed,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_fixed.status, AttemptStatus::Completed);
+    assert_eq!(res_fixed.decision_threshold, None);
+
+    // 2. Youden + BalancedLogLoss + SMOTE + validation early stopping fits threshold without leakage.
+    let out_youden = tmp.path().join("out_youden");
+    let mut cfg_youden = cfg_fixed.clone();
+    cfg_youden.output_dir = out_youden.clone();
+    cfg_youden.objective = ObjectiveKind::BalancedLogLoss;
+    cfg_youden.preprocessing.threshold_strategy = ThresholdStrategy::Youden;
+    cfg_youden.early_stopping = EarlyStoppingConfig {
+        validation_fraction: Some(0.25),
+        patience: Some(4),
+        min_delta: 0.0,
+        target_fitness: None,
+    };
+
+    let res_youden = execute_single_run(
+        &cfg_youden,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        res_youden.status,
+        AttemptStatus::Completed,
+        "{:?}",
+        res_youden.validation
+    );
+    let thr = res_youden
+        .decision_threshold
+        .expect("Youden must record decision_threshold");
+    assert!((0.0..=1.0).contains(&thr));
+    assert_eq!(res_youden.model_summary.reloaded_match, Some(true));
+
+    // Verify predictions.csv and metrics match thresholded evaluation.
+    let run_dir = out_youden.join("runs").join("imb").join(&res_youden.run_id);
+    let pred_csv = fs::read_to_string(run_dir.join("predictions.csv")).unwrap();
+    let mut y_test = Vec::new();
+    let mut raw_scores = Vec::new();
+    let mut saved_preds = Vec::new();
+    for line in pred_csv.lines().skip(1) {
+        let cols: Vec<&str> = line.split(',').collect();
+        y_test.push(cols[1].parse::<f64>().unwrap());
+        raw_scores.push(cols[2].parse::<f64>().unwrap());
+        saved_preds.push(cols[3].parse::<u8>().unwrap());
+    }
+    let sigma = cfg_youden.effective_sigma().unwrap();
+    let expected_preds = predict_binary_from_scores_at_threshold(&raw_scores, sigma, thr).unwrap();
+    assert_eq!(saved_preds, expected_preds);
+
+    let (expected_test_metrics, _) =
+        evaluate_binary_classification_at_threshold(&y_test, &raw_scores, sigma, thr).unwrap();
+    let recorded_test = match &res_youden.metrics {
+        slim_gsgp::campaign::TaskMetrics::BinaryClassification { test, .. } => test,
+        _ => panic!("expected binary classification metrics"),
+    };
+    assert!(
+        (recorded_test.balanced_accuracy - expected_test_metrics.balanced_accuracy).abs() < 1e-12
+    );
+    assert!((recorded_test.log_loss - expected_test_metrics.log_loss).abs() < 1e-12);
+
+    let val_report = validate_full_run_metrics_at_threshold(
+        &RunValidationInput {
+            metrics: recorded_test,
+            raw_scores: &raw_scores,
+            saved_predictions: &saved_preds,
+            n_test: y_test.len(),
+            reloaded_predictions: Some(&expected_preds),
+            last_generation: res_youden.last_generation,
+            expected_generations: Some(cfg_youden.n_iter),
+            early_stopped: res_youden.early_stopped,
+        },
+        None,
+        None,
+        Some(true),
+        None,
+        sigma,
+        thr,
+    );
+    assert!(val_report.valid, "{:?}", val_report.failures);
+
+    // 3. Zero test-label leakage: swapping a (0, 1) label pair inside test_indices leaves
+    //    the stratified split and decision_threshold bit-identical when using the exact same split.
+    let split = StratifiedSplit::load_from_file(&run_dir.join("split.json")).unwrap();
+    let test_zero_idx = split
+        .test_indices
+        .iter()
+        .copied()
+        .find(|&idx| rows[idx].2 == 0)
+        .expect("class 0 row in test split");
+    let test_one_idx = split
+        .test_indices
+        .iter()
+        .copied()
+        .find(|&idx| rows[idx].2 == 1)
+        .expect("class 1 row in test split");
+    let mut perturbed_rows = rows.clone();
+    perturbed_rows[test_zero_idx].2 = 1;
+    perturbed_rows[test_one_idx].2 = 0;
+    write_cls_csv(&data.join("imb.csv"), &perturbed_rows);
+    let splits_dir = tmp.path().join("shared_splits");
+    fs::create_dir_all(&splits_dir).unwrap();
+    fs::copy(
+        run_dir.join("split.json"),
+        splits_dir.join("imb_seed42.json"),
+    )
+    .unwrap();
+    let out_perturbed = tmp.path().join("out_perturbed");
+    cfg_youden.output_dir = out_perturbed;
+    cfg_youden.splits_dir = Some(splits_dir);
+    let res_perturbed = execute_single_run(
+        &cfg_youden,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        res_perturbed.decision_threshold.unwrap().to_bits(),
+        thr.to_bits(),
+        "test-set label perturbation must never affect Youden threshold"
+    );
+}
+
+#[test]
+fn v05_campaign_analyze_friedman_split_aggregation_per_dataset_and_csv_compat() {
+    let tmp = TempDir::new("v05_friedman_camp");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Two heterogeneous-scale regression datasets (~1 vs ~1000).
+    let mut small_csv = String::from("x0,x1,y\n");
+    let mut large_csv = String::from("x0,x1,y\n");
+    for i in 0..24usize {
+        let x0 = (i as f64) * 0.25 - 2.5;
+        let x1 = ((i % 6) as f64) * 0.3 - 0.8;
+        let y_small = 1.5 * x0 - 0.5 * x1 + 0.5;
+        let y_large = 1000.0 * y_small + 500.0;
+        small_csv.push_str(&format!("{x0},{x1},{y_small}\n"));
+        large_csv.push_str(&format!("{x0},{x1},{y_large}\n"));
+    }
+    fs::write(data.join("ds_small.csv"), small_csv).unwrap();
+    fs::write(data.join("ds_large.csv"), large_csv).unwrap();
+
+    let out_dir = tmp.path().join("out");
+    let mut cfg = CampaignConfig::regression_sweep_template(&data, &out_dir);
+    cfg.execution.mode = ExecutionMode::Threads;
+    cfg.execution.workers = 2;
+    cfg.defaults.pop_size = 8;
+    cfg.defaults.n_iter = 3;
+    cfg.output = OutputConfig::with_profile(OutputProfile::Minimal);
+    for exp in &mut cfg.experiments {
+        exp.datasets = vec!["ds_small".into(), "ds_large".into()];
+        exp.split_seeds = vec![42, 43];
+        exp.model_seeds = vec![1, 2];
+        exp.init_depths = vec![3];
+        if exp.method == MethodKind::Slim {
+            exp.slim_variants = vec![SlimVersion::PlusSig2];
+            exp.max_depths = vec![Some(9)];
+        } else if exp.method == MethodKind::Gp {
+            exp.max_depths = vec![Some(5)];
+        }
+    }
+
+    let report = run_campaign(&cfg).expect("multi-seed campaign completes");
+    assert_eq!(report.completed, 24);
+
+    let analysis: CampaignAnalysis =
+        serde_json::from_slice(&fs::read(out_dir.join("analysis.json")).unwrap()).unwrap();
+    assert_eq!(analysis.groups.len(), 3);
+    // Raw pairwise concatenates 2 datasets * 2 splits * 2 model_seeds = 8 pairs.
+    for p in &analysis.pairwise {
+        assert_eq!(p.n_pairs, 8);
+    }
+    // Split-aggregated pairwise eliminates model_seed pseudoreplication: 2 datasets * 2 splits = 4 pairs.
+    assert_eq!(analysis.split_aggregated_pairwise.len(), 3);
+    for p in &analysis.split_aggregated_pairwise {
+        assert_eq!(p.n_pairs, 4);
+    }
+
+    // Friedman omnibus test over the 4 complete (dataset, split_seed) blocks x 3 methods.
+    let fr = analysis
+        .friedman
+        .as_ref()
+        .expect("friedman analysis populated");
+    assert_eq!(fr.result.n_blocks, 4);
+    assert_eq!(fr.result.n_methods, 3);
+    assert_eq!(fr.groups.len(), 3);
+    assert_eq!(fr.method_ranks.len(), 3);
+    let rank_sum: f64 = fr.result.avg_ranks.iter().sum();
+    assert!((rank_sum - 6.0).abs() < 1e-12);
+    for mr in &fr.method_ranks {
+        assert_eq!(mr.wins + mr.ties + mr.losses, 4);
+    }
+
+    // Per-dataset summaries isolate the heterogeneous target scales (~1 vs ~1000).
+    assert_eq!(analysis.per_dataset.len(), 2);
+    let ds_large = analysis
+        .per_dataset
+        .iter()
+        .find(|d| d.dataset == "ds_large")
+        .unwrap();
+    let ds_small = analysis
+        .per_dataset
+        .iter()
+        .find(|d| d.dataset == "ds_small")
+        .unwrap();
+    assert!(ds_large.groups[0].summary.median > ds_small.groups[0].summary.median * 100.0);
+
+    // Secondary metrics also carry split_aggregated_pairwise, friedman, and per_dataset.
+    assert!(!analysis.secondary_metrics.is_empty());
+    for sec in &analysis.secondary_metrics {
+        assert_eq!(sec.split_aggregated_pairwise.len(), 3);
+        assert!(sec.friedman.is_some());
+        assert_eq!(sec.per_dataset.len(), 2);
+    }
+
+    // analysis.csv remains strictly 12-column backwards compatible.
+    let csv = fs::read_to_string(out_dir.join("analysis.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 4);
+    for line in &lines {
+        assert_eq!(
+            line.split(',').count(),
+            12,
+            "expected 12 CSV columns: {line}"
+        );
+    }
+
+    // CLI `analyze` prints Friedman and split-aggregated pairwise sections.
+    let bin = worker_bin();
+    let cli = Command::new(&bin)
+        .args(["analyze", out_dir.to_str().unwrap()])
+        .output()
+        .expect("run slim_campaign analyze");
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    assert!(stdout.contains("split_aggregated_pairwise"));
+    assert!(stdout.contains("friedman:"));
 }

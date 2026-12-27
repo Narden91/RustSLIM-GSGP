@@ -1676,7 +1676,10 @@ fn v040_scale_targets_campaign_overrides_and_diagnostic_warnings() {
         } => assert!(!clamp_semantics),
         _ => panic!("expected gsgp"),
     }
-    assert_eq!(gsgp_run.config.early_stopping.validation_fraction, Some(0.2));
+    assert_eq!(
+        gsgp_run.config.early_stopping.validation_fraction,
+        Some(0.2)
+    );
     assert_eq!(gsgp_run.config.early_stopping.patience, Some(15));
 
     // Reject negative gp_parsimony_coefficient and early_stopping_override with reconstruct=false.
@@ -1733,4 +1736,134 @@ fn v040_scale_targets_campaign_overrides_and_diagnostic_warnings() {
         .diagnostic_warnings()
         .iter()
         .any(|w| w.contains("bike_sharing_day")));
+}
+
+#[test]
+fn v05_additive_fields_preserve_v040_hashes_and_propagate_to_configs() {
+    use slim_gsgp::{SlimStepStrategy, ThresholdStrategy};
+
+    // 1. Legacy v0.4.0 JSON without v0.5 fields deserializes to v0.4.0 defaults and exact same hash.
+    let base_reg = SingleRunConfig::regression_template("housing", "data", "out");
+    let expected_hash = base_reg.execution_params_hash().unwrap();
+
+    let legacy_reg_json = r#"{
+        "schema_version": 1,
+        "task": "regression",
+        "dataset": "housing",
+        "data_dir": "data",
+        "output_dir": "out",
+        "objective": "rmse",
+        "algorithm": {
+            "type": "slim",
+            "version": "SLIM+SIG2",
+            "max_depth": 15,
+            "p_inflate": 0.2,
+            "ms_lower": 0.0,
+            "ms_upper": 1.0,
+            "copy_parent": true,
+            "reconstruct": true
+        }
+    }"#;
+    let decoded_reg: SingleRunConfig = serde_json::from_str(legacy_reg_json).unwrap();
+    assert_eq!(
+        decoded_reg.preprocessing.threshold_strategy,
+        ThresholdStrategy::FixedZeroFive
+    );
+    assert_eq!(decoded_reg.grow_terminal_prob, None);
+    assert!(!decoded_reg.gp_covariant_parsimony);
+    assert_eq!(decoded_reg.slim_step_strategy, SlimStepStrategy::Uniform);
+    assert!(!decoded_reg.slim_informed_deflate);
+    assert_eq!(decoded_reg.erc_range, None);
+    assert_eq!(decoded_reg.execution_params_hash().unwrap(), expected_hash);
+
+    // 2. Enabling any new option changes execution_params_hash and propagates to engine configs.
+    let mut seen_hashes = HashSet::new();
+    seen_hashes.insert(expected_hash);
+
+    let mut slim_mod = base_reg.clone();
+    slim_mod.grow_terminal_prob = Some(0.5);
+    assert!(seen_hashes.insert(slim_mod.execution_params_hash().unwrap()));
+
+    slim_mod.slim_step_strategy = SlimStepStrategy::FittedWithReplacement;
+    assert!(seen_hashes.insert(slim_mod.execution_params_hash().unwrap()));
+
+    slim_mod.slim_informed_deflate = true;
+    assert!(seen_hashes.insert(slim_mod.execution_params_hash().unwrap()));
+
+    slim_mod.erc_range = Some((-2.5, 2.5));
+    assert!(seen_hashes.insert(slim_mod.execution_params_hash().unwrap()));
+
+    let slim_engine = slim_mod.to_slim_config().unwrap();
+    assert_eq!(slim_engine.grow_terminal_prob, Some(0.5));
+    assert_eq!(
+        slim_engine.step_strategy,
+        SlimStepStrategy::FittedWithReplacement
+    );
+    assert!(slim_engine.informed_deflate);
+    assert_eq!(slim_engine.erc_range, Some((-2.5, 2.5)));
+
+    // GP propagation & hash sensitivity.
+    let mut gp_cfg = SingleRunConfig::regression_template("housing", "data", "out");
+    gp_cfg.algorithm = AlgorithmConfig::Gp {
+        p_xo: 0.8,
+        max_depth: 10,
+        parsimony_coefficient: 0.0,
+        lexicographic_parsimony: false,
+    };
+    let gp_base_hash = gp_cfg.execution_params_hash().unwrap();
+    gp_cfg.gp_covariant_parsimony = true;
+    gp_cfg.grow_terminal_prob = Some(0.5);
+    gp_cfg.erc_range = Some((-1.0, 1.0));
+    assert_ne!(gp_cfg.execution_params_hash().unwrap(), gp_base_hash);
+    let gp_engine = gp_cfg.to_gp_config().unwrap();
+    assert!(gp_engine.covariant_parsimony);
+    assert_eq!(gp_engine.grow_terminal_prob, Some(0.5));
+    assert_eq!(gp_engine.erc_range, Some((-1.0, 1.0)));
+
+    // GSGP propagation & hash sensitivity.
+    let mut gsgp_cfg = SingleRunConfig::regression_template("housing", "data", "out");
+    gsgp_cfg.algorithm = AlgorithmConfig::Gsgp {
+        p_xo: 0.0,
+        ms_lower: 0.0,
+        ms_upper: 1.0,
+        mutator: GsgpMutatorKind::StandardTwoTrees,
+        reconstruct: true,
+        clamp_semantics: true,
+    };
+    let gsgp_base_hash = gsgp_cfg.execution_params_hash().unwrap();
+    gsgp_cfg.grow_terminal_prob = Some(0.5);
+    gsgp_cfg.erc_range = Some((-3.0, 3.0));
+    assert_ne!(gsgp_cfg.execution_params_hash().unwrap(), gsgp_base_hash);
+    let gsgp_engine = gsgp_cfg.to_gsgp_config().unwrap();
+    assert_eq!(gsgp_engine.grow_terminal_prob, Some(0.5));
+    assert_eq!(gsgp_engine.erc_range, Some((-3.0, 3.0)));
+
+    // Classification LogLoss / BalancedLogLoss + Youden hash sensitivity.
+    let mut cls_cfg = SingleRunConfig::classification_template("hill", "data", "out");
+    let cls_base_hash = cls_cfg.execution_params_hash().unwrap();
+    cls_cfg.objective = ObjectiveKind::BalancedLogLoss;
+    assert_ne!(cls_cfg.execution_params_hash().unwrap(), cls_base_hash);
+    let bll_hash = cls_cfg.execution_params_hash().unwrap();
+    cls_cfg.preprocessing.threshold_strategy = ThresholdStrategy::Youden;
+    assert_ne!(cls_cfg.execution_params_hash().unwrap(), bll_hash);
+
+    // 3. Diagnostic warning when erc_range is set with prob_const == 0.0; disappears when prob_const > 0.
+    gp_cfg.prob_const = 0.0;
+    assert!(gp_cfg
+        .diagnostic_warnings()
+        .iter()
+        .any(|w| w.contains("erc_range") && w.contains("prob_const == 0.0")));
+    gp_cfg.prob_const = 0.2;
+    assert!(!gp_cfg
+        .diagnostic_warnings()
+        .iter()
+        .any(|w| w.contains("erc_range")));
+
+    // 4. Youden threshold_strategy is rejected on regression tasks.
+    let mut bad_reg = SingleRunConfig::regression_template("housing", "data", "out");
+    bad_reg.preprocessing.threshold_strategy = ThresholdStrategy::Youden;
+    assert!(matches!(
+        bad_reg.validate(),
+        Err(SlimError::InvalidConfig(_))
+    ));
 }

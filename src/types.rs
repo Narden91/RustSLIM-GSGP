@@ -558,6 +558,18 @@ pub enum FitnessMetric {
         /// Strictly positive finite logistic scaling parameter (`sigma > 0.0`).
         sigma: f64,
     },
+    /// Binary cross-entropy (log-loss) for binary classification:
+    /// `mean(softplus((1 - 2 * y) * sigma * P(x)))` where `softplus(u) = ln(1 + exp(u))`.
+    LogLoss {
+        /// Strictly positive finite logistic scaling parameter (`sigma > 0.0`).
+        sigma: f64,
+    },
+    /// Class-balanced binary cross-entropy (log-loss) for binary classification:
+    /// `0.5 * (BCE_1 + BCE_0)` where `BCE_c` is mean log-loss over instances of class `c in {0, 1}`.
+    BalancedLogLoss {
+        /// Strictly positive finite logistic scaling parameter (`sigma > 0.0`).
+        sigma: f64,
+    },
     /// User-supplied custom fitness closure with a human-readable identifier.
     Custom {
         /// Metric name recorded in experiment settings logs.
@@ -597,6 +609,26 @@ impl FitnessMetric {
         Ok(Self::BalancedSigmoidRmse { sigma })
     }
 
+    /// Constructs a binary cross-entropy (log-loss) metric after validating that `sigma` is finite and `> 0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidConfig`] if `sigma` is non-finite or `<= 0.0`.
+    pub fn log_loss(sigma: f64) -> Result<Self> {
+        validate_sigmoid_sigma("log_loss", sigma)?;
+        Ok(Self::LogLoss { sigma })
+    }
+
+    /// Constructs a class-balanced binary cross-entropy (log-loss) metric after validating that `sigma` is finite and `> 0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlimError::InvalidConfig`] if `sigma` is non-finite or `<= 0.0`.
+    pub fn balanced_log_loss(sigma: f64) -> Result<Self> {
+        validate_sigmoid_sigma("balanced_log_loss", sigma)?;
+        Ok(Self::BalancedLogLoss { sigma })
+    }
+
     /// Wraps a custom `(y_true, y_pred) -> f64` closure as a [`FitnessMetric`].
     #[must_use]
     pub fn custom<F>(name: impl Into<String>, func: F) -> Self
@@ -609,11 +641,14 @@ impl FitnessMetric {
         }
     }
 
-    /// Returns the logistic scaling parameter `sigma` for sigmoid RMSE metrics, or `None` otherwise.
+    /// Returns the logistic scaling parameter `sigma` for binary classification metrics, or `None` otherwise.
     #[must_use]
     pub const fn sigma(&self) -> Option<f64> {
         match self {
-            Self::SigmoidRmse { sigma } | Self::BalancedSigmoidRmse { sigma } => Some(*sigma),
+            Self::SigmoidRmse { sigma }
+            | Self::BalancedSigmoidRmse { sigma }
+            | Self::LogLoss { sigma }
+            | Self::BalancedLogLoss { sigma } => Some(*sigma),
             Self::Builtin(_) | Self::Custom { .. } => None,
         }
     }
@@ -623,7 +658,10 @@ impl FitnessMetric {
     pub const fn is_binary_classification(&self) -> bool {
         matches!(
             self,
-            Self::SigmoidRmse { .. } | Self::BalancedSigmoidRmse { .. }
+            Self::SigmoidRmse { .. }
+                | Self::BalancedSigmoidRmse { .. }
+                | Self::LogLoss { .. }
+                | Self::BalancedLogLoss { .. }
         )
     }
 
@@ -634,6 +672,8 @@ impl FitnessMetric {
             Self::Builtin(k) => k.name(),
             Self::SigmoidRmse { .. } => "sigmoid_rmse",
             Self::BalancedSigmoidRmse { .. } => "balanced_sigmoid_rmse",
+            Self::LogLoss { .. } => "log_loss",
+            Self::BalancedLogLoss { .. } => "balanced_log_loss",
             Self::Custom { name, .. } => name.as_str(),
         }
     }
@@ -643,7 +683,10 @@ impl FitnessMetric {
     pub const fn default_minimization(&self) -> Option<bool> {
         match self {
             Self::Builtin(k) => Some(k.default_minimization()),
-            Self::SigmoidRmse { .. } | Self::BalancedSigmoidRmse { .. } => Some(true),
+            Self::SigmoidRmse { .. }
+            | Self::BalancedSigmoidRmse { .. }
+            | Self::LogLoss { .. }
+            | Self::BalancedLogLoss { .. } => Some(true),
             Self::Custom { .. } => None,
         }
     }
@@ -673,6 +716,12 @@ impl fmt::Debug for FitnessMetric {
                     f,
                     "FitnessMetric::BalancedSigmoidRmse {{ sigma: {sigma:?} }}"
                 )
+            }
+            Self::LogLoss { sigma } => {
+                write!(f, "FitnessMetric::LogLoss {{ sigma: {sigma:?} }}")
+            }
+            Self::BalancedLogLoss { sigma } => {
+                write!(f, "FitnessMetric::BalancedLogLoss {{ sigma: {sigma:?} }}")
             }
             Self::Custom { name, .. } => write!(f, "FitnessMetric::Custom({name:?})"),
         }
@@ -1149,6 +1198,46 @@ mod tests {
                 ),
                 "balanced_sigmoid_rmse should reject sigma={bad_sigma:?}"
             );
+            assert!(
+                matches!(
+                    FitnessMetric::log_loss(bad_sigma),
+                    Err(SlimError::InvalidConfig(_))
+                ),
+                "log_loss should reject sigma={bad_sigma:?}"
+            );
+            assert!(
+                matches!(
+                    FitnessMetric::balanced_log_loss(bad_sigma),
+                    Err(SlimError::InvalidConfig(_))
+                ),
+                "balanced_log_loss should reject sigma={bad_sigma:?}"
+            );
         }
+
+        const CONST_LL_SIGMA: Option<f64> = FitnessMetric::LogLoss { sigma: 0.75 }.sigma();
+        const CONST_BLL_BIN: bool =
+            FitnessMetric::BalancedLogLoss { sigma: 1.0 }.is_binary_classification();
+        const {
+            assert!(CONST_BLL_BIN);
+        }
+        assert_eq!(CONST_LL_SIGMA, Some(0.75));
+
+        let ll = FitnessMetric::log_loss(0.5).unwrap();
+        assert_eq!(ll.sigma(), Some(0.5));
+        assert_eq!(ll.name(), "log_loss");
+        assert_eq!(ll.to_string(), "log_loss");
+        assert_eq!(ll.default_minimization(), Some(true));
+        assert!(ll.is_binary_classification());
+        assert!(format!("{ll:?}").contains("LogLoss"));
+        assert!(format!("{ll:?}").contains("0.5"));
+
+        let bll = FitnessMetric::balanced_log_loss(1.25).unwrap();
+        assert_eq!(bll.sigma(), Some(1.25));
+        assert_eq!(bll.name(), "balanced_log_loss");
+        assert_eq!(bll.to_string(), "balanced_log_loss");
+        assert_eq!(bll.default_minimization(), Some(true));
+        assert!(bll.is_binary_classification());
+        assert!(format!("{bll:?}").contains("BalancedLogLoss"));
+        assert!(format!("{bll:?}").contains("1.25"));
     }
 }

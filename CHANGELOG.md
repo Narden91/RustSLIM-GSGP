@@ -6,10 +6,50 @@ All notable changes to `slim_gsgp` (`RustSLIM-GSGP`) are documented in this file
 
 | Version | Date | Focus | Highlights |
 | --- | --- | --- | --- |
-| **0.4.0** | 2026-12-26 | Empirical campaign hardening, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, hardened sweep configs/templates, and `results*` ignore rules. |
+| **0.5.0** | 2026-12-27 | Algorithmic search upgrades, cross-entropy objectives, and multi-dataset rank tests | Dimension-invariant `Grow` sampling (`TreeGrowOptions::grow_terminal_prob`), continuous ERCs (`erc_range`), `LogLoss` / `BalancedLogLoss` fitness objectives, leakage-free max-margin Youden thresholding (`ThresholdStrategy::Youden`), pure-Rust `friedman_test` + `split_aggregated_pairwise` + `per_dataset` campaign analysis, additive SLIM bounded least-squares step fitting + block replacement (`SlimStepStrategy`) + `informed_deflate`, GP covariant parsimony (`covariant_parsimony`) and Gaussian constant mutation (`p_const_mutate`), and trimmed integration test suite. |
+| **0.4.0** | 2026-12-26 | Empirical campaign fixes, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, updated sweep configs/templates, and `results*` ignore rules. |
 | **0.3.0** | 2026-12-26 | Scientific rigor, calibration, and built-in statistics | Pure-Rust `stats` module + `slim_campaign analyze`, `log_loss` / `brier_score` + Youden threshold selection, leakage-free validation early stopping, GP parsimony and explainability, clamped GSGP DAG semantics, overflow-safe MSE. |
 | **0.2.0** | 2026-12-20 – 2026-12-26 | Reproducible campaigns, telemetry, and study tooling | Numbered run folders, `per_gen.csv` history, `OutputProfile` presets, `*_with_stats` / `*_with_observer_and_stats` telemetry and memory estimators, confusion matrices in `result.json`, verified campaign resume, and reproduction scripts. |
 | **0.1.0** | 2026-12-16 – 2026-12-19 | Core pure-Rust solvers and experiment infrastructure | Standard GP, Standard GSGP, all six SLIM-GSGP variants, thread-count-invariant determinism, SIMD kernels, binary classification with SMOTE and scaling, SLIM explainability with LOO ablation, Search Trajectory Networks, and initial `slim_campaign` runner. |
+
+---
+
+## [0.5.0] - 2026-12-27
+
+Zero new runtime Cargo dependencies added (retains `rand`, `rand_chacha`, `rayon`, `serde`, and `serde_json`). Default configurations keep v0.4.0 behavior, `execution_params_hash`, and the 12-column `analysis.csv` schema unchanged.
+
+### Added
+
+- **Dimension-invariant `Grow` tree sampling and continuous ERCs (`slim_gsgp::tree`, `TreeGrowOptions`)**
+  - Added `TreeGrowOptions { grow_terminal_prob, erc_range }` and `*_with_options` tree builders so high-dimensional datasets (such as `ld50` and `ppb` at `D = 626`, where old symbol-proportion `Grow` collapsed to 3-node stumps) keep balanced tree depths.
+  - Added continuous Ephemeral Random Constants (`erc_range: Option<(f64, f64)>`) across GP, GSGP, SLIM, and campaign configs, including support for empty `tree_constants` when `erc_range` is set.
+- **Cross-entropy evolutionary objectives and leakage-free Youden thresholding (`slim_gsgp::fitness`, `slim_gsgp::classification`, `slim_gsgp::run_config`)**
+  - Added `FitnessMetric::{LogLoss, BalancedLogLoss}`, crate-root `log_loss` and `balanced_log_loss`, `ObjectiveKind::{LogLoss, BalancedLogLoss}`, and 4-lane tiled/full parity using overflow-safe `softplus_stable`.
+  - Added `ThresholdStrategy::{FixedZeroFive, Youden}` on `PreprocessingConfig`, fitting the probability cutoff strictly on validation or un-SMOTEd training rows (`0..n_train`), storing `RunResult::decision_threshold`, and validating predictions via `validate_full_run_metrics_at_threshold`.
+- **Multi-dataset omnibus rank tests and split-aggregated pairing (`slim_gsgp::stats`, `slim_gsgp::campaign`, `slim_campaign`)**
+  - Added pure-Rust `friedman_test` and `FriedmanResult` (centered ANOVA sums of squares for tie-corrected $\chi^2_F$, exact Iman-Davenport $F_{ID}$, incomplete gamma $Q(a, x)$, and Demšar (2006) + Bonferroni Nemenyi $\text{CD}_{0.05}$).
+  - Added `split_aggregated_pairwise` (per-split median pairing to prevent multi-seed pseudoreplication), `friedman` (`FriedmanAnalysis` and `MethodRankSummary`), and `per_dataset` (`DatasetMetricAnalysis`) to `CampaignAnalysis` and `MetricAnalysis`, plus CLI `analyze` output.
+- **Additive SLIM step-size fitting, block replacement, and informed deflation (`slim_gsgp::slim`)**
+  - Added opt-in `SlimStepStrategy::{Uniform, Fitted, FittedWithReplacement}` and `SlimConfig::informed_deflate` (validated for additive SLIM + RMSE/MSE minimization).
+  - Fitted modes solve bounded least-squares steps $a^* = \operatorname{clip}_{[l,u]}(r^\top h / h^\top h)$ with overflow/underflow scaling, redirect gen-1 `size == 1` deflates to inflate, and replace non-base blocks in place (`with_replaced_block` with exact left-fold `train_agg` and `deflates_since_refold = 0`), preserving bit-exact `n_jobs = 1` vs. `N` determinism via sequential RNG pre-draws.
+- **GP covariant parsimony and Gaussian constant mutation (`slim_gsgp::gp`)**
+  - Added Poli & McPhee (2008) scale-free `covariant_parsimony` with overflow-safe selection rescaling, plus Box-Muller Gaussian constant perturbation (`p_const_mutate`, `const_mutate_sigma`) with zero RNG draws when `p_const_mutate == 0.0`.
+  - Propagated `grow_terminal_prob`, `erc_range`, `gp_covariant_parsimony`, `slim_step_strategy`, and `slim_informed_deflate` through `EvolutionaryDefaults`, `SingleRunConfig`, and `CanonicalExecutionParams` (omitting v0.4.0 defaults so v0.4.0 hashes stay bit-exact).
+
+### Fixed
+
+- **Maximum-margin Youden thresholding**: Updated `optimal_threshold_youden` to pick interior plateau midpoints (and `0.5` on trivial constant-prediction plateaus), fixing degenerate `0.0` thresholds on saturated separable scores and restoring label/sign-flip anti-symmetry.
+- **Numerical safety across stats, losses, SLIM, GP, and scaling**:
+  - Eliminated tie-subtraction cancellation, `chi2_stat > B*(k-1)` rounding overshoot, false `+Inf` `iman_davenport_f`, and `gamma_q(NaN) -> 0.0` in `src/stats.rs`.
+  - Added binary `{0, 1}` target checks and overflow-safe mean fallbacks to `log_loss`, `balanced_log_loss`, `TiledFitnessAcc`, and `log_loss_scores`; fixed `std_dev` underflow on tiny scales (`1e-200`) used by `StandardScaler` and `TargetScaler`.
+  - Fixed `validate_run_metrics` to verify `raw_scores.len() == n_test` and confusion positive counts against `saved_predictions`; flagged non-finite Youden validation scores as `INVALID_METRICS`.
+  - Rejected cross-algorithm config combinations in `SingleRunConfig::validate` while scoping shared defaults by method during campaign expansion.
+- **Test suite cleanup and doc reconciliation**: Removed 8 superseded historical test files (`test_audit_regressions`, `test_challenger_probes`, `test_engine_upgrades`, `test_parity`, `test_budgets_and_memory`, `test_validate_inputs`, `test_utils`, `test_tree_sampling`), consolidated stability and fuzz proofs into `tests/test_hardening_proofs.rs`, and fixed broken doc links in `README.md`, `docs/rust.md`, and `docs/reproduction.md`.
+
+### Breaking Changes and Migration
+
+- **Additive enum variants and config/report fields**: Added `FitnessMetric::{LogLoss, BalancedLogLoss}`, `ObjectiveKind::{LogLoss, BalancedLogLoss}`, `PreprocessingConfig::threshold_strategy`, `RunResult::decision_threshold`, `MetricAnalysis` / `CampaignAnalysis` fields (`split_aggregated_pairwise`, `friedman`, `per_dataset`), and opt-in `GpConfig` / `GsgpConfig` / `SlimConfig` / `SingleRunConfig` / `EvolutionaryDefaults` fields (all JSON-deserialized with `#[serde(default)]`). Rust callers using exhaustive struct literals should use `..Default::default()` or templates.
+- **Stricter `SingleRunConfig::validate`**: Setting `gp_covariant_parsimony: true` on non-GP configs or `slim_step_strategy != Uniform` / `slim_informed_deflate: true` on non-SLIM configs now returns `SlimError::InvalidConfig`.
 
 ---
 
@@ -21,9 +61,9 @@ Zero new runtime Cargo dependencies added. Test suite passes 363 tests across li
 
 - **Zero-leakage regression target standardization (`slim_gsgp::TargetScaler`, `preprocessing.scale_targets`)**
   - Fits training-only target mean and population standard deviation (`ddof = 0`, falling back to `std = 1.0` for constant targets) strictly on `y_subtrain` (or `y_train` without validation split) and inverse-transforms predictions back to original target units for `result.json`, `results.csv`, `per_gen.csv`, `predictions.csv`, and `validate_reloaded_model` bit-exact reload checks.
-  - Persists `target_scaler` in `RunResult` (`#[serde(default)]` preserves v0.2/v0.3 JSON deserialization), hashes `scale_targets` into `execution_params_hash`, and rejects `scale_targets: true` on `binary_classification` and `mae_int`.
+  - Saves `target_scaler` in `RunResult` (`#[serde(default)]` preserves v0.2/v0.3 JSON deserialization), hashes `scale_targets` into `execution_params_hash`, and rejects `scale_targets: true` on `binary_classification` and `mae_int`.
 - **Campaign-level GP parsimony, GSGP clamping, and per-experiment early-stopping overrides (`slim_gsgp::run_config`)**
-  - Added `EvolutionaryDefaults::{gp_parsimony_coefficient, gp_lexicographic_parsimony, gsgp_clamp_semantics}` and `ExperimentGridSpec::early_stopping_override` (all `#[serde(default)]` for legacy JSON compatibility), replacing previously hardcoded campaign-expansion values.
+  - Added `EvolutionaryDefaults::{gp_parsimony_coefficient, gp_lexicographic_parsimony, gsgp_clamp_semantics}` and `ExperimentGridSpec::early_stopping_override` (all `#[serde(default)]` for v0.2/v0.3 JSON compatibility), replacing previously hardcoded campaign-expansion values.
 - **Configuration diagnostic warnings (`diagnostic_warnings`, `slim_campaign inspect-config`)**
   - Non-blocking warnings for multiplicative `SLIM*` variants in binary classification with `ms_upper <= 1.0` (where `1 + ms * delta > 0` cannot flip raw score signs across `0`), tight shallow SLIM depth ceilings (`max_depth <= init_depth + 4`), and the bundled `bike_sharing_day` leakage columns (`casual + registered = cnt`).
 - **Multi-metric campaign analysis (`slim_campaign analyze --metric`, `MetricAnalysis`, `secondary_metrics`)**
@@ -33,7 +73,7 @@ Zero new runtime Cargo dependencies added. Test suite passes 363 tests across li
 ### Fixed
 
 - **Numeric column-index CSV header detection (`bioavailability.txt`, `ld50.txt`, `ppb.txt`)**: Fixed `detect_csv_has_header` / `load_dataset` so purely integer column-index header rows (such as `0,1,2,...,625,627`) are detected as headers rather than parsed as data row 0 — eliminating fake `130,000`-sigma test outliers and bringing file-loaded datasets into bit-exact parity with all 16 embedded `BenchmarkDataset`s.
-- **Hardened sweep presets and templates**:
+- **Updated sweep presets and templates**:
   - Updated `configs/regression_sweep.json` with `scale_features: true`, `scale_targets: true`, `default_p_inflate: 0.5`, `default_slim_max_depth: 25`, `gp_lexicographic_parsimony: true`, and validation early stopping (`validation_fraction: 0.15, patience: 40`).
   - Updated `configs/classification_sweep.json` and `CampaignConfig::classification_sweep_template` to use additive SLIM variants (`SLIM+SIG2`, `SLIM+SIG1`), deeper SLIM depth cap (`default_slim_max_depth: 25`), and validation early stopping (`validation_fraction: 0.2, patience: 40`).
 - **Versioned results ignore patterns**: Updated `.gitignore` and `Cargo.toml` `exclude` to ignore `results/`, `results_*/`, `results-*/`, `results.*/`, and `results[0-9]*/` output directories.

@@ -1503,3 +1503,159 @@ fn validate_run_metrics_supports_early_stopped_runs_including_gen0() {
     );
     assert!(!reg_trunc.valid);
 }
+
+#[test]
+fn log_loss_and_balanced_log_loss_fitness_calibration_invariance_and_optimization() {
+    use slim_gsgp::classification::{
+        predict_binary_from_scores_at_threshold, validate_full_run_metrics_at_threshold,
+    };
+    use slim_gsgp::fitness::evaluate_fitness;
+    use slim_gsgp::gp::{gp, GpConfig};
+    use slim_gsgp::gsgp::{gsgp, GsgpConfig};
+    use slim_gsgp::FitnessMetric;
+
+    // 1. Validation rejects non-positive / non-finite sigma.
+    for bad_sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            FitnessMetric::log_loss(bad_sigma),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            FitnessMetric::balanced_log_loss(bad_sigma),
+            Err(SlimError::InvalidConfig(_))
+        ));
+    }
+
+    let ll = FitnessMetric::log_loss(2.0).unwrap();
+    let bll = FitnessMetric::balanced_log_loss(2.0).unwrap();
+    assert!(ll.is_binary_classification());
+    assert!(bll.is_binary_classification());
+    assert_eq!(ll.sigma(), Some(2.0));
+    assert_eq!(bll.sigma(), Some(2.0));
+
+    // 2. Exact agreement with log_loss_scores and class-replication invariance of BalancedLogLoss.
+    let y = [0.0, 0.0, 1.0, 1.0];
+    let scores = [-2.0, 0.25, -0.5, 3.0];
+    let ll_val = evaluate_fitness(&ll, &y, &scores);
+    let ll_ref = log_loss_scores(&y, &scores, 2.0).unwrap();
+    assert!((ll_val - ll_ref).abs() < 1e-14);
+
+    let y_imb = [0.0, 0.0, 0.0, 0.0, 1.0];
+    let s_imb = [-1.5, -0.5, 0.5, 1.0, 2.0];
+    let b_once = evaluate_fitness(&bll, &y_imb, &s_imb);
+    let mut y_rep = Vec::new();
+    let mut s_rep = Vec::new();
+    for (&yi, &si) in y_imb.iter().zip(s_imb.iter()) {
+        let reps = if yi == 0.0 { 1 } else { 4 };
+        for _ in 0..reps {
+            y_rep.push(yi);
+            s_rep.push(si);
+        }
+    }
+    let b_rep = evaluate_fitness(&bll, &y_rep, &s_rep);
+    assert!(
+        (b_once - b_rep).abs() < 1e-14,
+        "BalancedLogLoss must be invariant to minority replication: {b_once} vs {b_rep}"
+    );
+
+    // 3. Extreme-magnitude stability (no NaN on ±1e6 / ±1e300).
+    let ext_scores = [-1e300, 1e6, -1e6, 1e300];
+    let ll_ext = evaluate_fitness(&ll, &y, &ext_scores);
+    let bll_ext = evaluate_fitness(&bll, &y, &ext_scores);
+    assert!(ll_ext.is_finite() && ll_ext >= 0.0);
+    assert!(bll_ext.is_finite() && bll_ext >= 0.0);
+
+    // Single-class target returns NaN for BalancedLogLoss (matching BalancedSigmoidRmse).
+    assert!(evaluate_fitness(&bll, &[0.0, 0.0, 0.0], &[0.1, -0.2, 0.3]).is_nan());
+
+    // 4. Evolution via GP, GSGP, and SLIM under LogLoss / BalancedLogLoss + Youden validator.
+    let x = Matrix::from_rows(&[
+        vec![-3.0, 0.1],
+        vec![-2.0, -0.2],
+        vec![-1.0, 0.3],
+        vec![-0.5, -0.1],
+        vec![1.5, 0.2],
+        vec![2.0, -0.1],
+        vec![2.5, 0.4],
+        vec![3.0, -0.3],
+    ])
+    .unwrap();
+    let y_cls = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+
+    let gp_elite = gp(
+        &x,
+        &y_cls,
+        None,
+        None,
+        &GpConfig {
+            pop_size: 20,
+            n_iter: 6,
+            init_depth: 3,
+            fitness_function: ll.clone(),
+            seed: 17,
+            ..GpConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(gp_elite.fitness.unwrap().is_finite());
+
+    let gsgp_elite = gsgp(
+        &x,
+        &y_cls,
+        None,
+        None,
+        &GsgpConfig {
+            pop_size: 16,
+            n_iter: 5,
+            init_depth: 3,
+            reconstruct: true,
+            fitness_function: bll.clone(),
+            seed: 17,
+            ..GsgpConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(gsgp_elite.fitness.unwrap().is_finite());
+
+    let slim_elite = slim(
+        &x,
+        &y_cls,
+        None,
+        None,
+        &SlimConfig {
+            slim_version: SlimVersion::PlusSig2,
+            pop_size: 16,
+            n_iter: 5,
+            init_depth: 3,
+            max_depth: Some(9),
+            fitness_function: bll,
+            seed: 17,
+            ..SlimConfig::default()
+        },
+    )
+    .unwrap();
+    let slim_scores = slim_elite.predict(&x).unwrap();
+    let thr = optimal_threshold_youden(&y_cls, &slim_scores, 2.0).unwrap();
+    let preds = predict_binary_from_scores_at_threshold(&slim_scores, 2.0, thr).unwrap();
+    let (bm, _) =
+        evaluate_binary_classification_at_threshold(&y_cls, &slim_scores, 2.0, thr).unwrap();
+    let report = validate_full_run_metrics_at_threshold(
+        &RunValidationInput {
+            metrics: &bm,
+            raw_scores: &slim_scores,
+            saved_predictions: &preds,
+            n_test: y_cls.len(),
+            reloaded_predictions: Some(&preds),
+            last_generation: Some(5),
+            expected_generations: Some(5),
+            early_stopped: false,
+        },
+        Some(&bm),
+        Some(&slim_scores),
+        Some(true),
+        Some(6),
+        2.0,
+        thr,
+    );
+    assert!(report.valid, "{:?}", report.failures);
+}

@@ -1190,3 +1190,111 @@ fn test_slim_early_stopping_gen0_validation_patience_and_reconstruct_guards() {
     assert_eq!(stats.best_generation, default_cfg.n_iter);
     assert!(stats.best_validation_fitness.is_none());
 }
+
+#[test]
+fn slim_step_strategy_fitted_replacement_informed_deflate_and_erc_invariants() {
+    use slim_gsgp::SlimStepStrategy;
+
+    let (x_train, y_train, x_test, y_test) = synthetic_regression_data();
+
+    // 1. Uniform + defaults matches baseline SlimConfig::default() bit-for-bit.
+    let base = fast_config();
+    let explicit_uniform = SlimConfig {
+        step_strategy: SlimStepStrategy::Uniform,
+        informed_deflate: false,
+        grow_terminal_prob: None,
+        erc_range: None,
+        ..base.clone()
+    };
+    let e_base = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &base).unwrap();
+    let e_uni = slim(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &explicit_uniform,
+    )
+    .unwrap();
+    assert_eq!(e_base.blocks, e_uni.blocks);
+    assert_eq!(
+        e_base.fitness.unwrap().to_bits(),
+        e_uni.fitness.unwrap().to_bits()
+    );
+    assert_eq!(
+        e_base.test_fitness.unwrap().to_bits(),
+        e_uni.test_fitness.unwrap().to_bits()
+    );
+
+    // 2. Fitted and FittedWithReplacement with informed_deflate, grow_terminal_prob, and erc_range
+    //    exercise gen-1 size-1 redirection and shallow max_depth block replacement deterministically.
+    for strategy in [
+        SlimStepStrategy::Fitted,
+        SlimStepStrategy::FittedWithReplacement,
+    ] {
+        let cfg_1t = SlimConfig {
+            slim_version: SlimVersion::PlusSig2,
+            pop_size: 16,
+            n_iter: 8,
+            init_depth: 3,
+            max_depth: Some(5),
+            allow_shallow_max_depth: true,
+            p_inflate: 0.25,
+            ms_lower: 0.0,
+            ms_upper: 2.0,
+            prob_const: 0.3,
+            step_strategy: strategy,
+            informed_deflate: true,
+            grow_terminal_prob: Some(0.5),
+            erc_range: Some((-2.0, 2.0)),
+            reconstruct: true,
+            seed: 42,
+            n_jobs: 1,
+            ..SlimConfig::default()
+        };
+        let cfg_4t = SlimConfig {
+            n_jobs: 4,
+            ..cfg_1t.clone()
+        };
+        let e1 = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_1t).unwrap();
+        let e4 = slim(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_4t).unwrap();
+
+        assert_eq!(e1.blocks, e4.blocks);
+        assert_eq!(e1.fitness.unwrap().to_bits(), e4.fitness.unwrap().to_bits());
+        assert_eq!(
+            e1.test_fitness.unwrap().to_bits(),
+            e4.test_fitness.unwrap().to_bits()
+        );
+        assert!(e1.depth <= 5, "depth {} exceeded max_depth 5", e1.depth);
+
+        let preds_1 = e1.predict(&x_test).unwrap();
+        let preds_4 = e4.predict(&x_test).unwrap();
+        assert_eq!(
+            preds_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            preds_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(preds_1.iter().all(|v| v.is_finite()));
+        assert!((rmse(&y_test, &preds_1) - e1.test_fitness.unwrap()).abs() < 1e-12);
+    }
+
+    // 3. Fitted strategies reject multiplicative variants and unsupported objectives.
+    let bad_mul = SlimConfig {
+        slim_version: SlimVersion::MulSig2,
+        step_strategy: SlimStepStrategy::Fitted,
+        ..fast_config()
+    };
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad_mul),
+        Err(SlimError::InvalidConfig(_))
+    ));
+
+    let bad_obj = SlimConfig {
+        slim_version: SlimVersion::PlusSig2,
+        fitness_function: FitnessMetric::Builtin(FitnessKind::Mae),
+        step_strategy: SlimStepStrategy::FittedWithReplacement,
+        ..fast_config()
+    };
+    assert!(matches!(
+        slim(&x_train, &y_train, None, None, &bad_obj),
+        Err(SlimError::InvalidConfig(_))
+    ));
+}

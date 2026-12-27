@@ -43,7 +43,7 @@ For standalone runs, open `index.csv` in the method or variant folder. It lists 
 
 | File | Contents |
 | --- | --- |
-| `result.json` | Train and test metrics (including binary `log_loss` and `brier_score`), optional `target_scaler`, early-stopping metadata (`early_stopped`, `stop_reason`, `best_generation`, `validation_fitness`), model size, timings, environment, seeds, `dataset_sha256`, and hashes |
+| `result.json` | Train and test metrics (including binary `log_loss` and `brier_score`), optional `target_scaler`, optional `decision_threshold`, early-stopping metadata (`early_stopped`, `stop_reason`, `best_generation`, `validation_fitness`), model size, timings, environment, seeds, `dataset_sha256`, and hashes |
 | `split.json` | Train and test row indices, split seed, sample count and SHA-256 split hash |
 | `predictions.csv` | Test rows with sample IDs, targets and predictions |
 | `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation |
@@ -60,7 +60,7 @@ Open `result.json` and read `metrics.train.confusion` for the training set or `m
 | 0 | `tn` (true negatives) | `fp` (false positives) |
 | 1 | `fn_` (false negatives) | `tp` (true positives) |
 
-The positive class is 1. A raw score above zero predicts 1. A score of zero predicts 0. `metrics.train` and `metrics.test` also include proper scoring rules (`log_loss` and `brier_score`) evaluated at the configured `sigma`. Check `minority_encoding` for the original label mapping when you enable minority encoding. The training counts cover the original training rows before oversampling.
+The positive class is 1. Under the default `fixed_zero_five` strategy, a raw score above zero predicts 1 and a score of zero predicts 0. Under `preprocessing.threshold_strategy: "youden"`, `sigmoid(sigma * score) > decision_threshold` predicts 1, where `decision_threshold` is fit on validation or un-SMOTEd training rows and saved in `result.json`. `metrics.train` and `metrics.test` also include proper scoring rules (`log_loss` and `brier_score`) evaluated at the configured `sigma`. Check `minority_encoding` for the original label mapping when you enable minority encoding. The training counts cover the original training rows before oversampling.
 
 ## Generation history
 
@@ -112,7 +112,7 @@ Each [sweep](sweeps.md) saves its settings in `campaign_config.json` and run mem
 
 Running `slim_campaign analyze <campaign_dir> [--metric <name>]` (or calling `summarize_campaign` / `summarize_campaign_metric` in Rust) writes two statistical files:
 
-- `analysis.json` (`CampaignAnalysis`): per-group `SampleSummary` distributions (`n`, `min`, `median`, `max`, `mean`, `std_sample`, `iqr`, `ci95_low`, `ci95_high`), pairwise comparisons on the selected primary metric (`test_rmse` for regression, `test_balanced_accuracy` for binary classification by default), and `secondary_metrics` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification).
+- `analysis.json` (`CampaignAnalysis`): per-group `SampleSummary` distributions (`n`, `min`, `median`, `max`, `mean`, `std_sample`, `iqr`, `ci95_low`, `ci95_high`), pairwise comparisons on the selected primary metric (`test_rmse` for regression, `test_balanced_accuracy` for binary classification by default), `split_aggregated_pairwise` (per-split median pairing when multiple model seeds share splits), `friedman` (tie-corrected Friedman $\chi^2_F$, Iman-Davenport $F_{ID}$, Nemenyi CD, and per-method average ranks / wins / ties / losses), `per_dataset` group summaries, and `secondary_metrics` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification).
 - `analysis.csv`: 12 columns (`group_a`, `group_b`, `metric`, `higher_is_better`, `n_pairs`, `n_nonzero`, `w_stat`, `p_value`, `p_adjusted`, `rank_biserial`, `median_diff`, `significant_05`) for the selected primary metric.
 
 When pooling regression sweeps across datasets with different target scales, use `--metric test_r2` (or inspect `secondary_metrics` in `analysis.json`), paired Wilcoxon metrics (`p_adjusted`, `rank_biserial`), and medians/IQRs rather than raw pooled `test_rmse` means. In binary classification, inspect `train_saturation_share`, `test_log_loss`, and `test_brier_score` alongside `test_balanced_accuracy` to catch overconfident small-dataset models. See [campaign-insights.md](campaign-insights.md) for empirical `v0.3.0` vs. `v0.4.0` benchmarks.

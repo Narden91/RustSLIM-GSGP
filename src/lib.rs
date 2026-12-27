@@ -66,20 +66,22 @@
 //! # Ok::<(), slim_gsgp::SlimError>(())
 //! ```
 //!
-//! # Statistical Analysis, Calibration, and GP Explainability
+//! # Statistical Analysis, Calibration, and v0.5.0 Improvements
 //!
-//! Version `0.3.0` adds zero-dependency descriptive and paired inferential statistics ([`stats`]),
-//! proper binary scoring rules and Youden thresholding ([`log_loss_scores`], [`brier_score_scores`],
-//! [`optimal_threshold_youden`]), leakage-free validation early stopping ([`EarlyStoppingConfig`]),
-//! and full GP tree explainability ([`explain_gp`], [`explain_gp_on_data`]). Version `0.4.0` adds
-//! zero-leakage regression target standardization ([`TargetScaler`]), campaign-level GP parsimony
-//! and per-experiment early-stopping overrides, multi-metric `analyze` (`--metric` and secondary
-//! scale-invariant / calibration metrics), and `inspect-config` diagnostic warnings.
+//! `slim_gsgp` includes zero-dependency descriptive and inferential statistics ([`stats`]:
+//! [`summarize_sample`], [`wilcoxon_signed_rank`], [`holm_bonferroni`], and the tie-corrected
+//! Friedman / Iman-Davenport test [`friedman_test`]), binary cross-entropy and Brier objectives
+//! ([`log_loss`], [`balanced_log_loss`], [`log_loss_scores`], [`brier_score_scores`]),
+//! maximum-margin Youden thresholding ([`optimal_threshold_youden`], [`ThresholdStrategy::Youden`]),
+//! leakage-free target scaling ([`TargetScaler`]) and validation early stopping
+//! ([`EarlyStoppingConfig`]), dimension-invariant Grow sampling and continuous ERCs
+//! ([`TreeGrowOptions`]), fitted SLIM step sizing and block replacement ([`SlimStepStrategy`]),
+//! and GP covariant parsimony with Gaussian constant mutation.
 //!
 //! ```rust
 //! use slim_gsgp::{
-//!     brier_score_scores, log_loss_scores, optimal_threshold_youden, summarize_sample,
-//!     wilcoxon_signed_rank,
+//!     brier_score_scores, friedman_test, log_loss_scores, optimal_threshold_youden,
+//!     summarize_sample, wilcoxon_signed_rank,
 //! };
 //!
 //! let summary = summarize_sample(&[1.2, 1.5, 1.3, 1.6])?;
@@ -88,6 +90,10 @@
 //!
 //! let w = wilcoxon_signed_rank(&[1.0, 2.0, 3.0, 4.0], &[1.5, 2.5, 3.5, 4.5])?;
 //! assert_eq!(w.n_nonzero, 4);
+//!
+//! let fr = friedman_test(&[vec![1.0, 2.0, 3.0], vec![1.1, 2.1, 2.9]], false)?;
+//! assert_eq!(fr.n_blocks, 2);
+//! assert_eq!(fr.n_methods, 3);
 //!
 //! let y = [0.0, 0.0, 1.0, 1.0];
 //! let scores = [-2.0, -0.5, 0.8, 2.5];
@@ -162,7 +168,8 @@ pub use campaign::{
     execute_single_run, run_campaign, run_campaign_filtered, run_from_config_file,
     run_from_config_str, summarize_campaign, summarize_campaign_metric, summarize_campaign_to_dir,
     summarize_campaign_to_dir_with_metric, CampaignAnalysis, CampaignReport, ConfigRunOutput,
-    MetricAnalysis, RunResult, CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
+    DatasetMetricAnalysis, FriedmanAnalysis, MethodRankSummary, MetricAnalysis, RunResult,
+    CAMPAIGN_ANALYSIS_SCHEMA_VERSION,
 };
 pub use classification::{
     brier_score_scores, evaluate_binary_classification_at_threshold, log_loss_scores,
@@ -179,8 +186,8 @@ pub use explain::{
     GpFeatureUsage, SimplifyMode, SlimExplanation,
 };
 pub use fitness::{
-    balanced_sigmoid_rmse, evaluate_fitness, mae, mae_int, mse, r2_score, rmse, sigmoid_rmse,
-    signed_errors,
+    balanced_log_loss, balanced_sigmoid_rmse, evaluate_fitness, log_loss, mae, mae_int, mse,
+    r2_score, rmse, sigmoid_rmse, signed_errors,
 };
 pub use gp::{
     gp, gp_with_observer, gp_with_observer_and_stats, gp_with_stats,
@@ -195,22 +202,22 @@ pub use gsgp::{
 pub use run_config::{
     AlgorithmConfig, CampaignConfig, ConfigDocument, ExecutionConfig, ExecutionMode,
     ImbalanceTreatment, MethodKind, ObjectiveKind, OutputConfig, OutputProfile,
-    PreprocessingConfig, RunFilter, SingleRunConfig, SplitStrategy, TaskKind,
+    PreprocessingConfig, RunFilter, SingleRunConfig, SplitStrategy, TaskKind, ThresholdStrategy,
 };
 pub use slim::{
     slim, slim_with_observer, slim_with_observer_and_stats, slim_with_stats,
     slim_with_validation_and_observer_and_stats, SlimBlock, SlimConfig, SlimGenerationSnapshot,
-    SlimIndividual, SlimPopulation,
+    SlimIndividual, SlimPopulation, SlimStepStrategy,
 };
 pub use stats::{
-    holm_bonferroni, summarize_sample, wilcoxon_signed_rank, GroupMetricSummary,
-    PairwiseComparison, SampleSummary, WilcoxonResult,
+    friedman_test, holm_bonferroni, summarize_sample, wilcoxon_signed_rank, FriedmanResult,
+    GroupMetricSummary, PairwiseComparison, SampleSummary, WilcoxonResult,
 };
 pub use stn::{
     slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder, StnGraph, StnMetrics,
     TransitionKind,
 };
-pub use tree::{ExprNode, TreeSpec};
+pub use tree::{ExprNode, TreeGrowOptions, TreeSpec};
 pub use types::{
     default_constants, CustomFitnessFn, Dataset, FitnessKind, FitnessMetric, FunctionOp,
     InitializerKind, LogLevel, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX,

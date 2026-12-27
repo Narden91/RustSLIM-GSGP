@@ -1,6 +1,6 @@
-use super::init::{create_grow_random_tree, random_leaf};
+use super::init::{create_grow_random_tree_with_options, random_leaf, random_leaf_with_options};
 use super::node::RECURSIVE_DEPTH_LIMIT;
-use super::{ExprNode, TreeSpec};
+use super::{ExprNode, TreeGrowOptions, TreeSpec};
 use crate::types::FunctionOp;
 use rand::Rng;
 
@@ -51,11 +51,38 @@ pub fn mutate_tree_subtree<R: Rng>(
     spec: &TreeSpec<'_>,
     rng: &mut R,
 ) -> ExprNode {
+    mutate_tree_subtree_with_options(
+        tree,
+        max_subtree_depth,
+        spec,
+        TreeGrowOptions::default(),
+        rng,
+    )
+}
+
+/// Subtree mutation replacing one random non-root subtree with a grow tree configured by `opts`.
+///
+/// If `tree` is a leaf, it is returned unchanged.
+///
+/// # Panics
+///
+/// Panics if `opts` is invalid, or if `tree` is compound and `spec.n_features == 0` with empty
+/// `spec.constants` and `opts.erc_range.is_none()`.
+#[must_use]
+pub fn mutate_tree_subtree_with_options<R: Rng>(
+    tree: &ExprNode,
+    max_subtree_depth: usize,
+    spec: &TreeSpec<'_>,
+    opts: TreeGrowOptions,
+    rng: &mut R,
+) -> ExprNode {
+    opts.assert_valid();
     if !tree.is_compound() {
         return tree.clone();
     }
     let idx = rng.gen_range(1..tree.node_count());
-    let new_subtree = create_grow_random_tree(max_subtree_depth, spec, true, rng);
+    let new_subtree =
+        create_grow_random_tree_with_options(max_subtree_depth, spec, true, opts, rng);
     tree.replace_subtree_at(idx, new_subtree)
 }
 
@@ -392,6 +419,7 @@ pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
 
 /// Depth-bounded subtree mutation returning `(result, extra_retries)` where `extra_retries`
 /// equals `attempts - 1` (`0` when `max_retries == 0` or the first attempt satisfies `max_depth`).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn mutate_tree_subtree_bounded_counted<R: Rng>(
     parent: &ExprNode,
@@ -402,7 +430,39 @@ pub(crate) fn mutate_tree_subtree_bounded_counted<R: Rng>(
     max_retries: usize,
     rng: &mut R,
 ) -> (Option<TreeWithDepth>, usize) {
+    mutate_tree_subtree_bounded_counted_with_options(
+        parent,
+        parent_nodes,
+        init_depth,
+        max_depth,
+        spec,
+        TreeGrowOptions::default(),
+        max_retries,
+        rng,
+    )
+}
+
+/// Depth-bounded subtree mutation with [`TreeGrowOptions`], returning `(result, extra_retries)`
+/// where `extra_retries` equals `attempts - 1` (`0` when `max_retries == 0` or the first attempt
+/// satisfies `max_depth`).
+///
+/// # Panics
+///
+/// Panics if `opts` is invalid.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
+pub(crate) fn mutate_tree_subtree_bounded_counted_with_options<R: Rng>(
+    parent: &ExprNode,
+    parent_nodes: usize,
+    init_depth: usize,
+    max_depth: usize,
+    spec: &TreeSpec<'_>,
+    opts: TreeGrowOptions,
+    max_retries: usize,
+    rng: &mut R,
+) -> (Option<TreeWithDepth>, usize) {
     debug_assert_eq!(parent_nodes, parent.node_count());
+    opts.assert_valid();
 
     if max_retries == 0 {
         return (None, 0);
@@ -426,10 +486,10 @@ pub(crate) fn mutate_tree_subtree_bounded_counted<R: Rng>(
             continue;
         }
         let replacement = if rem == 1 {
-            random_leaf(spec, rng)
+            random_leaf_with_options(spec, opts, rng)
         } else {
             let max_depth_arg = init_depth.min(rem);
-            create_grow_random_tree(max_depth_arg, spec, true, rng)
+            create_grow_random_tree_with_options(max_depth_arg, spec, true, opts, rng)
         };
         let repl_depth = replacement.depth();
         let cand_depth = depth_if_replaced(parent, target_idx, repl_depth);
@@ -590,7 +650,7 @@ fn mutate_op<R: Rng>(current: FunctionOp, spec: &TreeSpec<'_>, rng: &mut R) -> F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::init::create_full_random_tree;
+    use crate::tree::init::{create_full_random_tree, create_grow_random_tree};
     use crate::tree::test_helpers::{bin, default_spec};
     use crate::types::default_constants;
     use rand::SeedableRng;
@@ -1089,5 +1149,123 @@ mod tests {
             mutate_tree_subtree_bounded_counted(&p1, n1, 2, 2, &spec, 64, &mut mut_rng);
         assert!(exhausted_mut.is_none());
         assert_eq!(mut_retries, 63);
+    }
+
+    #[test]
+    fn subtree_mutation_with_options_preserves_legacy_supports_balanced_grow_and_erc() {
+        let funcs = FunctionOp::default_set();
+        let consts = default_constants();
+        let spec = default_spec(&funcs, &consts, 0.3);
+        let base = bin(
+            FunctionOp::Add,
+            bin(
+                FunctionOp::Multiply,
+                ExprNode::Terminal(0),
+                ExprNode::Terminal(1),
+            ),
+            ExprNode::Terminal(2),
+        );
+
+        // Default options are bit-exact with legacy subtree and bounded-counted subtree mutation.
+        for seed in [7u64, 42, 999] {
+            let mut r1 = ChaCha8Rng::seed_from_u64(seed);
+            let mut r2 = ChaCha8Rng::seed_from_u64(seed);
+            assert_eq!(
+                mutate_tree_subtree(&base, 5, &spec, &mut r1),
+                mutate_tree_subtree_with_options(
+                    &base,
+                    5,
+                    &spec,
+                    TreeGrowOptions::default(),
+                    &mut r2,
+                )
+            );
+            assert_eq!(
+                mutate_tree_subtree_bounded_counted(
+                    &base,
+                    base.node_count(),
+                    4,
+                    6,
+                    &spec,
+                    16,
+                    &mut r1,
+                ),
+                mutate_tree_subtree_bounded_counted_with_options(
+                    &base,
+                    base.node_count(),
+                    4,
+                    6,
+                    &spec,
+                    TreeGrowOptions::default(),
+                    16,
+                    &mut r2,
+                )
+            );
+        }
+
+        // High-D balanced subtree mutation (D = 626) reaches deeper trees rather than 3-node stumps.
+        let spec_d626 = TreeSpec {
+            functions: &funcs,
+            n_features: 626,
+            constants: &consts,
+            prob_const: 0.2,
+        };
+        let bal_opts = TreeGrowOptions {
+            grow_terminal_prob: Some(0.5),
+            erc_range: Some((-1.5, 1.5)),
+        };
+        let mut bal_rng = ChaCha8Rng::seed_from_u64(55);
+        let mut max_mut_depth = 0usize;
+        for _ in 0..80 {
+            let mutated =
+                mutate_tree_subtree_with_options(&base, 5, &spec_d626, bal_opts, &mut bal_rng);
+            max_mut_depth = max_mut_depth.max(mutated.depth());
+        }
+        assert!(
+            max_mut_depth >= 5,
+            "expected balanced subtree mutation at D=626 to build deeper subtrees, got max depth {max_mut_depth}"
+        );
+
+        // Bounded mutation at max_depth == 2 (rem == 1 leaf replacement) samples ERCs cleanly even with empty constants.
+        let depth2 = bin(
+            FunctionOp::Add,
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+        );
+        let empty_consts: [f64; 0] = [];
+        let erc_only_spec = TreeSpec {
+            functions: &funcs,
+            n_features: 2,
+            constants: &empty_consts,
+            prob_const: 1.0,
+        };
+        let erc_opts = TreeGrowOptions {
+            grow_terminal_prob: Some(0.5),
+            erc_range: Some((0.25, 0.75)),
+        };
+        let mut saw_erc_leaf = false;
+        for _ in 0..30 {
+            let (res, _) = mutate_tree_subtree_bounded_counted_with_options(
+                &depth2,
+                depth2.node_count(),
+                3,
+                2,
+                &erc_only_spec,
+                erc_opts,
+                4,
+                &mut bal_rng,
+            );
+            let (cand, d) = res.expect("depth-2 bounded ERC mutation should succeed");
+            assert!(d <= 2);
+            if let ExprNode::Binary { left, right, .. } = &cand {
+                for child in [left.as_ref(), right.as_ref()] {
+                    if let ExprNode::Constant(c) = child {
+                        assert!((0.25..=0.75).contains(c));
+                        saw_erc_leaf = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_erc_leaf);
     }
 }

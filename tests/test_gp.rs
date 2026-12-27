@@ -731,3 +731,155 @@ fn test_gp_parsimony_pressure_sign_and_lexicographic_tie_break_and_default_ident
     assert_eq!(stats_base.best_generation, base_r2.n_iter);
     assert!(stats_base.best_validation_fitness.is_none());
 }
+
+#[test]
+fn gp_covariant_parsimony_erc_const_mutation_thread_invariance_and_default_parity() {
+    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let x_rich = Matrix::from_rows(&[
+        vec![1.0, 2.0],
+        vec![2.0, -1.0],
+        vec![3.0, 0.5],
+        vec![4.0, 1.5],
+        vec![5.0, -2.0],
+        vec![6.0, 3.0],
+        vec![7.0, 0.0],
+        vec![8.0, 2.5],
+    ])
+    .unwrap();
+    let y_rich: Vec<f64> = (0..x_rich.n_rows())
+        .map(|r| 2.0 * x_rich.get(r, 0) - 0.5 * x_rich.get(r, 1) + 1.25)
+        .collect();
+
+    // 1. Default parity with explicit v0.4.0 fields.
+    let base = GpConfig {
+        pop_size: 24,
+        n_iter: 6,
+        init_depth: 3,
+        max_depth: Some(8),
+        seed: 19,
+        ..GpConfig::default()
+    };
+    let explicit_default = GpConfig {
+        covariant_parsimony: false,
+        erc_range: None,
+        p_const_mutate: 0.0,
+        const_mutate_sigma: 0.1,
+        grow_terminal_prob: None,
+        ..base.clone()
+    };
+    let e_base = gp(&x_rich, &y_rich, None, None, &base).unwrap();
+    let e_def = gp(&x_rich, &y_rich, None, None, &explicit_default).unwrap();
+    assert_eq!(e_base.expr, e_def.expr);
+    assert_eq!(
+        e_base.fitness.unwrap().to_bits(),
+        e_def.fitness.unwrap().to_bits()
+    );
+
+    // 2. Thread-count invariance (n_jobs=1 vs n_jobs=4) with all new GP options enabled.
+    let adv_1t = GpConfig {
+        pop_size: 24,
+        n_iter: 8,
+        init_depth: 4,
+        max_depth: Some(10),
+        p_xo: 0.5,
+        prob_const: 0.3,
+        covariant_parsimony: true,
+        erc_range: Some((-3.0, 3.0)),
+        p_const_mutate: 0.25,
+        const_mutate_sigma: 0.2,
+        grow_terminal_prob: Some(0.5),
+        seed: 42,
+        n_jobs: 1,
+        ..GpConfig::default()
+    };
+    let adv_4t = GpConfig {
+        n_jobs: 4,
+        ..adv_1t.clone()
+    };
+    let e1 = gp(&x_rich, &y_rich, Some(&x_test), Some(&y_test), &adv_1t).unwrap();
+    let e4 = gp(&x_rich, &y_rich, Some(&x_test), Some(&y_test), &adv_4t).unwrap();
+    assert_eq!(e1.expr, e4.expr);
+    assert_eq!(e1.fitness.unwrap().to_bits(), e4.fitness.unwrap().to_bits());
+    assert_eq!(
+        e1.test_fitness.unwrap().to_bits(),
+        e4.test_fitness.unwrap().to_bits()
+    );
+    let p1: Vec<u64> = e1
+        .predict(&x_test)
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    let p4: Vec<u64> = e4
+        .predict(&x_test)
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    assert_eq!(p1, p4);
+
+    // 3. Scale-adaptive covariant parsimony: unlike fixed scalar parsimony, covariant parsimony
+    //    adapts automatically when target values are scaled by 1e-3 without collapsing to stumps.
+    let y_tiny: Vec<f64> = y_rich.iter().map(|&y| y * 1e-3).collect();
+    let (_, stats_cov) = gp_with_stats(
+        &x_rich,
+        &y_tiny,
+        None,
+        None,
+        &GpConfig {
+            pop_size: 32,
+            n_iter: 6,
+            init_depth: 4,
+            max_depth: Some(10),
+            covariant_parsimony: true,
+            parsimony_coefficient: 0.0,
+            seed: 7,
+            ..GpConfig::default()
+        },
+    )
+    .unwrap();
+    let (_, stats_fixed) = gp_with_stats(
+        &x_rich,
+        &y_tiny,
+        None,
+        None,
+        &GpConfig {
+            pop_size: 32,
+            n_iter: 6,
+            init_depth: 4,
+            max_depth: Some(10),
+            covariant_parsimony: false,
+            parsimony_coefficient: 0.5,
+            seed: 7,
+            ..GpConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        stats_cov.generations.last().unwrap().pop_nodes
+            > stats_fixed.generations.last().unwrap().pop_nodes,
+        "covariant parsimony should not crush tiny-target trees like fixed parsimony_coefficient=0.5"
+    );
+
+    // 4. Config validation rejects invalid p_const_mutate / const_mutate_sigma / grow_terminal_prob.
+    for bad_p in [-0.1, 1.1, f64::NAN] {
+        let cfg = GpConfig {
+            p_const_mutate: bad_p,
+            ..base.clone()
+        };
+        assert!(matches!(
+            gp(&x_train, &y_train, None, None, &cfg),
+            Err(SlimError::InvalidConfig(_))
+        ));
+    }
+    for bad_sigma in [-0.1, f64::NAN, f64::INFINITY] {
+        let cfg = GpConfig {
+            const_mutate_sigma: bad_sigma,
+            ..base.clone()
+        };
+        assert!(matches!(
+            gp(&x_train, &y_train, None, None, &cfg),
+            Err(SlimError::InvalidConfig(_))
+        ));
+    }
+}

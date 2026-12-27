@@ -904,3 +904,98 @@ fn test_gsgp_early_stopping_gen0_validation_patience_and_reconstruct_guard() {
         "gsgp best_val_elite matches last snapshot predictions",
     );
 }
+
+#[test]
+fn gsgp_grow_terminal_prob_and_erc_range_thread_invariance_and_default_parity() {
+    let (x_train, y_train, x_test, y_test) = synthetic_data();
+
+    // 1. Default parity with explicit None options.
+    let base = GsgpConfig {
+        pop_size: 16,
+        n_iter: 5,
+        init_depth: 3,
+        reconstruct: true,
+        seed: 23,
+        ..GsgpConfig::default()
+    };
+    let explicit_default = GsgpConfig {
+        grow_terminal_prob: None,
+        erc_range: None,
+        ..base.clone()
+    };
+    let e_base = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &base).unwrap();
+    let e_def = gsgp(
+        &x_train,
+        &y_train,
+        Some(&x_test),
+        Some(&y_test),
+        &explicit_default,
+    )
+    .unwrap();
+    assert_eq!(
+        e_base.fitness.unwrap().to_bits(),
+        e_def.fitness.unwrap().to_bits()
+    );
+    assert_eq!(
+        e_base.predict(&x_test).unwrap(),
+        e_def.predict(&x_test).unwrap()
+    );
+
+    // 2. Thread-count invariance (n_jobs=1 vs n_jobs=4) with grow_terminal_prob + erc_range.
+    let opt_1t = GsgpConfig {
+        pop_size: 16,
+        n_iter: 6,
+        init_depth: 4,
+        p_xo: 0.3,
+        prob_const: 0.3,
+        grow_terminal_prob: Some(0.5),
+        erc_range: Some((-2.5, 2.5)),
+        reconstruct: true,
+        seed: 77,
+        n_jobs: 1,
+        ..GsgpConfig::default()
+    };
+    let opt_4t = GsgpConfig {
+        n_jobs: 4,
+        ..opt_1t.clone()
+    };
+    let e1 = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &opt_1t).unwrap();
+    let e4 = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &opt_4t).unwrap();
+    assert_eq!(e1.fitness.unwrap().to_bits(), e4.fitness.unwrap().to_bits());
+    assert_eq!(
+        e1.test_fitness.unwrap().to_bits(),
+        e4.test_fitness.unwrap().to_bits()
+    );
+    let p1: Vec<u64> = e1
+        .predict(&x_test)
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    let p4: Vec<u64> = e4
+        .predict(&x_test)
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    assert_eq!(p1, p4);
+    assert!(e1.predict(&x_test).unwrap().iter().all(|v| v.is_finite()));
+
+    // 3. Invalid options rejected.
+    let bad_grow = GsgpConfig {
+        grow_terminal_prob: Some(1.0),
+        ..base.clone()
+    };
+    assert!(matches!(
+        gsgp(&x_train, &y_train, None, None, &bad_grow),
+        Err(SlimError::InvalidConfig(_))
+    ));
+    let bad_erc = GsgpConfig {
+        erc_range: Some((3.0, -3.0)),
+        ..base
+    };
+    assert!(matches!(
+        gsgp(&x_train, &y_train, None, None, &bad_erc),
+        Err(SlimError::InvalidConfig(_))
+    ));
+}

@@ -105,6 +105,13 @@ impl BalancedAcc {
         let mse1 = reduce4(self.acc1, self.tail1) / (n1 as f64);
         (0.5 * (mse1 + mse0)).sqrt()
     }
+
+    #[inline]
+    fn finalize_mean(self, n0: usize, n1: usize) -> f64 {
+        let loss0 = reduce4(self.acc0, self.tail0) / (n0 as f64);
+        let loss1 = reduce4(self.acc1, self.tail1) / (n1 as f64);
+        0.5 * loss1 + 0.5 * loss0
+    }
 }
 
 #[inline]
@@ -187,6 +194,143 @@ fn balanced_sigmoid_rmse_with_counts(
     let mut acc = BalancedAcc::default();
     acc_balanced_sigmoid_sq_diff::<false>(&mut acc, sigma, y_true, y_pred);
     acc.finalize(n0, n1)
+}
+
+/// Numerically stable `softplus(u) = ln(1 + exp(u))` without overflow or `0.0 * Inf` `NaN`.
+#[inline]
+pub(crate) fn softplus_stable(u: f64) -> f64 {
+    u.max(0.0) + (-u.abs()).exp().ln_1p()
+}
+
+#[inline]
+fn acc_log_loss<const CLAMP: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    // Targets are pre-validated to exact 0.0 or 1.0. Branch on class to avoid `0.0 * Inf`
+    // and ensure sign symmetry with `acc_balanced_log_loss`.
+    let t_chunks = y_true.chunks_exact(4);
+    let p_chunks = y_pred.chunks_exact(4);
+    let t_rem = t_chunks.remainder();
+    let p_rem = p_chunks.remainder();
+    for (tc, pc) in t_chunks.zip(p_chunks) {
+        let sz0 = sigma * maybe_clamp::<CLAMP>(pc[0]);
+        let sz1 = sigma * maybe_clamp::<CLAMP>(pc[1]);
+        let sz2 = sigma * maybe_clamp::<CLAMP>(pc[2]);
+        let sz3 = sigma * maybe_clamp::<CLAMP>(pc[3]);
+        acc[0] += softplus_stable(if tc[0] == 1.0 { -sz0 } else { sz0 });
+        acc[1] += softplus_stable(if tc[1] == 1.0 { -sz1 } else { sz1 });
+        acc[2] += softplus_stable(if tc[2] == 1.0 { -sz2 } else { sz2 });
+        acc[3] += softplus_stable(if tc[3] == 1.0 { -sz3 } else { sz3 });
+    }
+    for (&yt, &yp) in t_rem.iter().zip(p_rem.iter()) {
+        let sz = sigma * maybe_clamp::<CLAMP>(yp);
+        *tail += softplus_stable(if yt == 1.0 { -sz } else { sz });
+    }
+}
+
+#[inline]
+fn acc_balanced_log_loss<const CLAMP: bool>(
+    acc: &mut BalancedAcc,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    // Targets are pre-validated to exact 0.0 or 1.0. Branch on class rather than
+    // multiplying by `0.0` so `softplus(+Inf)` on one class never yields `0.0 * Inf = NaN`
+    // in the opposite class accumulator.
+    let t_chunks = y_true.chunks_exact(4);
+    let p_chunks = y_pred.chunks_exact(4);
+    let t_rem = t_chunks.remainder();
+    let p_rem = p_chunks.remainder();
+    for (tc, pc) in t_chunks.zip(p_chunks) {
+        let sz0 = sigma * maybe_clamp::<CLAMP>(pc[0]);
+        let sz1 = sigma * maybe_clamp::<CLAMP>(pc[1]);
+        let sz2 = sigma * maybe_clamp::<CLAMP>(pc[2]);
+        let sz3 = sigma * maybe_clamp::<CLAMP>(pc[3]);
+        if tc[0] == 1.0 {
+            acc.acc1[0] += softplus_stable(-sz0);
+        } else {
+            acc.acc0[0] += softplus_stable(sz0);
+        }
+        if tc[1] == 1.0 {
+            acc.acc1[1] += softplus_stable(-sz1);
+        } else {
+            acc.acc0[1] += softplus_stable(sz1);
+        }
+        if tc[2] == 1.0 {
+            acc.acc1[2] += softplus_stable(-sz2);
+        } else {
+            acc.acc0[2] += softplus_stable(sz2);
+        }
+        if tc[3] == 1.0 {
+            acc.acc1[3] += softplus_stable(-sz3);
+        } else {
+            acc.acc0[3] += softplus_stable(sz3);
+        }
+    }
+    for (&yt, &yp) in t_rem.iter().zip(p_rem.iter()) {
+        let sz = sigma * maybe_clamp::<CLAMP>(yp);
+        if yt == 1.0 {
+            acc.tail1 += softplus_stable(-sz);
+        } else {
+            acc.tail0 += softplus_stable(sz);
+        }
+    }
+}
+
+#[inline]
+fn log_loss_with_valid(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+    let mut acc = [0.0_f64; 4];
+    let mut tail = 0.0_f64;
+    acc_log_loss::<false>(&mut acc, &mut tail, sigma, y_true, y_pred);
+    let sum = reduce4(acc, tail);
+    let n = y_true.len() as f64;
+    if sum.is_finite() {
+        return sum / n;
+    }
+    // Overflow-safe fallback when individual terms are finite but their sum overflows f64::MAX.
+    let mut mean = 0.0_f64;
+    for (&yt, &yp) in y_true.iter().zip(y_pred.iter()) {
+        let sz = sigma * yp;
+        let term = softplus_stable(if yt == 1.0 { -sz } else { sz });
+        mean += term / n;
+    }
+    mean
+}
+
+#[inline]
+fn balanced_log_loss_with_counts(
+    y_true: &[f64],
+    y_pred: &[f64],
+    sigma: f64,
+    n0: usize,
+    n1: usize,
+) -> f64 {
+    let mut acc = BalancedAcc::default();
+    acc_balanced_log_loss::<false>(&mut acc, sigma, y_true, y_pred);
+    let sum0 = reduce4(acc.acc0, acc.tail0);
+    let sum1 = reduce4(acc.acc1, acc.tail1);
+    let n0_f = n0 as f64;
+    let n1_f = n1 as f64;
+    if sum0.is_finite() && sum1.is_finite() {
+        return 0.5 * (sum1 / n1_f) + 0.5 * (sum0 / n0_f);
+    }
+    // Overflow-safe fallback when class sums overflow while per-class means remain finite.
+    let mut mean0 = 0.0_f64;
+    let mut mean1 = 0.0_f64;
+    for (&yt, &yp) in y_true.iter().zip(y_pred.iter()) {
+        let sz = sigma * yp;
+        if yt == 1.0 {
+            mean1 += softplus_stable(-sz) / n1_f;
+        } else {
+            mean0 += softplus_stable(sz) / n0_f;
+        }
+    }
+    0.5 * mean1 + 0.5 * mean0
 }
 
 #[inline]
@@ -698,6 +842,50 @@ pub fn balanced_sigmoid_rmse(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 
     balanced_sigmoid_rmse_with_counts(y_true, y_pred, sigma, n0, n1)
 }
 
+/// Binary cross-entropy (log-loss): `mean(softplus((1 - 2 * y_true) * sigma * y_pred))`
+/// where `softplus(u) = max(u, 0.0) + ln(1 + exp(-|u|))`.
+///
+/// Returns `NaN` when slices are empty, `sigma` is non-finite or `<= 0.0`, or any label in
+/// `y_true` is not `0.0` or `1.0`.
+///
+/// # Panics
+///
+/// Panics if `y_true.len() != y_pred.len()`.
+#[must_use]
+pub fn log_loss(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+    assert_matching_len("log_loss", y_true, y_pred);
+    if y_true.is_empty() || !sigma.is_finite() || sigma <= 0.0 {
+        return f64::NAN;
+    }
+    let (_, _, valid_binary) = count_binary_classes(y_true);
+    if !valid_binary {
+        return f64::NAN;
+    }
+    log_loss_with_valid(y_true, y_pred, sigma)
+}
+
+/// Class-balanced binary cross-entropy (log-loss): `0.5 * (BCE_1 + BCE_0)` where `BCE_c`
+/// is mean log-loss over instances of binary class `c in {0, 1}`.
+///
+/// Returns `NaN` when slices are empty, `sigma` is non-finite or `<= 0.0`, either class
+/// has count `0`, or any label in `y_true` is not `0.0` or `1.0`.
+///
+/// # Panics
+///
+/// Panics if `y_true.len() != y_pred.len()`.
+#[must_use]
+pub fn balanced_log_loss(y_true: &[f64], y_pred: &[f64], sigma: f64) -> f64 {
+    assert_matching_len("balanced_log_loss", y_true, y_pred);
+    if y_true.is_empty() || !sigma.is_finite() || sigma <= 0.0 {
+        return f64::NAN;
+    }
+    let (n0, n1, valid_binary) = count_binary_classes(y_true);
+    if !valid_binary || n0 == 0 || n1 == 0 {
+        return f64::NAN;
+    }
+    balanced_log_loss_with_counts(y_true, y_pred, sigma, n0, n1)
+}
+
 /// Dispatches evaluation to a built-in metric or user-provided custom callback.
 ///
 /// # Panics
@@ -715,13 +903,15 @@ pub fn evaluate_fitness(metric: &FitnessMetric, y_true: &[f64], y_pred: &[f64]) 
         FitnessMetric::BalancedSigmoidRmse { sigma } => {
             balanced_sigmoid_rmse(y_true, y_pred, *sigma)
         }
+        FitnessMetric::LogLoss { sigma } => log_loss(y_true, y_pred, *sigma),
+        FitnessMetric::BalancedLogLoss { sigma } => balanced_log_loss(y_true, y_pred, *sigma),
         FitnessMetric::Custom { func, .. } => func(y_true, y_pred),
     }
 }
 
 /// Fitness metric with target-side invariants (e.g. `R2` `mean` and `ss_tot`, or
-/// `BalancedSigmoidRmse` class counts) precomputed once per target vector so repeated
-/// population evaluations avoid redundant scans of `y_true`.
+/// `BalancedSigmoidRmse` / `BalancedLogLoss` class counts) precomputed once per target vector so
+/// repeated population evaluations avoid redundant scans of `y_true`.
 #[derive(Clone, Copy)]
 pub(crate) enum PreparedMetric<'a> {
     Rmse,
@@ -737,6 +927,16 @@ pub(crate) enum PreparedMetric<'a> {
         sigma: f64,
     },
     BalancedSigmoidRmse {
+        sigma: f64,
+        n0: usize,
+        n1: usize,
+        valid_binary: bool,
+    },
+    LogLoss {
+        sigma: f64,
+        valid_binary: bool,
+    },
+    BalancedLogLoss {
         sigma: f64,
         n0: usize,
         n1: usize,
@@ -796,6 +996,22 @@ impl<'a> PreparedMetric<'a> {
                     valid_binary,
                 }
             }
+            FitnessMetric::LogLoss { sigma } => {
+                let (_, _, valid_binary) = count_binary_classes(y_true);
+                Self::LogLoss {
+                    sigma: *sigma,
+                    valid_binary,
+                }
+            }
+            FitnessMetric::BalancedLogLoss { sigma } => {
+                let (n0, n1, valid_binary) = count_binary_classes(y_true);
+                Self::BalancedLogLoss {
+                    sigma: *sigma,
+                    n0,
+                    n1,
+                    valid_binary,
+                }
+            }
             FitnessMetric::Custom { func, .. } => Self::Custom(func),
         }
     }
@@ -847,6 +1063,34 @@ impl<'a> PreparedMetric<'a> {
                 }
                 balanced_sigmoid_rmse_with_counts(y_true, y_pred, sigma, n0, n1)
             }
+            Self::LogLoss {
+                sigma,
+                valid_binary,
+            } => {
+                assert_matching_len("log_loss", y_true, y_pred);
+                if y_true.is_empty() || !sigma.is_finite() || sigma <= 0.0 || !valid_binary {
+                    return f64::NAN;
+                }
+                log_loss_with_valid(y_true, y_pred, sigma)
+            }
+            Self::BalancedLogLoss {
+                sigma,
+                n0,
+                n1,
+                valid_binary,
+            } => {
+                assert_matching_len("balanced_log_loss", y_true, y_pred);
+                if y_true.is_empty()
+                    || !sigma.is_finite()
+                    || sigma <= 0.0
+                    || !valid_binary
+                    || n0 == 0
+                    || n1 == 0
+                {
+                    return f64::NAN;
+                }
+                balanced_log_loss_with_counts(y_true, y_pred, sigma, n0, n1)
+            }
             Self::Custom(func) => func(y_true, y_pred),
         }
     }
@@ -892,6 +1136,19 @@ enum TiledAccState {
         tail: f64,
     },
     BalancedSigmoidRmse {
+        sigma: f64,
+        n0: usize,
+        n1: usize,
+        valid: bool,
+        acc: BalancedAcc,
+    },
+    LogLoss {
+        sigma: f64,
+        valid: bool,
+        acc: [f64; 4],
+        tail: f64,
+    },
+    BalancedLogLoss {
         sigma: f64,
         n0: usize,
         n1: usize,
@@ -967,6 +1224,27 @@ impl TiledFitnessAcc {
                 valid: valid_binary && n0 > 0 && n1 > 0 && sigma.is_finite() && sigma > 0.0,
                 acc: BalancedAcc::default(),
             },
+            PreparedMetric::LogLoss {
+                sigma,
+                valid_binary,
+            } => TiledAccState::LogLoss {
+                sigma,
+                valid: valid_binary && sigma.is_finite() && sigma > 0.0,
+                acc: [0.0; 4],
+                tail: 0.0,
+            },
+            PreparedMetric::BalancedLogLoss {
+                sigma,
+                n0,
+                n1,
+                valid_binary,
+            } => TiledAccState::BalancedLogLoss {
+                sigma,
+                n0,
+                n1,
+                valid: valid_binary && n0 > 0 && n1 > 0 && sigma.is_finite() && sigma > 0.0,
+                acc: BalancedAcc::default(),
+            },
             PreparedMetric::Custom(_) => TiledAccState::Unsupported,
         };
         Self { state }
@@ -1011,6 +1289,23 @@ impl TiledFitnessAcc {
             } => {
                 if *valid {
                     acc_balanced_sigmoid_sq_diff::<CLAMP>(acc, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::LogLoss {
+                sigma,
+                valid,
+                acc,
+                tail,
+            } => {
+                if *valid {
+                    acc_log_loss::<CLAMP>(acc, tail, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::BalancedLogLoss {
+                sigma, valid, acc, ..
+            } => {
+                if *valid {
+                    acc_balanced_log_loss::<CLAMP>(acc, *sigma, y_true, y_pred);
                 }
             }
             TiledAccState::Unsupported => {}
@@ -1097,6 +1392,33 @@ impl TiledFitnessAcc {
                     return Some(f64::NAN);
                 }
                 Some(acc.finalize(n0, n1))
+            }
+            TiledAccState::LogLoss {
+                valid, acc, tail, ..
+            } => {
+                if !valid {
+                    return Some(f64::NAN);
+                }
+                let sum = reduce4(acc, tail);
+                if sum.is_finite() || sum.is_nan() {
+                    Some(sum / (n as f64))
+                } else {
+                    None
+                }
+            }
+            TiledAccState::BalancedLogLoss {
+                n0, n1, valid, acc, ..
+            } => {
+                if !valid {
+                    return Some(f64::NAN);
+                }
+                let sum0 = reduce4(acc.acc0, acc.tail0);
+                let sum1 = reduce4(acc.acc1, acc.tail1);
+                if (sum0.is_finite() || sum0.is_nan()) && (sum1.is_finite() || sum1.is_nan()) {
+                    Some(acc.finalize_mean(n0, n1))
+                } else {
+                    None
+                }
             }
             TiledAccState::Unsupported => None,
         }
@@ -1763,6 +2085,232 @@ mod tests {
                 acc_fused.finish(y_small.len()).unwrap().to_bits(),
                 acc_pre.finish(y_small.len()).unwrap().to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn log_loss_and_balanced_log_loss_edge_cases_and_extreme_stability() {
+        assert!(log_loss(&[], &[], 1.0).is_nan());
+        assert!(balanced_log_loss(&[], &[], 1.0).is_nan());
+
+        let y = [0.0, 1.0, 0.0, 1.0];
+        let z = [-1.0, 1.0, -0.5, 0.5];
+        for bad_sigma in [0.0, -0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(log_loss(&y, &z, bad_sigma).is_nan());
+            assert!(balanced_log_loss(&y, &z, bad_sigma).is_nan());
+
+            let m_ord = FitnessMetric::LogLoss { sigma: bad_sigma };
+            let m_bal = FitnessMetric::BalancedLogLoss { sigma: bad_sigma };
+            for metric in [&m_ord, &m_bal] {
+                let prepared = PreparedMetric::prepare(metric, &y);
+                assert!(prepared.evaluate(&y, &z).is_nan());
+                let mut acc = TiledFitnessAcc::new(&prepared);
+                acc.push_tile(&y, &z);
+                assert!(acc.finish(y.len()).unwrap().is_nan());
+            }
+        }
+
+        // Single-class and non-binary targets return NaN for balanced_log_loss.
+        for single in [&[0.0, 0.0, 0.0, 0.0][..], &[1.0, 1.0, 1.0, 1.0][..]] {
+            assert!(balanced_log_loss(single, &z, 1.0).is_nan());
+            let m_bal = FitnessMetric::balanced_log_loss(1.0).unwrap();
+            let prep = PreparedMetric::prepare(&m_bal, single);
+            assert!(prep.evaluate(single, &z).is_nan());
+            let mut acc = TiledFitnessAcc::new(&prep);
+            acc.push_tile(single, &z);
+            assert!(acc.finish(single.len()).unwrap().is_nan());
+        }
+
+        for bad_y in [
+            [0.0, 0.5, 1.0, 0.0],
+            [0.0, -1.0, 1.0, 0.0],
+            [0.0, 2.0, 1.0, 0.0],
+            [0.0, f64::NAN, 1.0, 0.0],
+            [0.0, f64::INFINITY, 1.0, 0.0],
+        ] {
+            assert!(balanced_log_loss(&bad_y, &z, 1.0).is_nan());
+            let m_bal = FitnessMetric::balanced_log_loss(1.0).unwrap();
+            let prep = PreparedMetric::prepare(&m_bal, &bad_y);
+            assert!(prep.evaluate(&bad_y, &z).is_nan());
+            let mut acc = TiledFitnessAcc::new(&prep);
+            acc.push_tile(&bad_y, &z);
+            assert!(acc.finish(bad_y.len()).unwrap().is_nan());
+        }
+
+        // Large-magnitude ±1e6 finite scores: confident correct -> ~0, confident wrong -> ~1e6.
+        let z_large_ok = [-1e6, 1e6, -1e6, 1e6];
+        assert_eq!(log_loss(&y, &z_large_ok, 1.0), 0.0);
+        assert_eq!(balanced_log_loss(&y, &z_large_ok, 1.0), 0.0);
+
+        let z_large_bad = [1e6, -1e6, 1e6, -1e6];
+        assert!((log_loss(&y, &z_large_bad, 1.0) - 1e6).abs() < 1e-9);
+        assert!((balanced_log_loss(&y, &z_large_bad, 1.0) - 1e6).abs() < 1e-9);
+
+        // ±Inf stability without 0.0 * Inf = NaN.
+        let z_inf_ok = [
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ];
+        assert_eq!(log_loss(&y, &z_inf_ok, 1.0), 0.0);
+        assert_eq!(balanced_log_loss(&y, &z_inf_ok, 1.0), 0.0);
+
+        let z_inf_bad = [f64::INFINITY, 1.0, -1.0, f64::INFINITY];
+        assert_eq!(log_loss(&y, &z_inf_bad, 1.0), f64::INFINITY);
+        assert_eq!(balanced_log_loss(&y, &z_inf_bad, 1.0), f64::INFINITY);
+
+        // NaN propagation.
+        let z_nan = [-1.0, f64::NAN, 0.5, 1.0];
+        assert!(log_loss(&y, &z_nan, 1.0).is_nan());
+        assert!(balanced_log_loss(&y, &z_nan, 1.0).is_nan());
+        for metric in [
+            FitnessMetric::log_loss(1.0).unwrap(),
+            FitnessMetric::balanced_log_loss(1.0).unwrap(),
+        ] {
+            let prep = PreparedMetric::prepare(&metric, &y);
+            let mut acc = TiledFitnessAcc::new(&prep);
+            acc.push_tile(&y, &z_nan);
+            assert!(acc.finish(y.len()).unwrap().is_nan());
+        }
+    }
+
+    #[test]
+    fn log_loss_tiled_parity_with_prepared_and_classification_reference() {
+        let n = 519usize;
+        let y_true: Vec<f64> = (0..n).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
+        let preds: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.137).cos() * 6.0 - 0.4)
+            .collect();
+
+        for sigma in [0.001, 0.25, 1.0, 3.0] {
+            let m_ll = FitnessMetric::log_loss(sigma).unwrap();
+            let prep_ll = PreparedMetric::prepare(&m_ll, &y_true);
+            assert!(prep_ll.supports_tiled_eval());
+
+            let full = evaluate_fitness(&m_ll, &y_true, &preds);
+            let prep_val = prep_ll.evaluate(&y_true, &preds);
+            assert_eq!(full.to_bits(), prep_val.to_bits());
+
+            let ref_ll = crate::classification::log_loss_scores(&y_true, &preds, sigma).unwrap();
+            assert!(
+                (full - ref_ll).abs() <= 1e-14,
+                "log_loss vs log_loss_scores diff {:e} > 1e-14",
+                (full - ref_ll).abs()
+            );
+
+            // TILE = 256 unclamped bit-exact parity.
+            let mut acc256 = TiledFitnessAcc::new(&prep_ll);
+            for (tc, pc) in y_true.chunks(256).zip(preds.chunks(256)) {
+                acc256.push_tile(tc, pc);
+            }
+            assert_eq!(full.to_bits(), acc256.finish(n).unwrap().to_bits());
+
+            // BalancedLogLoss TILE = 256 unclamped bit-exact parity.
+            let m_bll = FitnessMetric::balanced_log_loss(sigma).unwrap();
+            let prep_bll = PreparedMetric::prepare(&m_bll, &y_true);
+            let full_bal = evaluate_fitness(&m_bll, &y_true, &preds);
+            assert_eq!(
+                full_bal.to_bits(),
+                prep_bll.evaluate(&y_true, &preds).to_bits()
+            );
+
+            let mut acc_bal = TiledFitnessAcc::new(&prep_bll);
+            for (tc, pc) in y_true.chunks(256).zip(preds.chunks(256)) {
+                acc_bal.push_tile(tc, pc);
+            }
+            assert_eq!(full_bal.to_bits(), acc_bal.finish(n).unwrap().to_bits());
+        }
+
+        // Clamped TILE = 256 bit-exact parity with pre-clamped evaluation on extreme scores.
+        let unclamped: Vec<f64> = (0..n)
+            .map(|i| match i % 5 {
+                0 => 5e14,
+                1 => -5e14,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                _ => ((i as f64) * 0.21).sin() * 3.0,
+            })
+            .collect();
+        let clamped: Vec<f64> = unclamped
+            .iter()
+            .map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX))
+            .collect();
+
+        for metric in [
+            FitnessMetric::log_loss(1e-13).unwrap(),
+            FitnessMetric::balanced_log_loss(1e-13).unwrap(),
+            FitnessMetric::log_loss(1.0).unwrap(),
+            FitnessMetric::balanced_log_loss(1.0).unwrap(),
+        ] {
+            let prep = PreparedMetric::prepare(&metric, &y_true);
+            let expected = prep.evaluate(&y_true, &clamped);
+            let mut acc_pre = TiledFitnessAcc::new(&prep);
+            let mut acc_fused = TiledFitnessAcc::new(&prep);
+            for ((tc, cc), uc) in y_true
+                .chunks(256)
+                .zip(clamped.chunks(256))
+                .zip(unclamped.chunks(256))
+            {
+                acc_pre.push_tile(tc, cc);
+                acc_fused.push_clamped_tile(tc, uc);
+            }
+            assert_eq!(
+                acc_pre.finish(n).unwrap().to_bits(),
+                expected.to_bits(),
+                "pre-clamped tiled mismatch for {metric:?}"
+            );
+            assert_eq!(
+                acc_fused.finish(n).unwrap().to_bits(),
+                expected.to_bits(),
+                "fused clamped tiled mismatch for {metric:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn balanced_log_loss_equals_log_loss_when_balanced_and_is_replication_invariant() {
+        let n = 60usize;
+        let y_eq: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 }).collect();
+        let z_eq: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin() * 4.0).collect();
+        for sigma in [0.01, 1.0, 2.5] {
+            let ll = log_loss(&y_eq, &z_eq, sigma);
+            let bll = balanced_log_loss(&y_eq, &z_eq, sigma);
+            assert!(
+                (ll - bll).abs() <= 1e-15,
+                "equal-class mismatch at sigma={sigma}: ll={ll}, bll={bll}"
+            );
+        }
+
+        let base_y: Vec<f64> = (0..n).map(|i| if i < 17 { 1.0 } else { 0.0 }).collect();
+        let base_z: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.29 - 4.0) * 0.7).collect();
+        for sigma in [0.01, 1.0, 3.0] {
+            let base_bll = balanced_log_loss(&base_y, &base_z, sigma);
+            let base_ll = log_loss(&base_y, &base_z, sigma);
+
+            for k in [2usize, 5, 10] {
+                for replicated_class in [0.0_f64, 1.0_f64] {
+                    let mut rep_y = Vec::new();
+                    let mut rep_z = Vec::new();
+                    for (&y, &z) in base_y.iter().zip(base_z.iter()) {
+                        let copies = if y == replicated_class { k } else { 1 };
+                        for _ in 0..copies {
+                            rep_y.push(y);
+                            rep_z.push(z);
+                        }
+                    }
+                    let rep_bll = balanced_log_loss(&rep_y, &rep_z, sigma);
+                    assert!(
+                        (rep_bll - base_bll).abs() <= 1e-14,
+                        "replication invariance failed (sigma={sigma}, k={k}, class={replicated_class}): base={base_bll}, rep={rep_bll}"
+                    );
+                    let rep_ll = log_loss(&rep_y, &rep_z, sigma);
+                    assert!(
+                        (rep_ll - base_ll).abs() > 1e-4,
+                        "expected ordinary log_loss to shift under class replication"
+                    );
+                }
+            }
         }
     }
 }

@@ -272,6 +272,15 @@ fn validate_sigma(sigma: f64) -> Result<()> {
     Ok(())
 }
 
+fn validate_threshold(threshold: f64) -> Result<()> {
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(SlimError::InvalidInput(format!(
+            "threshold must be finite and in [0.0, 1.0], got {threshold}"
+        )));
+    }
+    Ok(())
+}
+
 /// Binary confusion matrix with positive class `1` and negative class `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfusionMatrix {
@@ -411,6 +420,26 @@ pub fn predict_binary_from_scores(scores: &[f64]) -> Vec<u8> {
     scores.iter().map(|&s| u8::from(s > 0.0)).collect()
 }
 
+/// Converts raw real-valued scores to binary predictions using strict
+/// `sigmoid(sigma * score) > threshold` thresholding.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, or if
+/// `threshold` is non-finite or outside `[0.0, 1.0]`.
+pub fn predict_binary_from_scores_at_threshold(
+    scores: &[f64],
+    sigma: f64,
+    threshold: f64,
+) -> Result<Vec<u8>> {
+    validate_sigma(sigma)?;
+    validate_threshold(threshold)?;
+    Ok(scores
+        .iter()
+        .map(|&s| u8::from(sigmoid(sigma * s) > threshold))
+        .collect())
+}
+
 /// Computes the exact ROC AUC using Mann-Whitney U / midrank tie handling.
 ///
 /// Matches `sklearn.metrics.roc_auc_score` to within `1e-12`, including exact tie groups
@@ -546,21 +575,6 @@ pub fn balanced_sigmoid_rmse_scores(y_true: &[f64], raw_scores: &[f64], sigma: f
     Ok((0.5 * (mse_pos + mse_neg)).sqrt())
 }
 
-#[inline]
-fn softplus_stable(x: f64) -> f64 {
-    if x.is_infinite() {
-        if x > 0.0 {
-            f64::INFINITY
-        } else {
-            0.0
-        }
-    } else if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
 /// Computes mean binary cross-entropy (log-loss) at scale `sigma` using numerically stable
 /// `softplus` branching without `0.0 * Inf` `NaN` artifacts.
 ///
@@ -577,12 +591,26 @@ pub fn log_loss_scores(y_true: &[f64], raw_scores: &[f64], sigma: f64) -> Result
     for (&y, &s) in y_true.iter().zip(raw_scores.iter()) {
         let z = sigma * s;
         total += if y == 1.0 {
-            softplus_stable(-z)
+            crate::fitness::softplus_stable(-z)
         } else {
-            softplus_stable(z)
+            crate::fitness::softplus_stable(z)
         };
     }
-    Ok(total / (y_true.len() as f64))
+    let n = y_true.len() as f64;
+    if total.is_finite() {
+        return Ok(total / n);
+    }
+    let mut mean = 0.0_f64;
+    for (&y, &s) in y_true.iter().zip(raw_scores.iter()) {
+        let z = sigma * s;
+        let term = if y == 1.0 {
+            crate::fitness::softplus_stable(-z)
+        } else {
+            crate::fitness::softplus_stable(z)
+        };
+        mean += term / n;
+    }
+    Ok(mean)
 }
 
 /// Computes mean Brier score `mean((sigmoid(sigma * s_i) - y_i)^2)` at scale `sigma`.
@@ -608,9 +636,10 @@ pub fn brier_score_scores(y_true: &[f64], raw_scores: &[f64], sigma: f64) -> Res
 /// Finds the deterministic probability threshold in `[0.0, 1.0]` maximizing Youden's
 /// `J = TPR - FPR` under strict `sigmoid(sigma * score) > threshold` classification.
 ///
-/// Scans `[0.0, 1.0]` endpoints and all sorted unique predicted probabilities, breaking ties
-/// by closest distance to `0.5` and then by the smaller threshold. Callers must pass only
-/// training or validation data (never test data) to avoid threshold-selection leakage.
+/// Evaluates every distinct probability plateau `[p_k, p_{k+1})` using its maximum-margin
+/// midpoint (or `0.5` on trivial `J == 0` constant-prediction plateaus containing `0.5`),
+/// breaking ties by closest distance to `0.5` and then by the smaller threshold. Callers must
+/// pass only training or validation data (never test data) to avoid threshold-selection leakage.
 ///
 /// # Errors
 ///
@@ -650,8 +679,20 @@ pub fn optimal_threshold_youden(y_true: &[f64], raw_scores: &[f64], sigma: f64) 
         }
     };
 
-    if pairs[0].0 > 0.0 {
-        consider(n_pos, n_neg, 0.0);
+    // Plateau [0.0, p_0): every threshold predicts all positive (J = 0).
+    let first_p = pairs[0].0;
+    if first_p > 0.0 {
+        let cand = if 0.5 < first_p {
+            0.5
+        } else {
+            let mid = 0.5 * first_p;
+            if mid < first_p {
+                mid
+            } else {
+                0.0
+            }
+        };
+        consider(n_pos, n_neg, cand);
     }
 
     let mut remaining_tp = n_pos;
@@ -667,11 +708,18 @@ pub fn optimal_threshold_youden(y_true: &[f64], raw_scores: &[f64], sigma: f64) 
             }
             idx += 1;
         }
-        consider(remaining_tp, remaining_fp, group_p);
-    }
-
-    if pairs.last().is_some_and(|&(p, _)| p < 1.0) {
-        consider(0, 0, 1.0);
+        if idx < pairs.len() {
+            // Interior plateau [group_p, next_p): midpoint centers the decision margin while
+            // strictly preserving `sigmoid(sigma * s) > cand` for all samples >= next_p.
+            let next_p = pairs[idx].0;
+            let mid = 0.5 * (group_p + next_p);
+            let cand = if mid < next_p { mid } else { group_p };
+            consider(remaining_tp, remaining_fp, cand);
+        } else {
+            // Top plateau [last_p, 1.0]: every threshold predicts all negative (J = 0).
+            let cand = if group_p <= 0.5 { 0.5 } else { group_p };
+            consider(remaining_tp, remaining_fp, cand);
+        }
     }
 
     Ok(best_t)
@@ -820,28 +868,12 @@ fn evaluate_binary_classification_finite(
     build_binary_metrics_and_diagnostics(y_true, raw_scores, sigma, confusion, saturated)
 }
 
-/// Evaluates all binary classification metrics and diagnostics using strict
-/// `sigmoid(sigma * score) > threshold` classification.
-///
-/// # Errors
-///
-/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, `threshold` is
-/// non-finite or outside `[0.0, 1.0]`, lengths mismatch, `raw_scores` contains non-finite
-/// values, or `y_true` is not a two-class `{0.0, 1.0}` slice.
-pub fn evaluate_binary_classification_at_threshold(
+fn evaluate_binary_classification_at_threshold_finite(
     y_true: &[f64],
     raw_scores: &[f64],
     sigma: f64,
     threshold: f64,
 ) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    validate_sigma(sigma)?;
-    let _ = validate_scores_match(y_true, raw_scores, true)?;
-    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
-        return Err(SlimError::InvalidInput(format!(
-            "threshold must be finite and in [0.0, 1.0], got {threshold}"
-        )));
-    }
-
     let mut tp = 0usize;
     let mut tn = 0usize;
     let mut fp = 0usize;
@@ -864,6 +896,110 @@ pub fn evaluate_binary_classification_at_threshold(
 
     let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
     build_binary_metrics_and_diagnostics(y_true, raw_scores, sigma, confusion, saturated)
+}
+
+/// Evaluates all binary classification metrics and diagnostics using strict
+/// `sigmoid(sigma * score) > threshold` classification.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, `threshold` is
+/// non-finite or outside `[0.0, 1.0]`, lengths mismatch, `raw_scores` contains non-finite
+/// values, or `y_true` is not a two-class `{0.0, 1.0}` slice.
+pub fn evaluate_binary_classification_at_threshold(
+    y_true: &[f64],
+    raw_scores: &[f64],
+    sigma: f64,
+    threshold: f64,
+) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
+    validate_sigma(sigma)?;
+    let _ = validate_scores_match(y_true, raw_scores, true)?;
+    validate_threshold(threshold)?;
+    evaluate_binary_classification_at_threshold_finite(y_true, raw_scores, sigma, threshold)
+}
+
+/// Evaluates binary classification metrics and diagnostics using strict
+/// `sigmoid(sigma * score) > threshold` classification, tolerating non-finite `raw_scores`
+/// so callers can persist artifacts and route the run through
+/// [`validate_run_metrics_at_threshold`] / [`validate_full_run_metrics_at_threshold`] as
+/// `INVALID_METRICS`.
+///
+/// When all elements of `raw_scores` are finite, returns the exact same result as
+/// [`evaluate_binary_classification_at_threshold`]. When any element of `raw_scores` is
+/// `NaN` or `±Inf`, computes thresholded confusion-matrix metrics under
+/// `sigmoid(sigma * score) > threshold` and sets non-finite-sensitive fields (`roc_auc`,
+/// `average_precision`, `ordinary_rmse`, `balanced_rmse`, `log_loss`, `brier_score`, and
+/// `sigmoid_saturation_share`) to `f64::NAN`.
+///
+/// # Errors
+///
+/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, `threshold` is
+/// non-finite or outside `[0.0, 1.0]`, `y_true` and `raw_scores` differ in length, or
+/// `y_true` is not a non-empty two-class `{0.0, 1.0}` slice.
+pub fn evaluate_binary_classification_at_threshold_allow_nonfinite(
+    y_true: &[f64],
+    raw_scores: &[f64],
+    sigma: f64,
+    threshold: f64,
+) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
+    validate_sigma(sigma)?;
+    validate_threshold(threshold)?;
+    if y_true.len() != raw_scores.len() {
+        return Err(SlimError::InvalidInput(format!(
+            "length mismatch: y_true has {} elements, scores has {} elements",
+            y_true.len(),
+            raw_scores.len()
+        )));
+    }
+    let _ = validate_binary_targets("y_true", y_true, true)?;
+
+    if raw_scores.iter().all(|s| s.is_finite()) {
+        return evaluate_binary_classification_at_threshold_finite(
+            y_true, raw_scores, sigma, threshold,
+        );
+    }
+
+    let mut tp = 0usize;
+    let mut tn = 0usize;
+    let mut fp = 0usize;
+    let mut fn_ = 0usize;
+
+    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
+        let pred_pos = sigmoid(sigma * score) > threshold;
+        let true_pos = y == 1.0;
+        match (true_pos, pred_pos) {
+            (true, true) => tp += 1,
+            (false, false) => tn += 1,
+            (false, true) => fp += 1,
+            (true, false) => fn_ += 1,
+        }
+    }
+
+    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
+    let metrics = BinaryMetrics {
+        balanced_accuracy: confusion.balanced_accuracy(),
+        accuracy: confusion.accuracy(),
+        roc_auc: f64::NAN,
+        average_precision: f64::NAN,
+        f1: confusion.f1(),
+        macro_f1: confusion.macro_f1(),
+        mcc: confusion.mcc(),
+        sensitivity: confusion.sensitivity(),
+        specificity: confusion.specificity(),
+        precision: confusion.precision(),
+        confusion,
+        ordinary_rmse: f64::NAN,
+        balanced_rmse: f64::NAN,
+        log_loss: f64::NAN,
+        brier_score: f64::NAN,
+    };
+
+    let diagnostics = ClassificationDiagnostics {
+        single_class: predicts_one_class(&confusion),
+        sigmoid_saturation_share: f64::NAN,
+    };
+
+    Ok((metrics, diagnostics))
 }
 
 /// Evaluates all binary classification metrics and diagnostics from raw scores at scale `sigma`.
@@ -1115,18 +1251,10 @@ fn check_scores_finite(name: &str, scores: &[f64], failures: &mut Vec<String>) {
     }
 }
 
-/// Verifies all six Section 9 `INVALID_METRICS` invariants for a completed classification run.
-///
-/// Checks:
-/// 1. All scalar fields in `metrics` and every score in `raw_scores` are finite.
-/// 2. `metrics.confusion.total() == n_test`.
-/// 3. `|balanced_accuracy - 0.5 * (sensitivity + specificity)| <= 1e-12`.
-/// 4. `saved_predictions` matches strict `score > 0.0` at every index.
-/// 5. If `reloaded_predictions` is `Some(rp)`, `rp == saved_predictions`.
-/// 6. If `expected_generations` is `Some(exp)`, `last_generation == Some(exp)` when
-///    `early_stopped == false`, or `last_generation <= Some(exp)` when `early_stopped == true`.
-#[must_use]
-pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationReport {
+fn validate_run_metrics_inner(
+    input: &RunValidationInput<'_>,
+    threshold_rule: Option<(f64, f64)>,
+) -> RunValidationReport {
     let mut failures = Vec::new();
     let m = input.metrics;
 
@@ -1134,11 +1262,12 @@ pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationRepo
     check_metrics_finite("metric", m, &mut failures);
     check_scores_finite("raw_scores", input.raw_scores, &mut failures);
 
-    // 2. confusion.total() == n_test.
+    // 2. confusion.total() == n_test and raw_scores.len() == n_test.
     let total = m.confusion.total();
-    if total != input.n_test {
+    if total != input.n_test || input.raw_scores.len() != input.n_test {
         failures.push(format!(
-            "confusion.total() ({total}) does not equal n_test ({})",
+            "confusion.total() ({total}) or raw_scores.len() ({}) does not equal n_test ({})",
+            input.raw_scores.len(),
             input.n_test
         ));
     }
@@ -1153,23 +1282,45 @@ pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationRepo
         ));
     }
 
-    // 4. saved_predictions matches score > 0.0 at every index.
+    // 4. saved_predictions matches either `score > 0.0` or `sigmoid(sigma * score) > threshold`.
+    let valid_threshold_rule = match threshold_rule {
+        Some((sigma, threshold)) => {
+            let mut ok = true;
+            if let Err(err) = validate_sigma(sigma) {
+                failures.push(err.to_string());
+                ok = false;
+            }
+            if let Err(err) = validate_threshold(threshold) {
+                failures.push(err.to_string());
+                ok = false;
+            }
+            ok
+        }
+        None => true,
+    };
     if input.saved_predictions.len() != input.raw_scores.len() {
         failures.push(format!(
             "saved_predictions length ({}) does not match raw_scores length ({})",
             input.saved_predictions.len(),
             input.raw_scores.len()
         ));
-    } else {
+    } else if valid_threshold_rule {
         let mut mismatch_count = 0usize;
         let mut first_mismatch = None;
+        let mut saved_pos_count = 0usize;
         for (idx, (&score, &pred)) in input
             .raw_scores
             .iter()
             .zip(input.saved_predictions.iter())
             .enumerate()
         {
-            let expected = u8::from(score > 0.0);
+            if pred == 1 {
+                saved_pos_count += 1;
+            }
+            let expected = match threshold_rule {
+                Some((sigma, threshold)) => u8::from(sigmoid(sigma * score) > threshold),
+                None => u8::from(score > 0.0),
+            };
             if pred != expected {
                 mismatch_count += 1;
                 if first_mismatch.is_none() {
@@ -1178,9 +1329,21 @@ pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationRepo
             }
         }
         if let Some((idx, score, pred, expected)) = first_mismatch {
-            failures.push(format!(
-                "saved_predictions differs from (score > 0.0) at {mismatch_count} index(es) (first at index {idx}: score={score}, saved={pred}, expected={expected})"
-            ));
+            match threshold_rule {
+                Some((sigma, threshold)) => failures.push(format!(
+                    "saved_predictions differs from (sigmoid({sigma} * score) > {threshold}) at {mismatch_count} index(es) (first at index {idx}: score={score}, saved={pred}, expected={expected})"
+                )),
+                None => failures.push(format!(
+                    "saved_predictions differs from (score > 0.0) at {mismatch_count} index(es) (first at index {idx}: score={score}, saved={pred}, expected={expected})"
+                )),
+            }
+        } else if total == input.n_test && input.raw_scores.len() == input.n_test {
+            let conf_pos = m.confusion.tp.saturating_add(m.confusion.fp);
+            if conf_pos != saved_pos_count {
+                failures.push(format!(
+                    "confusion predicted positives (tp+fp={conf_pos}) disagrees with saved_predictions positive count ({saved_pos_count})"
+                ));
+            }
         }
     }
 
@@ -1219,24 +1382,41 @@ pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationRepo
     }
 }
 
-/// Runs [`validate_run_metrics`] on `test_input` and additionally checks optional training
-/// metrics/scores and per-generation log invariants for full Section 9 coverage.
+/// Verifies all six Section 9 `INVALID_METRICS` invariants for a completed classification run.
 ///
-/// Additional checks when supplied:
-/// - `train_metrics`: all 14 scalar fields are finite.
-/// - `train_scores`: every score is finite.
-/// - `per_gen_finite`: must be `Some(true)`.
-/// - `per_gen_row_count`: when `test_input.expected_generations` is `Some(exp)`, must equal
-///   `exp + 1` (or `last_generation + 1` when `test_input.early_stopped` is `true`).
+/// Checks:
+/// 1. All scalar fields in `metrics` and every score in `raw_scores` are finite.
+/// 2. `metrics.confusion.total() == n_test`.
+/// 3. `|balanced_accuracy - 0.5 * (sensitivity + specificity)| <= 1e-12`.
+/// 4. `saved_predictions` matches strict `score > 0.0` at every index.
+/// 5. If `reloaded_predictions` is `Some(rp)`, `rp == saved_predictions`.
+/// 6. If `expected_generations` is `Some(exp)`, `last_generation == Some(exp)` when
+///    `early_stopped == false`, or `last_generation <= Some(exp)` when `early_stopped == true`.
 #[must_use]
-pub fn validate_full_run_metrics(
+pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationReport {
+    validate_run_metrics_inner(input, None)
+}
+
+/// Verifies all Section 9 `INVALID_METRICS` invariants for a completed classification run
+/// using strict `sigmoid(sigma * score) > threshold` thresholding.
+#[must_use]
+pub fn validate_run_metrics_at_threshold(
+    input: &RunValidationInput<'_>,
+    sigma: f64,
+    threshold: f64,
+) -> RunValidationReport {
+    validate_run_metrics_inner(input, Some((sigma, threshold)))
+}
+
+fn validate_full_run_metrics_inner(
     test_input: &RunValidationInput<'_>,
     train_metrics: Option<&BinaryMetrics>,
     train_scores: Option<&[f64]>,
     per_gen_finite: Option<bool>,
     per_gen_row_count: Option<usize>,
+    threshold_rule: Option<(f64, f64)>,
 ) -> RunValidationReport {
-    let mut report = validate_run_metrics(test_input);
+    let mut report = validate_run_metrics_inner(test_input, threshold_rule);
 
     if let Some(tm) = train_metrics {
         check_metrics_finite("train_metrics", tm, &mut report.failures);
@@ -1271,6 +1451,56 @@ pub fn validate_full_run_metrics(
 
     report.valid = report.failures.is_empty();
     report
+}
+
+/// Runs [`validate_run_metrics`] on `test_input` and additionally checks optional training
+/// metrics/scores and per-generation log invariants for full Section 9 coverage.
+///
+/// Additional checks when supplied:
+/// - `train_metrics`: all 14 scalar fields are finite.
+/// - `train_scores`: every score is finite.
+/// - `per_gen_finite`: must be `Some(true)`.
+/// - `per_gen_row_count`: when `test_input.expected_generations` is `Some(exp)`, must equal
+///   `exp + 1` (or `last_generation + 1` when `test_input.early_stopped` is `true`).
+#[must_use]
+pub fn validate_full_run_metrics(
+    test_input: &RunValidationInput<'_>,
+    train_metrics: Option<&BinaryMetrics>,
+    train_scores: Option<&[f64]>,
+    per_gen_finite: Option<bool>,
+    per_gen_row_count: Option<usize>,
+) -> RunValidationReport {
+    validate_full_run_metrics_inner(
+        test_input,
+        train_metrics,
+        train_scores,
+        per_gen_finite,
+        per_gen_row_count,
+        None,
+    )
+}
+
+/// Runs [`validate_run_metrics_at_threshold`] on `test_input` and additionally checks optional
+/// training metrics/scores and per-generation log invariants under
+/// `sigmoid(sigma * score) > threshold`.
+#[must_use]
+pub fn validate_full_run_metrics_at_threshold(
+    test_input: &RunValidationInput<'_>,
+    train_metrics: Option<&BinaryMetrics>,
+    train_scores: Option<&[f64]>,
+    per_gen_finite: Option<bool>,
+    per_gen_row_count: Option<usize>,
+    sigma: f64,
+    threshold: f64,
+) -> RunValidationReport {
+    validate_full_run_metrics_inner(
+        test_input,
+        train_metrics,
+        train_scores,
+        per_gen_finite,
+        per_gen_row_count,
+        Some((sigma, threshold)),
+    )
 }
 
 fn check_regression_metrics_finite(
@@ -2233,4 +2463,240 @@ pub fn count_slim_features(ind: &SlimIndividual, n_features: usize) -> Result<Ve
 /// Returns [`SlimError::InvalidInput`] if any terminal index is `>= n_features`.
 pub fn count_gp_features(ind: &GpIndividual, n_features: usize) -> Result<Vec<usize>> {
     count_expr_features(&ind.expr, n_features)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predict_binary_from_scores_at_threshold_matches_expected_cutoffs_and_half_parity() {
+        let scores = [-2.0, -0.5, 0.0, 0.5, 2.0];
+        let sigma = 1.5;
+
+        // Parity with score > 0.0 at threshold = 0.5 for finite scores.
+        assert_eq!(
+            predict_binary_from_scores_at_threshold(&scores, sigma, 0.5).unwrap(),
+            predict_binary_from_scores(&scores)
+        );
+
+        // Non-0.5 thresholds shift boundary predictions cleanly.
+        let p_low = predict_binary_from_scores_at_threshold(&scores, sigma, 0.25).unwrap();
+        assert_eq!(p_low, vec![0, 1, 1, 1, 1]);
+
+        let p_high = predict_binary_from_scores_at_threshold(&scores, sigma, 0.75).unwrap();
+        assert_eq!(p_high, vec![0, 0, 0, 0, 1]);
+
+        // Endpoint thresholds [0.0, 1.0] and non-finite scores.
+        let nonfinite = [f64::NEG_INFINITY, 0.0, f64::INFINITY, f64::NAN];
+        assert_eq!(
+            predict_binary_from_scores_at_threshold(&nonfinite, 1.0, 0.0).unwrap(),
+            vec![0, 1, 1, 0]
+        );
+        assert_eq!(
+            predict_binary_from_scores_at_threshold(&nonfinite, 1.0, 1.0).unwrap(),
+            vec![0, 0, 0, 0]
+        );
+
+        // Rejects invalid sigma or threshold.
+        for bad_sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                predict_binary_from_scores_at_threshold(&scores, bad_sigma, 0.5),
+                Err(SlimError::InvalidInput(_))
+            ));
+        }
+        for bad_t in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                predict_binary_from_scores_at_threshold(&scores, 1.0, bad_t),
+                Err(SlimError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn evaluate_binary_classification_at_threshold_allow_nonfinite_handles_finite_and_nonfinite() {
+        let y = [0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let scores = [-2.0, -0.4, -0.2, 0.8, 0.1, 2.5];
+        let sigma = 1.25;
+
+        // Parity with evaluate_binary_classification_allow_nonfinite at threshold = 0.5.
+        let (m_def, d_def) =
+            evaluate_binary_classification_allow_nonfinite(&y, &scores, sigma).unwrap();
+        let (m_half, d_half) =
+            evaluate_binary_classification_at_threshold_allow_nonfinite(&y, &scores, sigma, 0.5)
+                .unwrap();
+        assert_eq!(m_half, m_def);
+        assert_eq!(d_half, d_def);
+
+        // Non-0.5 threshold matches evaluate_binary_classification_at_threshold bit-for-bit.
+        let threshold = 0.35;
+        let (m_fin, d_fin) =
+            evaluate_binary_classification_at_threshold(&y, &scores, sigma, threshold).unwrap();
+        let (m_allow, d_allow) = evaluate_binary_classification_at_threshold_allow_nonfinite(
+            &y, &scores, sigma, threshold,
+        )
+        .unwrap();
+        assert_eq!(m_allow, m_fin);
+        assert_eq!(d_allow, d_fin);
+        assert_eq!(
+            m_allow.confusion,
+            ConfusionMatrix {
+                tp: 3,
+                tn: 1,
+                fp: 2,
+                fn_: 0
+            }
+        );
+
+        // Non-finite score triggers NaN ranking/loss fields while computing thresholded confusion.
+        let scores_nf = [-2.0, -0.4, f64::NAN, 0.8, f64::INFINITY, f64::NEG_INFINITY];
+        let (m_nf, d_nf) = evaluate_binary_classification_at_threshold_allow_nonfinite(
+            &y, &scores_nf, sigma, 0.35,
+        )
+        .unwrap();
+        assert_eq!(
+            m_nf.confusion,
+            ConfusionMatrix {
+                tp: 1,
+                tn: 1,
+                fp: 2,
+                fn_: 2
+            }
+        );
+        assert!(m_nf.roc_auc.is_nan());
+        assert!(m_nf.average_precision.is_nan());
+        assert!(m_nf.ordinary_rmse.is_nan());
+        assert!(m_nf.balanced_rmse.is_nan());
+        assert!(m_nf.log_loss.is_nan());
+        assert!(m_nf.brier_score.is_nan());
+        assert!(d_nf.sigmoid_saturation_share.is_nan());
+        assert!(!d_nf.single_class);
+    }
+
+    #[test]
+    fn validate_full_run_metrics_at_threshold_checks_predictions_and_parity() {
+        let y_train = [0.0, 0.0, 1.0, 1.0];
+        let train_scores = [-1.5, -0.3, -0.1, 1.2];
+        let y_test = [0.0, 0.0, 1.0, 1.0];
+        let test_scores = [-1.2, -0.2, 0.1, 1.8];
+        let sigma = 1.0;
+
+        // Parity at threshold = 0.5 with validate_full_run_metrics.
+        let (train_m_half, _) = evaluate_binary_classification_at_threshold_allow_nonfinite(
+            &y_train,
+            &train_scores,
+            sigma,
+            0.5,
+        )
+        .unwrap();
+        let (test_m_half, _) = evaluate_binary_classification_at_threshold_allow_nonfinite(
+            &y_test,
+            &test_scores,
+            sigma,
+            0.5,
+        )
+        .unwrap();
+        let preds_half = predict_binary_from_scores_at_threshold(&test_scores, sigma, 0.5).unwrap();
+        let input_half = RunValidationInput {
+            metrics: &test_m_half,
+            raw_scores: &test_scores,
+            saved_predictions: &preds_half,
+            n_test: y_test.len(),
+            reloaded_predictions: Some(&preds_half),
+            last_generation: Some(5),
+            expected_generations: Some(5),
+            early_stopped: false,
+        };
+        assert!(
+            validate_full_run_metrics(
+                &input_half,
+                Some(&train_m_half),
+                Some(&train_scores),
+                Some(true),
+                Some(6),
+            )
+            .valid
+        );
+        assert!(
+            validate_full_run_metrics_at_threshold(
+                &input_half,
+                Some(&train_m_half),
+                Some(&train_scores),
+                Some(true),
+                Some(6),
+                sigma,
+                0.5,
+            )
+            .valid
+        );
+
+        // Non-0.5 threshold validation passes with matching predictions and fails on score > 0.0 mismatch.
+        let thr = 0.35;
+        let (train_m, _) = evaluate_binary_classification_at_threshold_allow_nonfinite(
+            &y_train,
+            &train_scores,
+            sigma,
+            thr,
+        )
+        .unwrap();
+        let (test_m, _) = evaluate_binary_classification_at_threshold_allow_nonfinite(
+            &y_test,
+            &test_scores,
+            sigma,
+            thr,
+        )
+        .unwrap();
+        let preds_thr = predict_binary_from_scores_at_threshold(&test_scores, sigma, thr).unwrap();
+        assert_ne!(preds_thr, preds_half);
+
+        let input_ok = RunValidationInput {
+            metrics: &test_m,
+            raw_scores: &test_scores,
+            saved_predictions: &preds_thr,
+            n_test: y_test.len(),
+            reloaded_predictions: Some(&preds_thr),
+            last_generation: Some(5),
+            expected_generations: Some(5),
+            early_stopped: false,
+        };
+        let ok_report = validate_full_run_metrics_at_threshold(
+            &input_ok,
+            Some(&train_m),
+            Some(&train_scores),
+            Some(true),
+            Some(6),
+            sigma,
+            thr,
+        );
+        assert!(
+            ok_report.valid,
+            "unexpected failures: {:?}",
+            ok_report.failures
+        );
+
+        // Wrong predictions (0.5 cutoff instead of 0.35) must fail thresholded validation.
+        let input_bad_preds = RunValidationInput {
+            saved_predictions: &preds_half,
+            reloaded_predictions: Some(&preds_half),
+            ..input_ok
+        };
+        let bad_report = validate_full_run_metrics_at_threshold(
+            &input_bad_preds,
+            Some(&train_m),
+            Some(&train_scores),
+            Some(true),
+            Some(6),
+            sigma,
+            thr,
+        );
+        assert!(!bad_report.valid);
+        assert!(bad_report
+            .failures
+            .iter()
+            .any(|f| f.contains("saved_predictions differs from")));
+
+        // Invalid threshold / sigma in validator marks invalid cleanly.
+        let bad_thr_report = validate_run_metrics_at_threshold(&input_ok, sigma, 1.5);
+        assert!(!bad_thr_report.valid);
+    }
 }

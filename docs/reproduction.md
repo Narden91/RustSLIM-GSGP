@@ -45,7 +45,7 @@ uv run --offline --no-cache python $tool docs/campaign-matrix.json --min-confide
 
 ## Airfoil protocol
 
-The [measured tables](airfoil.md) cover the working source based on 60b2eb1 and reference 266e580. The host ran Windows 11 with 16 logical threads on Intel family 6, model 197. Other activity on this host could affect timing. Each table reports one split. These results do not establish an overall speed ranking.
+The generated `performance/airfoil.md` tables cover the working source based on 60b2eb1 and reference 266e580. The host ran Windows 11 with 16 logical threads on Intel family 6, model 197. Other activity on this host could affect timing. Each table reports one split. These results do not establish an overall speed ranking.
 
 The [performance configuration](../configs/performance.json) compares the pinned Rust source with the working source. Both use the same release profile, dependencies, CPU, f64 arithmetic and trial driver. Default and matched precision coincide. The original Python 0.1.10 driver remains unavailable. This comparison excludes Python, other compiled engines and historical 0.1.0 timings.
 

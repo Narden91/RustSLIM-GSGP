@@ -1,5 +1,6 @@
 use crate::algorithms::common::{validate_early_stopping, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
+use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Result, SlimError,
@@ -64,6 +65,16 @@ pub struct GpConfig {
     pub parsimony_coefficient: f64,
     /// Whether tournament selection breaks fitness ties within `LEXICOGRAPHIC_TIE_TOL` by smaller node count.
     pub lexicographic_parsimony: bool,
+    /// Whether to apply Poli & McPhee (2008) covariant parsimony pressure per generation (`false` preserves v0.4.0).
+    pub covariant_parsimony: bool,
+    /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs) instead of `tree_constants`.
+    pub erc_range: Option<(f64, f64)>,
+    /// Probability during GP mutation of applying Gaussian constant perturbation instead of subtree mutation (`0.0..=1.0`).
+    pub p_const_mutate: f64,
+    /// Standard deviation of Gaussian constant perturbation (`>= 0.0`, finite).
+    pub const_mutate_sigma: f64,
+    /// Optional override for recursive terminal-selection probability in `Grow` trees (`None` preserves legacy proportion).
+    pub grow_terminal_prob: Option<f64>,
 }
 
 impl Default for GpConfig {
@@ -93,6 +104,11 @@ impl Default for GpConfig {
             early_stopping: EarlyStoppingConfig::default(),
             parsimony_coefficient: 0.0,
             lexicographic_parsimony: false,
+            covariant_parsimony: false,
+            erc_range: None,
+            p_const_mutate: 0.0,
+            const_mutate_sigma: 0.1,
+            grow_terminal_prob: None,
         }
     }
 }
@@ -113,6 +129,12 @@ impl GpConfig {
         x_test: Option<&Matrix>,
         y_test: Option<&[f64]>,
     ) -> Result<()> {
+        let effective_constants: &[f64] =
+            if self.tree_constants.is_empty() && self.erc_range.is_some() {
+                &[0.0]
+            } else {
+                &self.tree_constants
+            };
         validate_common_inputs(&CommonValidation {
             x_train,
             y_train,
@@ -125,7 +147,7 @@ impl GpConfig {
             init_depth: self.init_depth,
             prob_const: self.prob_const,
             tree_functions: &self.tree_functions,
-            tree_constants: &self.tree_constants,
+            tree_constants: effective_constants,
             n_jobs: self.n_jobs,
             tournament_size: self.tournament_size,
         })?;
@@ -150,6 +172,15 @@ impl GpConfig {
             )));
         }
 
+        self.grow_options().validate()?;
+        validate_probability("p_const_mutate", self.p_const_mutate)?;
+        if !self.const_mutate_sigma.is_finite() || self.const_mutate_sigma < 0.0 {
+            return Err(SlimError::InvalidConfig(format!(
+                "const_mutate_sigma must be finite and >= 0.0, got {}",
+                self.const_mutate_sigma
+            )));
+        }
+
         validate_early_stopping(
             &self.early_stopping,
             x_train.n_rows(),
@@ -159,6 +190,18 @@ impl GpConfig {
 
         Ok(())
     }
+
+    #[inline]
+    pub(super) fn grow_options(&self) -> TreeGrowOptions {
+        TreeGrowOptions {
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
+        }
+    }
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 #[derive(Debug, Serialize)]
@@ -170,6 +213,16 @@ pub(super) struct GpSettingsExtra {
     fitness_sigma: Option<f64>,
     parsimony_coefficient: f64,
     lexicographic_parsimony: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    covariant_parsimony: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    erc_range: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    p_const_mutate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    const_mutate_sigma: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grow_terminal_prob: Option<f64>,
     early_stopping: EarlyStoppingConfig,
 }
 
@@ -205,6 +258,11 @@ pub(super) fn settings_record(
             fitness_sigma: config.fitness_function.sigma(),
             parsimony_coefficient: config.parsimony_coefficient,
             lexicographic_parsimony: config.lexicographic_parsimony,
+            covariant_parsimony: config.covariant_parsimony,
+            erc_range: config.erc_range,
+            p_const_mutate: config.p_const_mutate,
+            const_mutate_sigma: (config.p_const_mutate > 0.0).then_some(config.const_mutate_sigma),
+            grow_terminal_prob: config.grow_terminal_prob,
             early_stopping: config.early_stopping.clone(),
         },
     }
@@ -324,5 +382,87 @@ mod tests {
         };
         let sig_val = serde_json::to_value(settings_record(&sig_cfg, 0, false)).unwrap();
         assert_eq!(sig_val["fitness_sigma"], 0.5);
+    }
+
+    #[test]
+    fn v05_defaults_and_validation_rules() {
+        let cfg = GpConfig::default();
+        assert!(!cfg.covariant_parsimony);
+        assert_eq!(cfg.erc_range, None);
+        assert_eq!(cfg.p_const_mutate, 0.0);
+        assert_eq!(cfg.const_mutate_sigma, 0.1);
+        assert_eq!(cfg.grow_terminal_prob, None);
+
+        // Default settings JSON omits opt-in v0.5 fields to preserve v0.4.0 parity.
+        let default_json = serde_json::to_value(settings_record(&cfg, 1, true)).unwrap();
+        let obj = default_json.as_object().unwrap();
+        assert!(!obj.contains_key("covariant_parsimony"));
+        assert!(!obj.contains_key("erc_range"));
+        assert!(!obj.contains_key("p_const_mutate"));
+        assert!(!obj.contains_key("const_mutate_sigma"));
+        assert!(!obj.contains_key("grow_terminal_prob"));
+
+        let (x, y) = super::super::small_dataset();
+        let base = GpConfig {
+            pop_size: 4,
+            n_iter: 1,
+            init_depth: 3,
+            max_depth: Some(5),
+            ..GpConfig::default()
+        };
+
+        let valid_v05 = GpConfig {
+            covariant_parsimony: true,
+            erc_range: Some((-1.5, 2.5)),
+            p_const_mutate: 0.25,
+            const_mutate_sigma: 0.0,
+            grow_terminal_prob: Some(0.5),
+            ..base.clone()
+        };
+        assert!(valid_v05.validate(&x, &y, None, None).is_ok());
+
+        for bad_prob in [0.0, 1.0, -0.1, f64::NAN, f64::INFINITY] {
+            let cfg = GpConfig {
+                grow_terminal_prob: Some(bad_prob),
+                ..base.clone()
+            };
+            assert!(matches!(
+                cfg.validate(&x, &y, None, None),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
+
+        for bad_erc in [(2.0, 1.0), (f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+            let cfg = GpConfig {
+                erc_range: Some(bad_erc),
+                ..base.clone()
+            };
+            assert!(matches!(
+                cfg.validate(&x, &y, None, None),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
+
+        for bad_p_const in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let cfg = GpConfig {
+                p_const_mutate: bad_p_const,
+                ..base.clone()
+            };
+            assert!(matches!(
+                cfg.validate(&x, &y, None, None),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
+
+        for bad_sigma in [-0.01, f64::NAN, f64::INFINITY] {
+            let cfg = GpConfig {
+                const_mutate_sigma: bad_sigma,
+                ..base.clone()
+            };
+            assert!(matches!(
+                cfg.validate(&x, &y, None, None),
+                Err(SlimError::InvalidConfig(_))
+            ));
+        }
     }
 }

@@ -1,9 +1,10 @@
 use super::block::MAX_DELTA_DEPTH_OVERHEAD;
 use crate::algorithms::common::{effective_elites, validate_early_stopping, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
+use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
-    Result, SlimError, SlimVersion,
+    Result, SlimError, SlimOperator, SlimVersion,
 };
 use crate::utils::{
     validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
@@ -11,6 +12,20 @@ use crate::utils::{
 };
 use serde::Serialize;
 use std::path::PathBuf;
+
+/// Strategy controlling SLIM-GSGP semantic delta step sizing and block replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlimStepStrategy {
+    /// Legacy v0.4.0 uniform random step sampling (`ms ~ U(ms_lower, ms_upper)`).
+    #[default]
+    Uniform,
+    /// Bounded least-squares step fitting on unit-weight additive semantic deltas.
+    Fitted,
+    /// Bounded least-squares step fitting with residual-aware in-place block replacement
+    /// when inflation hits depth/block limits or fails to improve training fitness.
+    FittedWithReplacement,
+}
 
 /// Configuration for [`slim`](super::slim).
 #[derive(Debug, Clone)]
@@ -77,6 +92,14 @@ pub struct SlimConfig {
     pub test_elite: bool,
     /// Early-stopping and internal validation-split configuration.
     pub early_stopping: EarlyStoppingConfig,
+    /// Strategy controlling mutation step sizing and fallback block replacement.
+    pub step_strategy: SlimStepStrategy,
+    /// Whether deflate evaluates up to 2 candidate removals and keeps the strictly better one.
+    pub informed_deflate: bool,
+    /// Optional override for recursive terminal-selection probability in `Grow` trees.
+    pub grow_terminal_prob: Option<f64>,
+    /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs).
+    pub erc_range: Option<(f64, f64)>,
 }
 
 impl Default for SlimConfig {
@@ -110,8 +133,16 @@ impl Default for SlimConfig {
             tournament_size: 2,
             test_elite: true,
             early_stopping: EarlyStoppingConfig::default(),
+            step_strategy: SlimStepStrategy::Uniform,
+            informed_deflate: false,
+            grow_terminal_prob: None,
+            erc_range: None,
         }
     }
+}
+
+fn is_uniform_step_strategy(strategy: &SlimStepStrategy) -> bool {
+    *strategy == SlimStepStrategy::Uniform
 }
 
 #[derive(Debug, Serialize)]
@@ -128,6 +159,14 @@ pub(super) struct SlimSettingsExtra {
     pub(super) test_elite: bool,
     pub(super) fitness_sigma: Option<f64>,
     pub(super) early_stopping: EarlyStoppingConfig,
+    #[serde(skip_serializing_if = "is_uniform_step_strategy")]
+    pub(super) step_strategy: SlimStepStrategy,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) informed_deflate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) grow_terminal_prob: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) erc_range: Option<(f64, f64)>,
 }
 
 impl SlimConfig {
@@ -139,6 +178,12 @@ impl SlimConfig {
         x_test: Option<&Matrix>,
         y_test: Option<&[f64]>,
     ) -> Result<()> {
+        let effective_constants: &[f64] =
+            if self.tree_constants.is_empty() && self.erc_range.is_some() {
+                &[0.0]
+            } else {
+                &self.tree_constants
+            };
         validate_common_inputs(&CommonValidation {
             x_train,
             y_train,
@@ -151,12 +196,37 @@ impl SlimConfig {
             init_depth: self.init_depth,
             prob_const: self.prob_const,
             tree_functions: &self.tree_functions,
-            tree_constants: &self.tree_constants,
+            tree_constants: effective_constants,
             n_jobs: self.n_jobs,
             tournament_size: self.tournament_size,
         })?;
         validate_probability("p_inflate", self.p_inflate)?;
         validate_ms_bounds(self.ms_lower, self.ms_upper)?;
+        TreeGrowOptions {
+            grow_terminal_prob: self.grow_terminal_prob,
+            erc_range: self.erc_range,
+        }
+        .validate()?;
+        if self.step_strategy != SlimStepStrategy::Uniform {
+            if self.slim_version.operator() != SlimOperator::Sum {
+                return Err(SlimError::InvalidConfig(format!(
+                    "step_strategy {:?} requires an additive SLIM version (SLIM+SIG2, SLIM+SIG1, or SLIM+ABS), got {}",
+                    self.step_strategy, self.slim_version
+                )));
+            }
+            if !matches!(
+                self.fitness_function,
+                FitnessMetric::Builtin(FitnessKind::Rmse | FitnessKind::Mse)
+            ) || !self.minimization
+            {
+                return Err(SlimError::InvalidConfig(format!(
+                    "step_strategy {:?} requires built-in RMSE or MSE with minimization = true, got {} (minimization={})",
+                    self.step_strategy,
+                    self.fitness_function.name(),
+                    self.minimization
+                )));
+            }
+        }
         validate_fitness_direction(&self.fitness_function, self.minimization)?;
         validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
         if let Some(max_depth) = self.max_depth {
@@ -227,6 +297,10 @@ impl SlimConfig {
                 test_elite,
                 fitness_sigma: self.fitness_function.sigma(),
                 early_stopping: self.early_stopping.clone(),
+                step_strategy: self.step_strategy,
+                informed_deflate: self.informed_deflate,
+                grow_terminal_prob: self.grow_terminal_prob,
+                erc_range: self.erc_range,
             },
         }
     }
@@ -341,8 +415,81 @@ mod tests {
         let ok_r2 = SlimConfig {
             fitness_function: FitnessMetric::Builtin(FitnessKind::R2),
             minimization: false,
-            ..ok
+            ..ok.clone()
         };
         assert!(ok_r2.validate(&x, &y, None, None).is_ok());
+
+        // Fitted step strategies require additive SLIM and built-in RMSE/MSE.
+        for strategy in [
+            SlimStepStrategy::Fitted,
+            SlimStepStrategy::FittedWithReplacement,
+        ] {
+            for mul_ver in [
+                SlimVersion::MulSig2,
+                SlimVersion::MulSig1,
+                SlimVersion::MulAbs,
+            ] {
+                let bad_mul = SlimConfig {
+                    slim_version: mul_ver,
+                    step_strategy: strategy,
+                    ..ok.clone()
+                };
+                assert!(matches!(
+                    bad_mul.validate(&x, &y, None, None),
+                    Err(SlimError::InvalidConfig(_))
+                ));
+            }
+            for bad_metric in [
+                FitnessMetric::Builtin(FitnessKind::Mae),
+                FitnessMetric::Builtin(FitnessKind::MaeInt),
+                FitnessMetric::Builtin(FitnessKind::R2),
+                FitnessMetric::sigmoid_rmse(1.0).unwrap(),
+                FitnessMetric::log_loss(1.0).unwrap(),
+                FitnessMetric::custom("custom", |_, _| 0.0),
+            ] {
+                let bad_cfg = SlimConfig {
+                    slim_version: SlimVersion::PlusSig2,
+                    fitness_function: bad_metric.clone(),
+                    minimization: bad_metric.default_minimization().unwrap_or(true),
+                    step_strategy: strategy,
+                    ..ok.clone()
+                };
+                assert!(matches!(
+                    bad_cfg.validate(&x, &y, None, None),
+                    Err(SlimError::InvalidConfig(_))
+                ));
+            }
+            for good_metric in [
+                FitnessMetric::Builtin(FitnessKind::Rmse),
+                FitnessMetric::Builtin(FitnessKind::Mse),
+            ] {
+                let good_cfg = SlimConfig {
+                    slim_version: SlimVersion::PlusSig1,
+                    fitness_function: good_metric,
+                    minimization: true,
+                    step_strategy: strategy,
+                    ..ok.clone()
+                };
+                assert!(good_cfg.validate(&x, &y, None, None).is_ok());
+            }
+        }
+
+        // Invalid TreeGrowOptions rejected by SlimConfig::validate.
+        let bad_grow = SlimConfig {
+            grow_terminal_prob: Some(1.0),
+            ..ok.clone()
+        };
+        assert!(matches!(
+            bad_grow.validate(&x, &y, None, None),
+            Err(SlimError::InvalidConfig(_))
+        ));
+        let bad_erc = SlimConfig {
+            erc_range: Some((2.0, -1.0)),
+            ..ok
+        };
+        assert!(matches!(
+            bad_erc.validate(&x, &y, None, None),
+            Err(SlimError::InvalidConfig(_))
+        ));
     }
 }

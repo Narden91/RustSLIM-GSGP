@@ -13,8 +13,8 @@ Use `campaign_name`, an optional `description`, `task`, `data_dir` and `output_d
 
 | Block | Fields |
 | --- | --- |
-| `defaults` | `pop_size`, `n_iter`, `elitism`, `n_elites`, `tournament_size`, `test_fraction`, `prob_const`, `tree_functions`, `tree_constants`, `initializer`, `early_stopping` |
-| Method settings in `defaults` | `ms_lower`, `default_ms_upper`, `default_p_inflate`, `default_slim_max_depth`, `default_gp_max_depth`, `gp_p_xo`, `gp_parsimony_coefficient`, `gp_lexicographic_parsimony`, `gsgp_p_xo`, `gsgp_mutator`, `gsgp_clamp_semantics`, `copy_parent`, `reconstruct_slim`, `reconstruct_gsgp`, `allow_shallow_max_depth` |
+| `defaults` | `pop_size`, `n_iter`, `elitism`, `n_elites`, `tournament_size`, `test_fraction`, `prob_const`, `tree_functions`, `tree_constants`, `initializer`, `early_stopping`, `grow_terminal_prob`, `erc_range` |
+| Method settings in `defaults` | `ms_lower`, `default_ms_upper`, `default_p_inflate`, `default_slim_max_depth`, `default_gp_max_depth`, `gp_p_xo`, `gp_parsimony_coefficient`, `gp_lexicographic_parsimony`, `gp_covariant_parsimony`, `gsgp_p_xo`, `gsgp_mutator`, `gsgp_clamp_semantics`, `slim_step_strategy`, `slim_informed_deflate`, `copy_parent`, `reconstruct_slim`, `reconstruct_gsgp`, `allow_shallow_max_depth` |
 | Each entry in `experiments` | `id`, optional `description`, `method`, `datasets`, `objectives`, `split_seeds`, `clamp_init_depth_to_max` |
 | Grid axes | `model_seeds`, `init_depths`, `max_depths`, `slim_variants`, `p_inflates`, `ms_uppers`, `sigmas`, `imbalance_treatments` |
 | Experiment overrides | `pop_size_override`, `n_iter_override`, `reconstruct_override`, `preprocessing_override`, `early_stopping_override` |
@@ -53,7 +53,7 @@ If a previous sweep lacks the history required by the current output settings, r
 
 ## Statistical analysis
 
-After a sweep finishes (under any output profile: `minimal`, `standard`, or `full`), run `slim_campaign analyze <campaign_dir> [--metric <name>]` to write `analysis.json` and `analysis.csv`. It groups completed runs by method and variant, pairs observations by `(dataset, split_seed)`, and computes descriptive summaries (`median`, `IQR`, `mean`, `std_sample`, Student-$t$ 95% CI) plus two-sided Wilcoxon signed-rank tests with rank-biserial effect size and Holm-Bonferroni adjustment. `analysis.json` also includes automatic `secondary_metrics` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification).
+After a sweep finishes (under any output profile: `minimal`, `standard`, or `full`), run `slim_campaign analyze <campaign_dir> [--metric <name>]` to write `analysis.json` and `analysis.csv`. It groups completed runs by method and variant, pairs observations by `(dataset, split_seed)`, and computes descriptive summaries (`median`, `IQR`, `mean`, `std_sample`, Student-$t$ 95% CI), paired Wilcoxon signed-rank tests with rank-biserial effect size and Holm-Bonferroni adjustment, `split_aggregated_pairwise` (per-split median pairing when multiple model seeds share splits), a tie-corrected `friedman` / Iman-Davenport omnibus rank test with Nemenyi CD, and `per_dataset` summaries. `analysis.json` also includes automatic `secondary_metrics` (`test_r2` and `test_mae` for regression; `test_roc_auc`, `test_log_loss`, and `test_brier_score` for binary classification).
 
 ## Practical insights from v0.3.0 → v0.4.0 full sweeps
 

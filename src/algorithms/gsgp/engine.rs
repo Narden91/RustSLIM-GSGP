@@ -16,7 +16,8 @@ use crate::functions::clamp_slice_in_place;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
 use crate::tree::{
-    create_grow_random_tree, initialize_trees, EvalScratch, ExprKey, ExprNode, TreeSpec,
+    create_grow_random_tree_with_options, initialize_trees_with_options, EvalScratch, ExprKey,
+    ExprNode, TreeGrowOptions, TreeSpec,
 };
 use crate::types::{Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
@@ -92,6 +93,7 @@ struct EvolutionContext<'a> {
     needs_per_gen_test: bool,
     eager_test: bool,
     spec: TreeSpec<'a>,
+    grow_options: TreeGrowOptions,
     config: &'a GsgpConfig,
     effective_n_elites: usize,
     run_info: RunInfo,
@@ -136,6 +138,7 @@ impl<'a> EvolutionContext<'a> {
                 constants: &config.tree_constants,
                 prob_const: config.prob_const,
             },
+            grow_options: config.grow_options(),
             config,
             effective_n_elites,
             run_info: RunInfo {
@@ -335,11 +338,12 @@ fn initialize_population<R: Rng>(
     scratch_pool: &mut ScratchPool<GsgpWorkerScratch>,
     rng: &mut R,
 ) -> Result<(Vec<GsgpTree>, Vec<f64>)> {
-    let base_trees = initialize_trees(
+    let base_trees = initialize_trees_with_options(
         ctx.config.initializer,
         ctx.config.pop_size,
         ctx.config.init_depth,
         &ctx.spec,
+        ctx.grow_options,
         rng,
     );
 
@@ -390,7 +394,13 @@ fn plan_random_tree<R: Rng>(
     cache: &BoundedExprCache<CachedSem>,
     rng: &mut R,
 ) -> RandomPlan {
-    let expr = create_grow_random_tree(ctx.config.init_depth, &ctx.spec, true, rng);
+    let expr = create_grow_random_tree_with_options(
+        ctx.config.init_depth,
+        &ctx.spec,
+        true,
+        ctx.grow_options,
+        rng,
+    );
     let (depth, nodes) = expr.depth_and_node_count();
     if let Some(sem) = cache.get(&expr) {
         RandomPlan::Cached {
@@ -2112,5 +2122,105 @@ mod tests {
             live.push(node);
         }
         assert_eq!(fresh_state.node_cache.len(), NODE_TEST_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn grow_terminal_prob_erc_and_thread_invariance() {
+        let (x_train, y_train, x_test, y_test) = sample_dataset();
+
+        // 1. Thread-count invariance (n_jobs = 1 vs 4) with grow_terminal_prob & erc_range enabled.
+        for reconstruct in [true, false] {
+            let cfg_1 = GsgpConfig {
+                pop_size: 16,
+                n_iter: 6,
+                p_xo: 0.3,
+                init_depth: 4,
+                prob_const: 0.4,
+                grow_terminal_prob: Some(0.5),
+                erc_range: Some((-2.5, 2.5)),
+                reconstruct,
+                seed: 515,
+                n_jobs: 1,
+                ..GsgpConfig::default()
+            };
+            let cfg_4 = GsgpConfig {
+                n_jobs: 4,
+                ..cfg_1.clone()
+            };
+            let e1 = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_1).unwrap();
+            let e4 = gsgp(&x_train, &y_train, Some(&x_test), Some(&y_test), &cfg_4).unwrap();
+            assert_eq!(e1.fitness.unwrap().to_bits(), e4.fitness.unwrap().to_bits());
+            assert_eq!(
+                e1.test_fitness.unwrap().to_bits(),
+                e4.test_fitness.unwrap().to_bits()
+            );
+            assert_slice_bit_exact(&e1.train_semantics, &e4.train_semantics, "gsgp train");
+            assert_slice_bit_exact(
+                e1.test_semantics.as_deref().unwrap(),
+                e4.test_semantics.as_deref().unwrap(),
+                "gsgp test",
+            );
+            if reconstruct {
+                assert_slice_bit_exact(
+                    &e1.predict(&x_test).unwrap(),
+                    &e4.predict(&x_test).unwrap(),
+                    "gsgp predict",
+                );
+            }
+        }
+
+        // 2. High-D Grow initialization with grow_terminal_prob=Some(0.5) avoids 3-node collapse
+        //    and ERC sampling emits continuous constants in [-2.0, 2.0].
+        let n_cols = 200usize;
+        let rows: Vec<Vec<f64>> = (0..4)
+            .map(|r| (0..n_cols).map(|c| ((r + c) % 7) as f64 * 0.25).collect())
+            .collect();
+        let x_hi = Matrix::from_rows(&rows).unwrap();
+        let y_hi = vec![1.0, 2.0, 3.0, 4.0];
+        let hi_cfg = GsgpConfig {
+            pop_size: 40,
+            n_iter: 1,
+            init_depth: 5,
+            initializer: crate::types::InitializerKind::Grow,
+            prob_const: 0.4,
+            grow_terminal_prob: Some(0.5),
+            erc_range: Some((-2.0, 2.0)),
+            reconstruct: true,
+            seed: 88,
+            ..GsgpConfig::default()
+        };
+        let pool = cached_thread_pool(1).unwrap();
+        let ctx = EvolutionContext::new(&x_hi, &y_hi, None, None, &hi_cfg, pool.as_deref(), false);
+        let mut scratch = ScratchPool::<GsgpWorkerScratch>::new();
+        let mut rng = ChaCha8Rng::seed_from_u64(hi_cfg.seed);
+        let (pop, _) = initialize_population(&ctx, &mut scratch, &mut rng).unwrap();
+        let non_stumps = pop.iter().filter(|t| t.nodes > 3).count();
+        assert!(
+            non_stumps > 20,
+            "expected balanced grow_terminal_prob=0.5 on D=200 to avoid stumps, got {non_stumps}/40"
+        );
+
+        fn has_non_integer_const_in_range(node: &ExprNode, lo: f64, hi: f64) -> (bool, bool) {
+            match node {
+                ExprNode::Constant(c) => ((lo..=hi).contains(c), c.fract() != 0.0),
+                ExprNode::Terminal(_) => (true, false),
+                ExprNode::Binary { left, right, .. } => {
+                    let (ok_l, frac_l) = has_non_integer_const_in_range(left, lo, hi);
+                    let (ok_r, frac_r) = has_non_integer_const_in_range(right, lo, hi);
+                    (ok_l && ok_r, frac_l || frac_r)
+                }
+            }
+        }
+        let mut all_in_range = true;
+        let mut saw_frac = false;
+        for ind in &pop {
+            if let Some(GsgpNode::Base(expr)) = ind.structure.as_deref() {
+                let (ok, frac) = has_non_integer_const_in_range(expr, -2.0, 2.0);
+                all_in_range &= ok;
+                saw_frac |= frac;
+            }
+        }
+        assert!(all_in_range, "all ERC leaves must fall in [-2.0, 2.0]");
+        assert!(saw_frac, "expected continuous ERC constants");
     }
 }

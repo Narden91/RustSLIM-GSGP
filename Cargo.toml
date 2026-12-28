@@ -6,7 +6,7 @@ rust-version = "1.80"
 license = "MIT"
 readme = "README.md"
 documentation = "https://docs.rs/slim_gsgp"
-description = "Symbolic regression and binary classification with genetic programming, GSGP, and SLIM-GSGP"
+description = "FLORA: A fast, low-memory Rust library for genetic programming and search analysis (GP, GSGP, and SLIM-GSGP)"
 keywords = ["genetic-programming", "gsgp", "slim-gsgp", "evolutionary", "symbolic-regression"]
 categories = ["algorithms", "science", "mathematics"]
 exclude = [
@@ -33,6 +33,7 @@ exclude = [
     "data/classification/scene.txt",
     "data/classification/spam.txt",
     "data/classification/spect.txt",
+    "decision_log.md",
     "development/",
     "manuscript/",
     "docs/report/",

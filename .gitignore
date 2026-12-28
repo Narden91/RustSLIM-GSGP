@@ -35,3 +35,4 @@ docs/report/*
 *.swp
 .DS_Store
 Thumbs.db
+decision_log.md

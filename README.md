@@ -1,4 +1,8 @@
-# RustSLIM-GSGP
+<p align="left">
+  <img src="docs/assets/logo.svg" alt="FLORA logo" width="280">
+</p>
+
+# FLORA
 
 [![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.6.0-orange?logo=rust)](Cargo.toml)
 [![Docs](https://img.shields.io/badge/docs-docs.rs-blue?logo=docs.rs)](https://docs.rs/slim_gsgp)
@@ -6,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 [![Manuscript](https://img.shields.io/badge/manuscript-ACM%20TELO%20%28in%20prep%29-6f42c1)](#citation)
 
-Deterministic multi-threaded Rust library (`slim_gsgp`) and JSON experiment runner (`slim_campaign`) for symbolic regression and binary classification with Standard GP, Standard GSGP, and all six SLIM-GSGP variants.
+**FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis** (crate `slim_gsgp`, repository `RustSLIM-GSGP`). Includes the JSON experiment runner (`slim_campaign`) for symbolic regression and binary classification with Standard GP, Standard GSGP, and all six SLIM-GSGP variants.
 
 [Installation](#installation) · [Rust API](#fit-a-model-in-rust) · [Command Line](#run-an-experiment) · [Datasets](#datasets) · [Documentation](#documentation) · [Citation](#citation)
 
@@ -15,7 +19,7 @@ Deterministic multi-threaded Rust library (`slim_gsgp`) and JSON experiment runn
 - **Three evolutionary families**: Standard GP (linear, lexicographic, and Poli & McPhee covariant parsimony, continuous ERCs, and Gaussian constant mutation), Standard GSGP (four geometric semantic mutators, topological DAG crossover, and default `[-1e12, 1e12]` semantic clamping), and all six SLIM-GSGP variants (`SLIM+SIG2`, `SLIM+SIG1`, `SLIM+ABS`, `SLIM*SIG2`, `SLIM*SIG1`, `SLIM*ABS`) with optional dimension-invariant `Grow` sampling (`TreeGrowOptions`), least-squares step fitting, in-place block replacement (`SlimStepStrategy`), and informed deflation.
 - **Regression, binary classification, and calibration**: Overflow-safe `mse`, `rmse`, `mae`, `mae_int`, `r2`, `sigmoid_rmse`, `balanced_sigmoid_rmse`, `log_loss`, and `balanced_log_loss`, plus `softplus`-stabilized `log_loss_scores`, `brier_score_scores`, maximum-margin Youden threshold tuning (`optimal_threshold_youden`, `preprocessing.threshold_strategy: "youden"`), confusion matrices, stratified splits, feature scaling, minority encoding, and SMOTE oversampling.
 - **Leakage-free preprocessing, early stopping, and pure-Rust statistics**: Zero-leakage feature and regression target standardization (`StandardScaler`, `TargetScaler` / `preprocessing.scale_targets`), internal stratified or uniform validation splits (`EarlyStoppingConfig`) run before SMOTE and scaling across GP, GSGP, and SLIM, paired with zero-dependency `stats` (`summarize_sample` with Student-$t$ 95% CIs, exact/asymptotic `wilcoxon_signed_rank` + rank-biserial effect size, `holm_bonferroni`, and the tie-corrected `friedman_test` with Iman-Davenport $F$ and Nemenyi CD).
-- **Thread-count-invariant determinism**: Separates sequential `ChaCha8Rng` planning from Rayon parallel tiled evaluation (`TILE = 256`) and deterministic population assembly, with five runtime dependencies and runtime AVX2+FMA sigmoid / SSE4.1 `mae_int` kernels.
+- **Thread-count-invariant reproducibility**: Although GP, GSGP, and SLIM-GSGP are stochastic search methods, separating sequential `ChaCha8Rng` planning from Rayon parallel tiled evaluation (`TILE = 256`) and index-ordered assembly yields bit-for-bit identical runs across thread counts for a fixed seed on a given CPU architecture, with five runtime dependencies and runtime AVX2+FMA sigmoid / SSE4.1 `mae_int` kernels.
 - **Model inspection and Search Trajectory Networks (STNs)**: Exact IEEE-754-safe expression simplification, infix/LaTeX/DOT/tree formatters, GP and SLIM explainability with algebraic-intron-filtered feature counts (`effective_count`), exact leave-one-block-out (LOO) block ablation, and native Genotype, Phenotype, and Structural STNs.
 - **Reproducible experiment runner**: Validate (with diagnostic warnings), run, slice, resume, and run multi-metric statistical analyses on single experiments or sweeps via `slim_campaign` (`--version`, `analyze --metric`) with SHA-256 dataset and split hashes, generation histories, and reloadable models.
 
@@ -234,19 +238,20 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 | Single-run JSON configuration fields | [docs/configuration.md](docs/configuration.md) |
 | Multi-seed repeats and experiment sweeps | [docs/sweeps.md](docs/sweeps.md) |
 | Campaign insights (v0.3.0 → v0.4.0 fixes & benchmarks) | [docs/campaign-insights.md](docs/campaign-insights.md) |
-| Output layout, confusion matrices, tree plotting, and determinism | [docs/results.md](docs/results.md) |
+| Output layout, confusion matrices, tree plotting, and reproducibility | [docs/results.md](docs/results.md) |
 | Dataset formatting, split strategies, and Liver / TELO presets | [docs/datasets.md](docs/datasets.md) · [data/README.md](data/README.md) |
 | Study figures and release reproduction | [docs/plotting.md](docs/plotting.md) · [docs/reproduction.md](docs/reproduction.md) |
 | Third-party dataset attributions and redistribution terms | [docs/redistribution.md](docs/redistribution.md) |
+| Contributing and engine invariants | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ## Citation
 
-If you use `RustSLIM-GSGP` (`slim_gsgp`) in academic work, cite the software and accompanying manuscript (update the venue and DOI once published):
+If you use `FLORA` (crate `slim_gsgp`) in academic work, cite the software and accompanying manuscript (update the venue and DOI once published):
 
 ```bibtex
-@software{nardone2026rustslimgsgp,
+@software{nardone2026flora,
   author  = {Nardone, Emanuele},
-  title   = {RustSlimGSGP: Deterministic Multi-Threaded SLIM-GSGP with Block Ablation and Search Trajectory Networks},
+  title   = {FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis},
   year    = {2026},
   version = {0.6.0},
   note    = {Rust crate \texttt{slim\_gsgp}; manuscript in preparation for ACM Trans. Evol. Learn. Optim.}

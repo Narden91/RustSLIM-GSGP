@@ -227,6 +227,17 @@ pub(super) fn format_float(val: f64, precision: usize) -> String {
     s
 }
 
+/// Formats a formula constant like [`format_float`], but prints every digit when rounding would
+/// move it across the protected-division threshold and so change the value of the formula.
+fn format_constant(val: f64, precision: usize) -> String {
+    let s = format_float(val, precision);
+    if s.parse::<f64>().is_ok_and(is_safe_divisor) == is_safe_divisor(val) {
+        s
+    } else {
+        val.to_string()
+    }
+}
+
 /// Formats a floating-point literal for LaTeX math mode.
 pub(super) fn format_float_latex(val: f64, precision: usize) -> String {
     if val.is_nan() {
@@ -239,7 +250,7 @@ pub(super) fn format_float_latex(val: f64, precision: usize) -> String {
             "-\\infty".to_string()
         };
     }
-    let s = format_float(val, precision);
+    let s = format_constant(val, precision);
     if let Some((mantissa, exp)) = s.split_once('e') {
         format!("{mantissa} \\times 10^{{{exp}}}")
     } else {
@@ -336,7 +347,7 @@ fn needs_parens_right(
             }
             if latex_mode
                 && parent_op == FunctionOp::Divide
-                && format_float(*c, precision).contains('e')
+                && format_constant(*c, precision).contains('e')
             {
                 return true;
             }
@@ -386,7 +397,7 @@ fn format_expr_raw(expr: &ExprNode, opts: &FormatOptions<'_>, latex: bool) -> St
                 ExprNode::Constant(c) if latex => {
                     out.push_str(&format_float_latex(*c, opts.precision));
                 }
-                ExprNode::Constant(c) => out.push_str(&format_float(*c, opts.precision)),
+                ExprNode::Constant(c) => out.push_str(&format_constant(*c, opts.precision)),
                 ExprNode::Binary { op, left, right } => {
                     if !latex && *op == FunctionOp::Divide && !opts.unicode {
                         out.push_str("pdiv(");
@@ -469,7 +480,7 @@ pub fn format_expr_latex(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
 pub(super) fn expr_node_label(node: &ExprNode, opts: &FormatOptions<'_>) -> String {
     match node {
         ExprNode::Terminal(idx) => feature_name(*idx, opts).into_owned(),
-        ExprNode::Constant(c) => format_float(*c, opts.precision),
+        ExprNode::Constant(c) => format_constant(*c, opts.precision),
         ExprNode::Binary { op, .. } => match op {
             FunctionOp::Add => "+".to_string(),
             FunctionOp::Subtract => "-".to_string(),

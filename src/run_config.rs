@@ -19,7 +19,9 @@ use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Result,
     SlimError, SlimOperator, SlimVersion,
 };
-use crate::utils::{validate_ms_bounds, validate_probability, MAX_INIT_DEPTH, MAX_TOURNAMENT_SIZE};
+use crate::utils::{
+    validate_ms_bounds, validate_probability, MAX_INIT_DEPTH, MAX_POP_SIZE, MAX_TOURNAMENT_SIZE,
+};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -864,6 +866,12 @@ fn validate_common_evolution_params(p: &CommonEvolutionParams<'_>) -> Result<()>
             "pop_size must be at least 1".into(),
         ));
     }
+    if p.pop_size > MAX_POP_SIZE {
+        return Err(SlimError::InvalidConfig(format!(
+            "pop_size must be at most {MAX_POP_SIZE}, got {}",
+            p.pop_size
+        )));
+    }
     if p.n_iter == 0 {
         return Err(SlimError::InvalidConfig("n_iter must be at least 1".into()));
     }
@@ -1157,7 +1165,7 @@ pub struct PreprocessingConfig {
     pub scale_features: bool,
     /// Standardize regression targets using training-only mean and population std, and
     /// inverse-transform predictions back to original target units for reporting (regression only,
-    /// default: `false`).
+    /// default: `false`). Early-stopping `min_delta` and `target_fitness` stay in original units.
     #[serde(default)]
     pub scale_targets: bool,
     /// Re-encode binary labels so the minority class is `1.0` (classification only, default: `false`).
@@ -1729,8 +1737,18 @@ fn is_fixed_threshold(strategy: &ThresholdStrategy) -> bool {
     *strategy == ThresholdStrategy::FixedZeroFive
 }
 
+/// Largest campaign grid that is expanded; bigger grids are almost surely configuration mistakes.
+const MAX_GRID_RUNS: usize = 10_000_000;
+
+/// Revision of the numerical results, included in the execution hash.
+///
+/// Increase it when a code change alters the results of an unchanged configuration, so that
+/// resume reports older runs as mismatches and does not mix them with new ones.
+const RESULTS_REVISION: u32 = 1;
+
 #[derive(Serialize)]
 struct CanonicalExecutionParams<'a> {
+    results_revision: u32,
     key_canonical: &'a str,
     task: &'static str,
     split_strategy: &'static str,
@@ -2321,6 +2339,7 @@ impl SingleRunConfig {
         let gp_covariant_parsimony = is_gp && self.gp_covariant_parsimony;
 
         let payload = CanonicalExecutionParams {
+            results_revision: RESULTS_REVISION,
             key_canonical: &key_canonical,
             task: self.task.as_str(),
             split_strategy: self.effective_split_strategy().as_str(),
@@ -3093,6 +3112,11 @@ impl ExperimentGridSpec {
             if pop_size == 0 {
                 return Err(SlimError::InvalidConfig(format!(
                     "experiment '{ctx}': pop_size_override must be at least 1"
+                )));
+            }
+            if pop_size > MAX_POP_SIZE {
+                return Err(SlimError::InvalidConfig(format!(
+                    "experiment '{ctx}': pop_size_override must be at most {MAX_POP_SIZE}, got {pop_size}"
                 )));
             }
             if defaults.elitism && defaults.n_elites >= pop_size {
@@ -4086,11 +4110,19 @@ impl CampaignConfig {
                 })?;
         }
 
+        if total_estimated > MAX_GRID_RUNS {
+            return Err(SlimError::InvalidConfig(format!(
+                "campaign grid has {total_estimated} runs, more than the maximum of {MAX_GRID_RUNS}"
+            )));
+        }
+        // Reserve modestly: each spec is large and shared runs can shrink the final count.
+        let reserve = total_estimated.min(65_536);
+
         let mut state = CampaignExpandState {
             campaign: self,
-            runs: Vec::with_capacity(total_estimated),
-            exec_hashes: Vec::with_capacity(total_estimated),
-            index_by_key: HashMap::with_capacity(total_estimated),
+            runs: Vec::with_capacity(reserve),
+            exec_hashes: Vec::with_capacity(reserve),
+            index_by_key: HashMap::with_capacity(reserve),
             json_buf: Vec::with_capacity(320),
         };
 

@@ -1,6 +1,6 @@
 # Datasets
 
-Use commas or whitespace between numeric columns. Put the target last. The reader treats a first row with nonnumeric fields as a header.
+Use commas or whitespace between numeric columns. Put the target last. The reader treats a first row with nonnumeric fields as a header. It also treats a first row of at least four consecutive integers starting at 0 or 1 as column numbers, even if one number is skipped before the last column (`0,1,2,4`). If your first data row looks like that, add a header line.
 
 | Task | Directory | Example |
 | --- | --- | --- |

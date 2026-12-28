@@ -253,7 +253,8 @@ fn scaled_euclid_dist(a: &[f64], b: &[f64]) -> f64 {
 
 #[inline]
 fn finish_euclid(sq: f64, a: &[f64], b: &[f64]) -> f64 {
-    if sq.is_finite() {
+    // Below 1e-280 the squared differences may have underflowed.
+    if sq.is_finite() && sq >= 1e-280 {
         sq.sqrt()
     } else {
         scaled_euclid_dist(a, b)

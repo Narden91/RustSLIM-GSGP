@@ -3022,3 +3022,318 @@ fn v05_campaign_analyze_friedman_split_aggregation_per_dataset_and_csv_compat() 
     assert!(stdout.contains("split_aggregated_pairwise"));
     assert!(stdout.contains("friedman:"));
 }
+
+/// Two-experiment regression campaign (SLIM and GP on one dataset) for filtered-run tests.
+fn two_slice_campaign(root: &Path, n_iter: usize) -> CampaignConfig {
+    let data_dir = root.join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    let mut cfg = build_regression_campaign(
+        &data_dir,
+        &root.join("out"),
+        ExecutionMode::Threads,
+        OutputConfig::with_profile(OutputProfile::Minimal),
+    );
+    cfg.defaults.n_iter = n_iter;
+    cfg.experiments = vec![
+        ExperimentGridSpec {
+            datasets: vec!["reg_header".into()],
+            slim_variants: vec![SlimVersion::PlusSig2],
+            objectives: vec![ObjectiveKind::Rmse],
+            split_seeds: vec![1, 2, 3],
+            ..empty_grid("S", MethodKind::Slim)
+        },
+        ExperimentGridSpec {
+            datasets: vec!["reg_header".into()],
+            objectives: vec![ObjectiveKind::Rmse],
+            max_depths: vec![Some(6)],
+            init_depths: vec![4],
+            split_seeds: vec![1, 2, 3],
+            ..empty_grid("G", MethodKind::Gp)
+        },
+    ];
+    cfg
+}
+
+fn run_slice(cfg: &CampaignConfig, id: &str) -> slim_gsgp::campaign::CampaignReport {
+    let filter = slim_gsgp::RunFilter {
+        experiments: vec![id.into()],
+        ..Default::default()
+    };
+    slim_gsgp::campaign::run_campaign_filtered(cfg, &filter, &CampaignRunnerOptions::default())
+        .expect("filtered run")
+}
+
+fn read_manifest(out_dir: &Path) -> CampaignManifest {
+    serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap()).unwrap()
+}
+
+fn count_status(manifest: &CampaignManifest, status: AttemptStatus) -> usize {
+    manifest.rows.iter().filter(|r| r.status == status).count()
+}
+
+#[test]
+fn filtered_run_marks_rows_made_with_other_settings() {
+    let tmp = TempDir::new("slice_stale");
+    let out = tmp.path().join("out");
+    let old = two_slice_campaign(tmp.path(), 2);
+    let new = two_slice_campaign(tmp.path(), 4);
+
+    run_slice(&old, "S");
+    for _ in 0..2 {
+        run_slice(&new, "G");
+        let manifest = read_manifest(&out);
+        assert_eq!(manifest.rows.len(), 6);
+        assert_eq!(count_status(&manifest, AttemptStatus::Completed), 3);
+        assert_eq!(
+            count_status(&manifest, AttemptStatus::ConfigurationMismatch),
+            3
+        );
+        // The mismatch must survive the ledger overlay that `status` and `analyze` apply.
+        let status = load_campaign_status(&out).unwrap();
+        assert_eq!(status.status_counts["CONFIGURATION_MISMATCH"], 3);
+        assert!(summarize_campaign(&out).unwrap().pairwise.is_empty());
+    }
+    // Repeating the filtered run does not add more mismatch records.
+    let records = read_attempt_records(&out.join("attempts.jsonl"));
+    assert_eq!(records.len(), 3 + 3 + 3);
+
+    // Restoring the settings and running the same filter accepts the rows again.
+    assert_eq!(run_slice(&old, "S").skipped_existing, 3);
+}
+
+#[test]
+fn filtered_run_keeps_finished_rows_of_interrupted_and_parallel_runs() {
+    let tmp = TempDir::new("slice_merge");
+    let out = tmp.path().join("out");
+    let cfg = two_slice_campaign(tmp.path(), 2);
+    run_slice(&cfg, "G");
+
+    // A killed coordinator leaves finished fits in the ledger but not in the manifest.
+    let mut manifest = read_manifest(&out);
+    for row in &mut manifest.rows {
+        row.status = AttemptStatus::Submitted;
+        row.latest_attempt = 0;
+        row.summary = None;
+    }
+    fs::write(
+        out.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    run_slice(&cfg, "S");
+    let manifest = read_manifest(&out);
+    assert_eq!(count_status(&manifest, AttemptStatus::Completed), 6);
+    assert!(manifest.rows.iter().all(|r| r.summary.is_some()));
+
+    // Parallel filtered runs in one folder keep the rows of both, whichever ends last.
+    for round in 0..5 {
+        let mut cfg = cfg.clone();
+        cfg.output_dir = tmp.path().join(format!("parallel{round}"));
+        cfg.splits_dir = Some(out.join("splits"));
+        std::thread::scope(|s| {
+            s.spawn(|| run_slice(&cfg, "S"));
+            s.spawn(|| run_slice(&cfg, "G"));
+        });
+        let manifest = read_manifest(&cfg.output_dir);
+        assert_eq!(count_status(&manifest, AttemptStatus::Completed), 6);
+        let csv = fs::read_to_string(cfg.output_dir.join("results.csv")).unwrap();
+        assert_eq!(csv.lines().count(), 7);
+        assert!(!cfg.output_dir.join("manifest.lock").exists());
+    }
+}
+
+#[test]
+fn resume_skips_cut_off_ledger_line_but_rejects_other_damage() {
+    let tmp = TempDir::new("torn_ledger");
+    let out = tmp.path().join("out");
+    let cfg = two_slice_campaign(tmp.path(), 2);
+    run_campaign(&cfg).unwrap();
+
+    let ledger = out.join("attempts.jsonl");
+    let full = fs::read(&ledger).unwrap();
+    fs::write(&ledger, &full[..full.len() - 40]).unwrap();
+    fs::remove_file(out.join("manifest.json")).unwrap();
+
+    // Without a manifest every run is fitted again, which appends after the cut-off line.
+    let report = run_campaign(&cfg).unwrap();
+    assert_eq!(report.completed, 6);
+    let status = load_campaign_status(&out).unwrap();
+    assert_eq!(status.total_attempts, 5 + 6);
+
+    fs::write(&ledger, b"not json\n").unwrap();
+    assert!(matches!(
+        run_campaign(&cfg),
+        Err(SlimError::Serialization(_))
+    ));
+}
+
+#[test]
+fn restored_config_reuses_finished_early_stopped_runs() {
+    let tmp = TempDir::new("restore_early_stopped");
+    let mut cfg = two_slice_campaign(tmp.path(), 10);
+    cfg.output.save_per_gen = Some(true);
+    cfg.defaults.early_stopping = EarlyStoppingConfig {
+        patience: Some(1),
+        min_delta: 1e6,
+        ..EarlyStoppingConfig::default()
+    };
+    assert_eq!(run_campaign(&cfg).unwrap().completed, 6);
+
+    let mut changed = cfg.clone();
+    changed.defaults.n_iter = 11;
+    assert_eq!(run_campaign(&changed).unwrap().configuration_mismatch, 6);
+    assert_eq!(run_campaign(&cfg).unwrap().skipped_existing, 6);
+}
+
+#[test]
+fn scaled_targets_report_and_compare_fitness_in_original_units() {
+    let tmp = TempDir::new("scaled_units");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut csv = String::from("x0,x1,y\n");
+    for i in 0..60 {
+        let t = i as f64 * 0.21;
+        let (a, b) = (t.sin() * 2.0, (t * 0.7).cos());
+        csv.push_str(&format!("{a},{b},{}\n", 5000.0 + 1000.0 * (a * b + a)));
+    }
+    fs::write(data_dir.join("big.csv"), csv).unwrap();
+
+    let run = |label: &str, edit: &dyn Fn(&mut SingleRunConfig)| {
+        let mut cfg =
+            SingleRunConfig::regression_template("big", &data_dir, tmp.path().join(label));
+        cfg.pop_size = 20;
+        cfg.n_iter = 6;
+        cfg.preprocessing.scale_targets = true;
+        cfg.output = OutputConfig {
+            per_gen_precision: Some(17),
+            ..OutputConfig::with_profile(OutputProfile::Standard)
+        };
+        edit(&mut cfg);
+        let text = serde_json::to_string(&cfg).unwrap();
+        let ConfigRunOutput::Single(res) = run_from_config_str(&text).unwrap() else {
+            panic!("expected a single run");
+        };
+        assert_eq!(res.status, AttemptStatus::Completed, "{:?}", res.validation);
+        let dir = tmp.path().join(label).join(
+            res.artifact_dir
+                .clone()
+                .unwrap_or_else(|| format!("runs/big/{}", res.run_id)),
+        );
+        let per_gen = fs::read_to_string(dir.join("per_gen.csv")).unwrap();
+        let last_objective: f64 = per_gen
+            .lines()
+            .last()
+            .and_then(|l| l.split(',').nth(1))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let saved = fs::read_to_string(dir.join("result.json")).unwrap();
+        (*res, last_objective, saved)
+    };
+    let train = |res: &RunResult| match &res.metrics {
+        slim_gsgp::campaign::TaskMetrics::Regression { train, .. } => train.clone(),
+        _ => panic!("expected regression metrics"),
+    };
+
+    for objective in [
+        ObjectiveKind::Rmse,
+        ObjectiveKind::Mse,
+        ObjectiveKind::Mae,
+        ObjectiveKind::R2,
+    ] {
+        let (res, last, _) = run(objective.as_str(), &|c| c.objective = objective);
+        let m = train(&res);
+        let expected = match objective {
+            ObjectiveKind::Rmse => m.rmse,
+            ObjectiveKind::Mse => m.rmse * m.rmse,
+            ObjectiveKind::Mae => m.mae,
+            _ => m.r2,
+        };
+        assert!(
+            (last - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+            "{objective:?}: per_gen {last}, final {expected}"
+        );
+    }
+
+    // A target in original units is not met by a standardized error of about 1.
+    let (res, _, saved) = run("strict", &|c| c.early_stopping.target_fitness = Some(10.0));
+    assert!(!res.early_stopped);
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["config"]["early_stopping"]["target_fitness"], 10.0);
+    let (res, _, _) = run("loose", &|c| c.early_stopping.target_fitness = Some(1e5));
+    assert_eq!(res.stop_reason, StopReason::TargetReached);
+
+    let (res, _, _) = run("validation", &|c| {
+        c.early_stopping.validation_fraction = Some(0.3);
+    });
+    assert!(res.validation_fitness.unwrap() > 20.0, "{res:?}");
+}
+
+#[test]
+fn huge_generation_limit_with_target_does_not_abort() {
+    let tmp = TempDir::new("huge_n_iter");
+    let data_dir = tmp.path().join("data");
+    write_synthetic_regression_datasets(&data_dir);
+    let mut cfg =
+        SingleRunConfig::regression_template("reg_header", &data_dir, tmp.path().join("out"));
+    cfg.pop_size = 8;
+    cfg.n_iter = 1_000_000_000_000_000_000;
+    cfg.early_stopping.target_fitness = Some(1e9);
+    let res = execute_single_run(
+        &cfg,
+        &slim_gsgp::campaign::SingleRunExecutionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.stop_reason, StopReason::TargetReached);
+}
+
+#[test]
+fn jump_in_last_column_is_data_and_skipped_id_is_header() {
+    let tmp = TempDir::new("index_header");
+    let path = tmp.path().join("t.csv");
+    for (first, is_header) in [
+        ("1,2,3,10", false),
+        ("1,2,3,6", false),
+        ("1,2,3,5", true),
+        ("0,1,2,3", true),
+    ] {
+        fs::write(&path, format!("{first}\n5,6,7,8\n")).unwrap();
+        assert_eq!(
+            slim_gsgp::campaign::detect_csv_has_header(&path).unwrap(),
+            is_header,
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn interrupted_rerun_does_not_take_over_results_of_old_settings() {
+    let tmp = TempDir::new("rerun_interrupted");
+    let out = tmp.path().join("out");
+    run_slice(&two_slice_campaign(tmp.path(), 2), "S");
+
+    // A read-only ledger stops the rerun after the manifest is written and before any fit.
+    let new = two_slice_campaign(tmp.path(), 4);
+    let mut rerun = new.clone();
+    rerun.execution.resume = false;
+    let filter = slim_gsgp::RunFilter {
+        experiments: vec!["S".into()],
+        ..Default::default()
+    };
+    let ledger = out.join("attempts.jsonl");
+    let writable = fs::metadata(&ledger).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&ledger, read_only).unwrap();
+    let options = CampaignRunnerOptions::default();
+    slim_gsgp::campaign::run_campaign_filtered(&rerun, &filter, &options).unwrap_err();
+    fs::set_permissions(&ledger, writable).unwrap();
+
+    run_slice(&new, "G");
+    let manifest = read_manifest(&out);
+    assert_eq!(count_status(&manifest, AttemptStatus::Completed), 3);
+    assert_eq!(count_status(&manifest, AttemptStatus::Submitted), 3);
+    // The interrupted fits run now instead of being skipped with the old metrics.
+    assert_eq!(run_slice(&new, "S").skipped_existing, 0);
+}

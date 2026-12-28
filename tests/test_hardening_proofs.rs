@@ -736,3 +736,91 @@ fn stats_observers_control_flow_break_and_memory_estimators_hold() {
     assert!(m_gsgp.total_estimated_bytes > 0 && m_gsgp.baseline_8pn_bytes > 0);
     assert!(m_slim.total_estimated_bytes > 0 && m_slim.baseline_8pn_bytes > 0);
 }
+
+#[test]
+fn scalers_treat_rounding_noise_as_constant() {
+    use slim_gsgp::classification::TargetScaler;
+    let noisy = [0.1 + 0.2, 0.3, 0.3];
+    let scaler =
+        StandardScaler::fit(&Matrix::from_col_major(3, 1, noisy.to_vec()).unwrap()).unwrap();
+    assert_eq!(scaler.stds, vec![1.0]);
+    let out = scaler
+        .transform(&Matrix::from_col_major(1, 1, vec![0.31]).unwrap())
+        .unwrap();
+    assert!((out.col(0)[0] - 0.01).abs() < 1e-12);
+    assert_eq!(TargetScaler::fit(&noisy).unwrap().std, 1.0);
+
+    // Small but real spread is still scaled.
+    let tiny = TargetScaler::fit(&[1e-200, 2e-200]).unwrap();
+    assert!((tiny.std / 5e-201 - 1.0).abs() < 1e-9);
+    let close = TargetScaler::fit(&[1.0, 1.0 + 1e-12]).unwrap();
+    assert!((close.std / 5e-13 - 1.0).abs() < 1e-3);
+}
+
+#[test]
+fn error_metrics_survive_extreme_magnitudes() {
+    use slim_gsgp::diversity::gsgp_pop_div_from_vectors;
+    use slim_gsgp::fitness::{mae, mae_int, rmse};
+    let big = [1e308; 4];
+    let zero = [0.0; 4];
+    for value in [mae(&big, &zero), mae_int(&big, &zero)] {
+        assert!((value / 1e308 - 1.0).abs() < 1e-12, "{value}");
+    }
+    assert!(mae(&[f64::INFINITY, 1.0], &[0.0, 0.0]).is_infinite());
+    assert!((rmse(&[1e-170; 5], &[0.0; 5]) / 1e-170 - 1.0).abs() < 1e-12);
+    assert_eq!(rmse(&big, &big), 0.0);
+    let div = gsgp_pop_div_from_vectors(&[&[0.0], &[1e-200]]);
+    assert!((div / 5e-201 - 1.0).abs() < 1e-12, "{div}");
+}
+
+#[test]
+fn oversized_population_and_grid_are_config_errors() {
+    let x = Matrix::from_col_major(3, 1, vec![1.0, 2.0, 3.0]).unwrap();
+    let y = [1.0, 2.0, 3.0];
+    let gp_cfg = GpConfig {
+        pop_size: usize::MAX,
+        ..GpConfig::default()
+    };
+    let gsgp_cfg = GsgpConfig {
+        pop_size: usize::MAX,
+        ..GsgpConfig::default()
+    };
+    let slim_cfg = SlimConfig {
+        pop_size: usize::MAX,
+        ..SlimConfig::default()
+    };
+    let is_config_err = |e: Option<SlimError>| matches!(e, Some(SlimError::InvalidConfig(_)));
+    assert!(is_config_err(gp(&x, &y, None, None, &gp_cfg).err()));
+    assert!(is_config_err(gsgp(&x, &y, None, None, &gsgp_cfg).err()));
+    assert!(is_config_err(slim(&x, &y, None, None, &slim_cfg).err()));
+
+    let mut campaign = CampaignConfig::regression_sweep_template("data", "out");
+    campaign.experiments[0].split_seeds = (0..4_000).collect();
+    campaign.experiments[0].model_seeds = (0..4_000).collect();
+    let err = campaign.expand_runs().unwrap_err();
+    assert!(err.to_string().contains("more than the maximum"), "{err}");
+}
+
+#[test]
+fn accepted_block_replacements_are_not_fallbacks() {
+    let n = 40;
+    let x0: Vec<f64> = (0..n).map(|i| (i as f64 * 0.3).sin() * 3.0).collect();
+    let y: Vec<f64> = x0.iter().map(|v| v * v + 2.0 * v).collect();
+    let x = Matrix::from_col_major(n, 1, x0).unwrap();
+    let cfg = SlimConfig {
+        pop_size: 40,
+        n_iter: 30,
+        init_depth: 2,
+        max_depth: Some(8),
+        p_inflate: 1.0,
+        step_strategy: SlimStepStrategy::FittedWithReplacement,
+        slim_version: SlimVersion::PlusSig2,
+        ..SlimConfig::default()
+    };
+    let (_, stats) = slim_with_stats(&x, &y, None, None, &cfg).unwrap();
+    // With this strategy every fallback copies its parent, so copies bound the fallbacks.
+    assert!(stats.total_fallbacks() > 0);
+    for g in &stats.generations {
+        assert!(g.fallbacks <= g.copies, "{g:?}");
+    }
+}

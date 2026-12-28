@@ -13,6 +13,9 @@ pub(crate) const MAX_INIT_DEPTH: usize = 20;
 /// Maximum permitted tournament size, guarding against degenerate sampling loops.
 pub(crate) const MAX_TOURNAMENT_SIZE: usize = 100_000;
 
+/// Maximum permitted population size, so a mistyped value is an error and not an aborted allocation.
+pub(crate) const MAX_POP_SIZE: usize = 10_000_000;
+
 const MAX_CACHED_POOLS: usize = 16;
 
 static RUN_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -382,6 +385,12 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
         return Err(SlimError::InvalidConfig(
             "pop_size must be at least 1".into(),
         ));
+    }
+    if v.pop_size > MAX_POP_SIZE {
+        return Err(SlimError::InvalidConfig(format!(
+            "pop_size must be at most {MAX_POP_SIZE}, got {}",
+            v.pop_size
+        )));
     }
     if v.n_iter == 0 {
         return Err(SlimError::InvalidConfig(

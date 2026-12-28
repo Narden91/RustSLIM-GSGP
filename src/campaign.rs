@@ -36,8 +36,8 @@ use crate::fitness::{balanced_sigmoid_rmse, r2_score, rmse, sigmoid_rmse};
 use crate::fs_io::{ensure_parent_dir, load_json, save_json_atomic, write_atomic};
 use crate::run_config::{
     CampaignConfig, CampaignExpansionSummary, ConfigDocument, ExecutionMode, ImbalanceTreatment,
-    MethodKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig, SplitStrategy,
-    TaskKind, ThresholdStrategy,
+    MethodKind, ObjectiveKind, ResolvedOutputConfig, RunFilter, RunKey, RunSpec, SingleRunConfig,
+    SplitStrategy, TaskKind, ThresholdStrategy,
 };
 use crate::stats::{
     friedman_test, holm_bonferroni, summarize_sample, wilcoxon_signed_rank, FriedmanResult,
@@ -53,7 +53,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as _};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write as _};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -506,7 +506,8 @@ pub struct RunResult {
     /// Generation index of the selected elite (best validation generation, or final generation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_generation: Option<usize>,
-    /// Best validation fitness observed when validation-based selection was active.
+    /// Best validation fitness observed when validation-based selection was active, in original
+    /// target units.
     #[serde(default, with = "crate::fs_io::opt_f64_serde")]
     pub validation_fitness: Option<f64>,
     /// Final generation completed during this run.
@@ -675,7 +676,7 @@ pub struct ManifestRow {
     pub key: RunKey,
     /// Latest known status for this run.
     pub status: AttemptStatus,
-    /// Highest attempt number recorded for this run (`0` if never attempted).
+    /// Highest attempt number recorded or queued for this run (`0` before its first attempt ends).
     pub latest_attempt: u32,
     /// Relative artifact directory path under the campaign output directory (empty if disabled).
     pub artifact_dir: String,
@@ -1015,7 +1016,10 @@ pub fn detect_csv_has_header(path: &Path) -> Result<bool> {
 }
 
 /// Detects plain unsigned-integer column-index headers such as `0,1,2,...,N-1` or `1,2,3,...,N`
-/// (allowing a skipped final target column ID such as `...,625,627` in `ppb.txt`).
+/// (allowing one skipped ID before the target column, such as `...,625,627` in `ppb.txt`).
+///
+/// A larger jump, such as `1,2,3,10`, is a data row. A data row such as `1,2,3,4` cannot be told
+/// apart from a header.
 fn is_numeric_index_header<'a, I>(fields: I) -> bool
 where
     I: IntoIterator<Item = &'a str>,
@@ -1043,7 +1047,8 @@ where
         .iter()
         .enumerate()
         .all(|(idx, &v)| v == start + idx as u64);
-    prefix_contiguous && ints[n_prefix] > ints[n_prefix - 1]
+    let step = ints[n_prefix].saturating_sub(ints[n_prefix - 1]);
+    prefix_contiguous && (1..=2).contains(&step)
 }
 
 fn table_options_for_first_line(path: &Path, slice: &str) -> Option<DelimitedOptions> {
@@ -1613,7 +1618,8 @@ impl PerGenCapture {
             0
         };
         Self {
-            rows: Vec::with_capacity(capacity),
+            // `n_iter` can be a huge upper limit when early stopping is on.
+            rows: Vec::with_capacity(capacity.min(4096)),
             last_test_scores: None,
             n_iter,
             task,
@@ -1714,6 +1720,28 @@ impl PerGenCapture {
             }
         }
     }
+}
+
+/// Converts a fitness value of `objective` from standardized target units to original units.
+fn fitness_to_original_units(scaler: &TargetScaler, objective: ObjectiveKind, v: f64) -> f64 {
+    match objective {
+        ObjectiveKind::Rmse | ObjectiveKind::Mae | ObjectiveKind::MaeInt => v * scaler.std,
+        ObjectiveKind::Mse => v * scaler.std * scaler.std,
+        // R2 does not depend on the target scale. The others are classification objectives.
+        _ => v,
+    }
+}
+
+/// Converts a fitness threshold of `objective` from original target units to standardized units.
+///
+/// Values that overflow saturate, because the engines reject a non-finite threshold.
+fn threshold_to_scaled_units(scaler: &TargetScaler, objective: ObjectiveKind, v: f64) -> f64 {
+    let scaled = match objective {
+        ObjectiveKind::Rmse | ObjectiveKind::Mae | ObjectiveKind::MaeInt => v / scaler.std,
+        ObjectiveKind::Mse => v / scaler.std / scaler.std,
+        _ => v,
+    };
+    scaled.clamp(f64::MIN, f64::MAX)
 }
 
 fn check_per_gen_finite(save_per_gen: bool, rows: &[PerGenRow]) -> Option<bool> {
@@ -2124,6 +2152,25 @@ fn execute_single_run_inner(
     let x_test_evo = need_test_during_evolution.then_some(&x_test_proc);
     let y_test_evo = need_test_during_evolution.then_some(y_test_raw.as_slice());
 
+    // Users set thresholds in original units, but the engines see standardized targets. Only the
+    // engine copy changes: `effective_config` is saved to result.json.
+    let objective = effective_config.objective;
+    let mut engine_early_stopping = effective_config.early_stopping.clone();
+    if val_data_ref.is_some() {
+        engine_early_stopping.validation_fraction = None;
+    }
+    if let Some(ts) = &target_scaler {
+        engine_early_stopping.min_delta =
+            threshold_to_scaled_units(ts, objective, engine_early_stopping.min_delta);
+        engine_early_stopping.target_fitness = engine_early_stopping
+            .target_fitness
+            .map(|v| threshold_to_scaled_units(ts, objective, v));
+    }
+    let to_original = |v: f64| match &target_scaler {
+        Some(ts) => fitness_to_original_units(ts, objective, v),
+        None => v,
+    };
+
     let mut capture = PerGenCapture::new(
         effective_config.n_iter,
         effective_config.task,
@@ -2138,9 +2185,7 @@ fn execute_single_run_inner(
         MethodKind::Slim => {
             let mut slim_cfg = effective_config.to_slim_config()?;
             slim_cfg.test_elite = need_test_during_evolution;
-            if val_data_ref.is_some() {
-                slim_cfg.early_stopping.validation_fraction = None;
-            }
+            slim_cfg.early_stopping = engine_early_stopping;
             let (ind, stats) = slim_with_validation_and_observer_and_stats(
                 x_fit_ref,
                 y_fit_ref,
@@ -2154,7 +2199,7 @@ fn execute_single_run_inner(
                     capture.record(
                         GenerationObservation {
                             generation: snap.generation,
-                            elite_train_fitness: snap.elite.fitness,
+                            elite_train_fitness: snap.elite.fitness.map(to_original),
                             elite_test_predictions: snap.elite_test_predictions,
                             elite_nodes: snap.elite.nodes_count,
                             elite_depth: snap.elite.depth,
@@ -2172,9 +2217,7 @@ fn execute_single_run_inner(
         MethodKind::Gsgp => {
             let mut gsgp_cfg = effective_config.to_gsgp_config()?;
             gsgp_cfg.test_elite = need_test_during_evolution;
-            if val_data_ref.is_some() {
-                gsgp_cfg.early_stopping.validation_fraction = None;
-            }
+            gsgp_cfg.early_stopping = engine_early_stopping;
             let (tree, stats) = gsgp_with_validation_and_observer_and_stats(
                 x_fit_ref,
                 y_fit_ref,
@@ -2187,7 +2230,7 @@ fn execute_single_run_inner(
                     capture.record(
                         GenerationObservation {
                             generation: snap.generation,
-                            elite_train_fitness: snap.elite.fitness,
+                            elite_train_fitness: snap.elite.fitness.map(to_original),
                             elite_test_predictions: snap.elite_test_predictions,
                             elite_nodes: snap.elite.nodes,
                             elite_depth: snap.elite.depth,
@@ -2205,9 +2248,7 @@ fn execute_single_run_inner(
         MethodKind::Gp => {
             let mut gp_cfg = effective_config.to_gp_config()?;
             gp_cfg.test_elite = need_test_during_evolution;
-            if val_data_ref.is_some() {
-                gp_cfg.early_stopping.validation_fraction = None;
-            }
+            gp_cfg.early_stopping = engine_early_stopping;
             let (ind, stats) = gp_with_validation_and_observer_and_stats(
                 x_fit_ref,
                 y_fit_ref,
@@ -2220,7 +2261,7 @@ fn execute_single_run_inner(
                     capture.record(
                         GenerationObservation {
                             generation: snap.generation,
-                            elite_train_fitness: snap.elite.fitness,
+                            elite_train_fitness: snap.elite.fitness.map(to_original),
                             elite_test_predictions: snap.elite_test_predictions,
                             elite_nodes: snap.elite.node_count,
                             elite_depth: snap.elite.depth,
@@ -2608,7 +2649,7 @@ fn execute_single_run_inner(
         early_stopped,
         stop_reason: run_stats.stop_reason,
         best_generation: Some(run_stats.best_generation),
-        validation_fitness: run_stats.best_validation_fitness,
+        validation_fitness: run_stats.best_validation_fitness.map(to_original),
         last_generation: observed_last_gen,
         decision_threshold,
     };
@@ -2901,7 +2942,20 @@ struct AttemptLedger {
 impl AttemptLedger {
     fn open(path: &Path) -> Result<Self> {
         ensure_parent_dir(path)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        // A killed process can leave a cut-off last line. End it, so it cannot swallow the next one.
+        if file.metadata()?.len() > 0 {
+            let mut last = [0u8; 1];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                file.write_all(b"\n")?;
+            }
+        }
         Ok(Self { file })
     }
 
@@ -2914,6 +2968,10 @@ impl AttemptLedger {
     }
 }
 
+/// Reads all attempt records, skipping lines cut off by a killed process.
+///
+/// The run of a skipped record is not lost: resume finds its files or executes it again. Any
+/// other invalid line is an error.
 fn load_attempts_ledger(path: &Path) -> Result<Vec<AttemptRecord>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -2921,20 +2979,24 @@ fn load_attempts_ledger(path: &Path) -> Result<Vec<AttemptRecord>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut records = Vec::new();
-    for (idx, line_res) in reader.lines().enumerate() {
+    // Split bytes, not text: a line can be cut inside a multi-byte character.
+    for (idx, line_res) in reader.split(b'\n').enumerate() {
         let line = line_res?;
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let rec: AttemptRecord = serde_json::from_str(trimmed).map_err(|err| {
-            SlimError::Serialization(format!(
-                "invalid attempt ledger entry at '{}' line {}: {err}",
-                path.display(),
-                idx + 1
-            ))
-        })?;
-        records.push(rec);
+        match serde_json::from_slice::<AttemptRecord>(trimmed) {
+            Ok(rec) => records.push(rec),
+            Err(err) if err.is_eof() => {}
+            Err(err) => {
+                return Err(SlimError::Serialization(format!(
+                    "invalid attempt ledger entry at '{}' line {}: {err}",
+                    path.display(),
+                    idx + 1
+                )));
+            }
+        }
     }
     Ok(records)
 }
@@ -3266,6 +3328,92 @@ fn should_retry(status: AttemptStatus, retries_used: usize, max_retries: usize) 
     matches!(status, AttemptStatus::Failed | AttemptStatus::Timeout) && retries_used < max_retries
 }
 
+/// Longest time a manifest lock is respected. It is held only while small files are read and
+/// written, so an older lock belongs to a process that was killed.
+const MANIFEST_LOCK_STALE_SECS: u64 = 60;
+
+/// Exclusive lock on `manifest.json`, held while a filtered run merges and writes it.
+struct ManifestLock {
+    path: PathBuf,
+}
+
+impl ManifestLock {
+    // ponytail: lock file with an age limit. Two waiters could both remove one stale lock. Use
+    // `File::lock` once the minimum Rust version reaches 1.89.
+    fn acquire(manifest_path: &Path) -> Result<Self> {
+        let path = manifest_path.with_extension("lock");
+        let start = Instant::now();
+        loop {
+            let err = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(err) => err,
+            };
+            // Windows reports a lock file that is being deleted as "permission denied".
+            let busy = err.kind() == io::ErrorKind::AlreadyExists
+                || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied);
+            if !busy || start.elapsed().as_secs() > 2 * MANIFEST_LOCK_STALE_SECS {
+                return Err(SlimError::Io(format!(
+                    "failed to lock '{}': {err}",
+                    path.display()
+                )));
+            }
+            let is_stale = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > MANIFEST_LOCK_STALE_SECS);
+            if is_stale {
+                // A failed removal is retried by the loop until the time limit above.
+                let _ = fs::remove_file(&path);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ManifestLock {
+    fn drop(&mut self) {
+        // If removal fails, later runs take over the lock after the age limit.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Splits the manifest rows of a filtered run into its own rows and the rest of the campaign.
+struct SliceScope<'a> {
+    n_slice_rows: usize,
+    other_specs: HashMap<&'a str, &'a RunSpec>,
+}
+
+impl SliceScope<'_> {
+    /// Replaces the rows after this slice with the current rows on disk, so that progress saved
+    /// by another process is kept. The caller must hold the [`ManifestLock`].
+    fn reload_other_rows(&self, path: &Path, manifest: &mut CampaignManifest) -> Result<()> {
+        manifest.rows.truncate(self.n_slice_rows);
+        if !path.is_file() {
+            return Ok(());
+        }
+        let prior = load_json::<CampaignManifest>(path)?;
+        if prior.campaign_name != manifest.campaign_name || prior.task != manifest.task {
+            return Ok(());
+        }
+        if prior.schema_version != CAMPAIGN_SCHEMA_VERSION {
+            return Err(SlimError::InvalidConfig(format!(
+                "incompatible manifest schema_version {} at '{}' (expected {})",
+                prior.schema_version,
+                path.display(),
+                CAMPAIGN_SCHEMA_VERSION
+            )));
+        }
+        manifest.rows.extend(
+            prior
+                .rows
+                .into_iter()
+                .filter(|row| self.other_specs.contains_key(row.run_id.as_str())),
+        );
+        Ok(())
+    }
+}
+
 struct ManifestSyncState {
     rows: Vec<ManifestRow>,
     pending_updates: usize,
@@ -3278,6 +3426,7 @@ struct SharedDispatchState<'a> {
     manifest_path: &'a Path,
     created_unix_ms: u128,
     summary: &'a CampaignExpansionSummary,
+    slice_scope: Option<&'a SliceScope<'a>>,
     queue: &'a Mutex<VecDeque<PendingJob>>,
     manifest_sync: &'a Mutex<ManifestSyncState>,
     ledger: &'a Mutex<AttemptLedger>,
@@ -3312,7 +3461,7 @@ impl SharedDispatchState<'_> {
                 || sync.last_flush.elapsed()
                     >= Duration::from_secs(MANIFEST_CHECKPOINT_INTERVAL_SECS)
             {
-                let checkpoint = CampaignManifest {
+                let mut checkpoint = CampaignManifest {
                     schema_version: CAMPAIGN_SCHEMA_VERSION,
                     campaign_name: self.config.campaign_name.clone(),
                     task: self.config.task,
@@ -3321,7 +3470,14 @@ impl SharedDispatchState<'_> {
                     summary: self.summary.clone(),
                     rows: sync.rows.clone(),
                 };
-                if let Err(err) = save_manifest_atomic(self.manifest_path, &checkpoint) {
+                let saved = match self.slice_scope {
+                    Some(scope) => ManifestLock::acquire(self.manifest_path).and_then(|_lock| {
+                        scope.reload_other_rows(self.manifest_path, &mut checkpoint)?;
+                        save_manifest_atomic(self.manifest_path, &checkpoint)
+                    }),
+                    None => save_manifest_atomic(self.manifest_path, &checkpoint),
+                };
+                if let Err(err) = saved {
                     self.record_fatal(err);
                     return;
                 }
@@ -3811,7 +3967,14 @@ pub fn run_campaign_filtered(
     let existing_attempts = load_attempts_ledger(&attempts_path)?;
     let mut max_attempt_by_run: HashMap<String, u32> = HashMap::new();
     let mut latest_attempt_by_run: HashMap<&str, &AttemptRecord> = HashMap::new();
+    // A mismatch record carries no generation, so keep the last one that a completed fit reported.
+    let mut completed_generation_by_run: HashMap<&str, usize> = HashMap::new();
     for rec in &existing_attempts {
+        if rec.status == AttemptStatus::Completed {
+            if let Some(generation) = rec.last_completed_generation {
+                completed_generation_by_run.insert(rec.run_id.as_str(), generation);
+            }
+        }
         max_attempt_by_run
             .entry(rec.run_id.clone())
             .and_modify(|m| *m = (*m).max(rec.attempt))
@@ -4007,9 +4170,9 @@ pub fn run_campaign_filtered(
                                     existing
                                         .last_generation
                                         .or_else(|| {
-                                            latest_attempt_by_run
+                                            completed_generation_by_run
                                                 .get(spec.run_id.as_str())
-                                                .and_then(|r| r.last_completed_generation)
+                                                .copied()
                                         })
                                         .filter(|&lg| lg <= spec.config.n_iter)
                                         .unwrap_or(spec.config.n_iter)
@@ -4104,9 +4267,9 @@ pub fn run_campaign_filtered(
                         || (prior.status == AttemptStatus::ConfigurationMismatch
                             && prior.summary.is_some()))
                     && {
-                        let expected_last_gen = latest_attempt_by_run
+                        let expected_last_gen = completed_generation_by_run
                             .get(spec.run_id.as_str())
-                            .and_then(|r| r.last_completed_generation)
+                            .copied()
                             .filter(|&lg| lg <= spec.config.n_iter)
                             .unwrap_or(spec.config.n_iter);
                         resolved_output.has_companion_files(
@@ -4131,6 +4294,12 @@ pub fn run_campaign_filtered(
                     next_attempt = high_attempt.saturating_add(1);
                 }
             }
+        }
+
+        // The row now describes the queued attempt, so an older ledger record, possibly made with
+        // other settings, must not be overlaid onto it if this process is interrupted.
+        if queue_run && latest_attempt > 0 {
+            latest_attempt = next_attempt;
         }
 
         let (config_hash, execution_params_hash, split_hash) = row_on_disk
@@ -4174,24 +4343,17 @@ pub fn run_campaign_filtered(
     // Keep the rows of runs outside this slice. They are appended after the slice rows, so
     // `manifest_index` of every queued job stays valid and the report can count the slice alone.
     let n_slice_rows = manifest_rows.len();
-    if is_slice && manifest_path.is_file() {
-        let prior = load_json::<CampaignManifest>(&manifest_path)?;
-        if prior.campaign_name == config.campaign_name && prior.task == config.task {
-            if prior.schema_version != CAMPAIGN_SCHEMA_VERSION {
-                return Err(SlimError::InvalidConfig(format!(
-                    "incompatible manifest schema_version {} at '{}' (expected {})",
-                    prior.schema_version,
-                    manifest_path.display(),
-                    CAMPAIGN_SCHEMA_VERSION
-                )));
-            }
-            let in_slice: HashSet<&str> = specs.iter().map(|s| s.run_id.as_str()).collect();
-            let in_campaign: HashSet<&str> = all_specs.iter().map(|s| s.run_id.as_str()).collect();
-            manifest_rows.extend(prior.rows.into_iter().filter(|row| {
-                !in_slice.contains(row.run_id.as_str()) && in_campaign.contains(row.run_id.as_str())
-            }));
+    let slice_scope = is_slice.then(|| {
+        let in_slice: HashSet<&str> = specs.iter().map(|s| s.run_id.as_str()).collect();
+        SliceScope {
+            n_slice_rows,
+            other_specs: all_specs
+                .iter()
+                .map(|s| (s.run_id.as_str(), s))
+                .filter(|(run_id, _)| !in_slice.contains(run_id))
+                .collect(),
         }
-    }
+    });
 
     // Atomically write initial campaign metadata before executing workers.
     save_json_atomic(&campaign_config_path, config)?;
@@ -4200,16 +4362,66 @@ pub fn run_campaign_filtered(
     save_json_atomic(&experiment_map_path, &experiment_map)?;
 
     let created_unix_ms = now_unix_ms();
-    let initial_manifest = CampaignManifest {
+    let mut initial_manifest = CampaignManifest {
         schema_version: CAMPAIGN_SCHEMA_VERSION,
         campaign_name: config.campaign_name.clone(),
         task: config.task,
         created_unix_ms,
         environment: coord_env.clone(),
         summary: summary.clone(),
-        rows: manifest_rows.clone(),
+        rows: manifest_rows,
     };
-    save_manifest_atomic(&manifest_path, &initial_manifest)?;
+    if let Some(scope) = &slice_scope {
+        let _lock = ManifestLock::acquire(&manifest_path)?;
+        scope.reload_other_rows(&manifest_path, &mut initial_manifest)?;
+        let attempts = load_attempts_ledger(&attempts_path)?;
+        let latest = latest_attempt_records(&attempts);
+        let other_rows = &mut initial_manifest.rows[n_slice_rows..];
+        // An interrupted run can have finished fits that only the ledger knows about.
+        overlay_attempts_onto_rows(other_rows, &attempts, true);
+
+        // Rows made with other settings must not be analyzed together with this slice. Data and
+        // split hashes are known only for the datasets of this slice.
+        for row in other_rows {
+            let spec = scope.other_specs[row.run_id.as_str()];
+            let split_key = (
+                spec.key.dataset.clone(),
+                spec.key.split_seed,
+                spec.config.effective_split_strategy(),
+            );
+            let matches_config = row.key == spec.key
+                && row.config_hash == spec.config_hash
+                && row.execution_params_hash == spec.config.execution_params_hash()?
+                && dataset_hashes
+                    .get(&spec.key.dataset)
+                    .map_or(true, |digest| *digest == row.dataset_sha256)
+                && splits_by_key
+                    .get(&split_key)
+                    .map_or(true, |split| split.split_hash == row.split_hash);
+            if matches_config {
+                continue;
+            }
+            let last = latest.get(row.run_id.as_str()).copied();
+            row.latest_attempt = push_mismatch_record(
+                &mut coordinator_records,
+                last,
+                &CoordinatorRecordContext {
+                    run_id: &row.run_id,
+                    coord_env: &coord_env,
+                    artifact_dir: &row.artifact_dir,
+                    summary_path: last.map_or("", |r| r.summary_path.as_str()),
+                    per_gen_log_path: last.map_or("", |r| r.per_gen_log_path.as_str()),
+                },
+                row.latest_attempt.saturating_add(1),
+                "row outside this filtered run was made with other settings, data or split".into(),
+            );
+            row.status = AttemptStatus::ConfigurationMismatch;
+        }
+        save_manifest_atomic(&manifest_path, &initial_manifest)?;
+    } else {
+        save_manifest_atomic(&manifest_path, &initial_manifest)?;
+    }
+    manifest_rows = initial_manifest.rows;
 
     let mut fatal_err_out: Option<SlimError> = None;
 
@@ -4244,6 +4456,7 @@ pub fn run_campaign_filtered(
                 manifest_path: &manifest_path,
                 created_unix_ms,
                 summary: &summary,
+                slice_scope: slice_scope.as_ref(),
                 queue: &queue_mutex,
                 manifest_sync: &sync_mutex,
                 ledger: &ledger_mutex,
@@ -4297,7 +4510,7 @@ pub fn run_campaign_filtered(
         }
     }
 
-    let final_manifest = CampaignManifest {
+    let mut final_manifest = CampaignManifest {
         schema_version: CAMPAIGN_SCHEMA_VERSION,
         campaign_name: config.campaign_name.clone(),
         task: config.task,
@@ -4306,20 +4519,30 @@ pub fn run_campaign_filtered(
         summary,
         rows: manifest_rows,
     };
-    if let Some(err) = fatal_err_out {
-        // Persist latest manifest and summary CSV progress before surfacing coordinator error.
-        let _ = save_manifest_atomic(&manifest_path, &final_manifest);
+    let mut save_final = || -> Result<()> {
+        let mut _lock = None;
+        if let Some(scope) = &slice_scope {
+            _lock = Some(ManifestLock::acquire(&manifest_path)?);
+            scope.reload_other_rows(&manifest_path, &mut final_manifest)?;
+            overlay_attempts_onto_rows(
+                &mut final_manifest.rows[n_slice_rows..],
+                &load_attempts_ledger(&attempts_path)?,
+                true,
+            );
+        }
+        save_manifest_atomic(&manifest_path, &final_manifest)?;
         if let Some(ref csv_path) = results_csv_path {
             let csv_text = format_results_csv(config.task, &final_manifest.rows, numbered);
-            let _ = write_atomic(csv_path, csv_text.as_bytes());
+            write_atomic(csv_path, csv_text.as_bytes())?;
         }
+        Ok(())
+    };
+    if let Some(err) = fatal_err_out {
+        // Persist latest manifest and summary CSV progress before surfacing coordinator error.
+        let _ = save_final();
         return Err(err);
     }
-    save_manifest_atomic(&manifest_path, &final_manifest)?;
-    if let Some(ref csv_path) = results_csv_path {
-        let csv_text = format_results_csv(config.task, &final_manifest.rows, numbered);
-        write_atomic(csv_path, csv_text.as_bytes())?;
-    }
+    save_final()?;
     let _ = summarize_campaign(&campaign_dir)?;
 
     let mut completed = 0usize;
@@ -4359,13 +4582,8 @@ pub fn run_campaign_filtered(
     })
 }
 
-/// Loads `manifest.json` and `attempts.jsonl` from `output_dir` and summarizes campaign progress.
-///
-fn overlay_attempts_onto_manifest(
-    manifest: &mut CampaignManifest,
-    attempts: &[AttemptRecord],
-    overlay_summary: bool,
-) {
+/// Returns the record with the highest attempt number for each run ID.
+fn latest_attempt_records(attempts: &[AttemptRecord]) -> HashMap<&str, &AttemptRecord> {
     let mut latest_by_run: HashMap<&str, &AttemptRecord> = HashMap::new();
     for rec in attempts {
         latest_by_run
@@ -4377,7 +4595,16 @@ fn overlay_attempts_onto_manifest(
             })
             .or_insert(rec);
     }
-    for row in &mut manifest.rows {
+    latest_by_run
+}
+
+fn overlay_attempts_onto_rows(
+    rows: &mut [ManifestRow],
+    attempts: &[AttemptRecord],
+    overlay_summary: bool,
+) {
+    let latest_by_run = latest_attempt_records(attempts);
+    for row in rows {
         if let Some(rec) = latest_by_run.get(row.run_id.as_str()) {
             if rec.attempt >= row.latest_attempt && rec.attempt > 0 {
                 row.latest_attempt = rec.attempt;
@@ -4390,6 +4617,8 @@ fn overlay_attempts_onto_manifest(
     }
 }
 
+/// Loads `manifest.json` and `attempts.jsonl` from `output_dir` and summarizes campaign progress.
+///
 /// Overlays the highest-attempt status per `run_id` from `attempts.jsonl` onto `manifest.json`
 /// rows before computing `status_counts`, so progress reports remain accurate mid-run and after
 /// scheduler walltime termination.
@@ -4403,7 +4632,7 @@ pub fn load_campaign_status(output_dir: &Path) -> Result<CampaignStatusSummary> 
     let attempts_path = output_dir.join("attempts.jsonl");
     let mut manifest: CampaignManifest = load_json(&manifest_path)?;
     let attempts = load_attempts_ledger(&attempts_path)?;
-    overlay_attempts_onto_manifest(&mut manifest, &attempts, false);
+    overlay_attempts_onto_rows(&mut manifest.rows, &attempts, false);
 
     let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
     for row in &manifest.rows {
@@ -4810,7 +5039,7 @@ pub fn summarize_campaign_to_dir_with_metric(
     let attempts_path = campaign_dir.join("attempts.jsonl");
     let mut manifest: CampaignManifest = load_json(&manifest_path)?;
     let attempts = load_attempts_ledger(&attempts_path)?;
-    overlay_attempts_onto_manifest(&mut manifest, &attempts, true);
+    overlay_attempts_onto_rows(&mut manifest.rows, &attempts, true);
 
     let (primary_metric, higher_is_better) = resolve_campaign_metric(manifest.task, metric)?;
     let primary = compute_metric_analysis(&manifest, primary_metric, higher_is_better)?;

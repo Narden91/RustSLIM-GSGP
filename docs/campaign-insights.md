@@ -26,6 +26,8 @@ This guide summarizes empirical findings from full 35-dataset benchmark sweeps (
 | Regression (`rmse`, `random` 70/30, `scale_features`, `scale_targets`, val ES `0.15`/p`40`, SLIM depth `25`, `p_inflate=0.5`, GP lex parsimony) | 16 | 48 (`42, 43, 44`) | `gp`, `gsgp`, `SLIM+SIG2`, `SLIM*SIG2` | 192 | 192 / 0 | `5.440s` |
 | Binary classification (`balanced_sigmoid_rmse`, `stratified` 70/30, `sigma=1.0`, scaled, minority=1, val ES `0.2`/p`40`, SLIM depth `25`) | 19 | 57 (`42, 43, 44`) | `gsgp`, `SLIM+SIG2`, `SLIM+SIG1`, `SLIM*SIG2` (`ms_upper=2.0`) | 228 | 228 / 0 | `11.930s` |
 
+These sweeps used `min_delta: 0.0001`, which v0.4.0 and v0.5.0 applied to standardized targets. The current `configs/regression_sweep.json` uses `0.0`, so a new regression run can stop at other generations and give different values.
+
 ### Regression (`v0.4.0`, `n = 48` paired observations per group)
 
 | Method | Median `test_rmse` (IQR) | Mean `test_rmse` (`95% CI`) | Median `test_r2` (`R² < 0`) | Median `test_mae` | Median nodes (`max`) | Max `test/train` ratio | Dataset wins (median RMSE) |

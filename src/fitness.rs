@@ -25,6 +25,14 @@ fn assert_matching_len(name: &str, y_true: &[f64], y_pred: &[f64]) {
     );
 }
 
+/// Below this sum of squares, squared residuals may have underflowed, so RMSE is rescaled.
+const MIN_RELIABLE_SUM_SQ: f64 = 1e-280;
+
+#[inline]
+fn is_reliable_sum_sq(sum_sq: f64) -> bool {
+    sum_sq.is_finite() && sum_sq >= MIN_RELIABLE_SUM_SQ
+}
+
 #[inline]
 fn reduce4(acc: [f64; 4], tail: f64) -> f64 {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + tail
@@ -642,6 +650,21 @@ fn scaled_mse_fallback(y_true: &[f64], y_pred: &[f64]) -> f64 {
     ((mean_sq_ratio * max_half) * 4.0) * max_half
 }
 
+/// Computes MAE from halved, pre-divided residuals so the sum cannot overflow before the mean.
+#[cold]
+fn scaled_mae_fallback(y_true: &[f64], y_pred: &[f64], round_pred: bool) -> f64 {
+    let n = y_true.len() as f64;
+    let half_mean: f64 = y_true
+        .iter()
+        .zip(y_pred.iter())
+        .map(|(&yt, &yp)| {
+            let yp = if round_pred { yp.round_ties_even() } else { yp };
+            (yt * 0.5 - yp * 0.5).abs() / n
+        })
+        .sum();
+    half_mean * 2.0
+}
+
 /// Mean Squared Error (MSE), returning `NaN` on empty slices.
 ///
 /// Uses overflow-safe rescaling when `sum_sq` overflows `f64::MAX` while true MSE remains
@@ -666,8 +689,8 @@ pub fn mse(y_true: &[f64], y_pred: &[f64]) -> f64 {
 
 /// Root Mean Squared Error (RMSE), returning `NaN` on empty slices.
 ///
-/// Uses overflow-safe rescaling when finite residuals exceed `sqrt(f64::MAX)` so large
-/// finite predictions retain a finite RMSE gradient instead of overflowing to `+inf`.
+/// Rescales residuals when their squares overflow or underflow, so finite predictions keep a
+/// finite RMSE and tiny nonzero residuals do not report a perfect fit.
 ///
 /// # Panics
 ///
@@ -679,7 +702,7 @@ pub fn rmse(y_true: &[f64], y_pred: &[f64]) -> f64 {
         return f64::NAN;
     }
     let sum_sq = sum_sq_diff(y_true, y_pred);
-    if sum_sq.is_finite() {
+    if is_reliable_sum_sq(sum_sq) {
         (sum_sq / (y_true.len() as f64)).sqrt()
     } else {
         scaled_rmse_fallback(y_true, y_pred)
@@ -700,7 +723,11 @@ pub fn mae(y_true: &[f64], y_pred: &[f64]) -> f64 {
     let mut acc = [0.0_f64; 4];
     let mut tail = 0.0_f64;
     acc_abs_diff::<false>(&mut acc, &mut tail, y_true, y_pred);
-    reduce4(acc, tail) / (y_true.len() as f64)
+    let sum = reduce4(acc, tail);
+    if sum.is_infinite() {
+        return scaled_mae_fallback(y_true, y_pred, false);
+    }
+    sum / (y_true.len() as f64)
 }
 
 /// Mean absolute error after rounding predictions to the nearest integer, ties to even.
@@ -717,7 +744,11 @@ pub fn mae_int(y_true: &[f64], y_pred: &[f64]) -> f64 {
     let mut acc = [0.0_f64; 4];
     let mut tail = 0.0_f64;
     acc_abs_diff_int::<false>(&mut acc, &mut tail, y_true, y_pred);
-    reduce4(acc, tail) / (y_true.len() as f64)
+    let sum = reduce4(acc, tail);
+    if sum.is_infinite() {
+        return scaled_mae_fallback(y_true, y_pred, true);
+    }
+    sum / (y_true.len() as f64)
 }
 
 /// Elementwise signed errors `y_true[i] - y_pred[i]`.
@@ -1351,14 +1382,15 @@ impl TiledFitnessAcc {
             }
             TiledAccState::Rmse { acc, tail } => {
                 let sum_sq = reduce4(acc, tail);
-                if sum_sq.is_finite() {
+                if is_reliable_sum_sq(sum_sq) {
                     Some((sum_sq / (n as f64)).sqrt())
                 } else {
                     None
                 }
             }
             TiledAccState::Mae { acc, tail } | TiledAccState::MaeInt { acc, tail } => {
-                Some(reduce4(acc, tail) / (n as f64))
+                let sum = reduce4(acc, tail);
+                (!sum.is_infinite()).then(|| sum / (n as f64))
             }
             TiledAccState::R2Constant {
                 has_nan, all_exact, ..

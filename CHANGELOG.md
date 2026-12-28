@@ -6,11 +6,47 @@ All notable changes to `slim_gsgp` (`RustSLIM-GSGP`) are documented in this file
 
 | Version | Date | Focus | Highlights |
 | --- | --- | --- | --- |
+| **0.6.0** | 2026-12-28 | Campaign, scaling, and numerical fixes | Filtered and parallel campaign runs keep correct rows, early-stopping thresholds and training objectives use original target units, scalers treat rounding noise as constant, oversized settings return errors, and a results revision in `execution_params_hash` stops the reuse of older runs. |
 | **0.5.0** | 2026-12-27 | Algorithmic search upgrades, cross-entropy objectives, and multi-dataset rank tests | Dimension-invariant `Grow` sampling (`TreeGrowOptions::grow_terminal_prob`), continuous ERCs (`erc_range`), `LogLoss` / `BalancedLogLoss` fitness objectives, leakage-free max-margin Youden thresholding (`ThresholdStrategy::Youden`), pure-Rust `friedman_test` + `split_aggregated_pairwise` + `per_dataset` campaign analysis, additive SLIM bounded least-squares step fitting + block replacement (`SlimStepStrategy`) + `informed_deflate`, GP covariant parsimony (`covariant_parsimony`) and Gaussian constant mutation (`p_const_mutate`), and trimmed integration test suite. |
 | **0.4.0** | 2026-12-26 | Empirical campaign fixes, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, updated sweep configs/templates, and `results*` ignore rules. |
 | **0.3.0** | 2026-12-26 | Scientific rigor, calibration, and built-in statistics | Pure-Rust `stats` module + `slim_campaign analyze`, `log_loss` / `brier_score` + Youden threshold selection, leakage-free validation early stopping, GP parsimony and explainability, clamped GSGP DAG semantics, overflow-safe MSE. |
 | **0.2.0** | 2026-12-20 – 2026-12-26 | Reproducible campaigns, telemetry, and study tooling | Numbered run folders, `per_gen.csv` history, `OutputProfile` presets, `*_with_stats` / `*_with_observer_and_stats` telemetry and memory estimators, confusion matrices in `result.json`, verified campaign resume, and reproduction scripts. |
 | **0.1.0** | 2026-12-16 – 2026-12-19 | Core pure-Rust solvers and experiment infrastructure | Standard GP, Standard GSGP, all six SLIM-GSGP variants, thread-count-invariant determinism, SIMD kernels, binary classification with SMOTE and scaling, SLIM explainability with LOO ablation, Search Trajectory Networks, and initial `slim_campaign` runner. |
+
+---
+
+## [0.6.0] - 2026-12-28
+
+This release fixes errors in campaign bookkeeping, target scaling, and numerical limits. It adds no Cargo dependencies and still supports Rust 1.80.
+
+### Fixed
+
+- **Campaigns (`slim_gsgp::campaign`, `slim_campaign`)**
+  - A filtered run now marks rows made with other settings as `CONFIGURATION_MISMATCH`. Before, `analyze` compared them with the new rows.
+  - `manifest.json` and `results.csv` now keep the finished rows of interrupted and parallel filtered runs. A short-lived `manifest.lock` file protects each update.
+  - If a `--no-resume` rerun stops early, the old results no longer appear under the new settings.
+  - A cut-off last line in `attempts.jsonl` no longer stops a resume.
+  - After you restore a configuration, resume now reuses finished early-stopped runs.
+  - A first data row such as `1,2,3,10` is no longer dropped as a header.
+- **Preprocessing (`StandardScaler`, `TargetScaler`)**
+  - With `scale_targets`, the training objective in `per_gen.csv` and `validation_fitness` in `result.json` are now in original target units.
+  - Both scalers now treat a column that varies only by rounding error as constant. Before, such a column could scale new values to about `1e14`.
+- **Size limits**
+  - A huge `n_iter` no longer aborts the process.
+  - A `pop_size` above 10,000,000 or a campaign grid above 10,000,000 runs now returns `SlimError::InvalidConfig`.
+- **Metrics and output**
+  - `mae` and `mae_int` no longer overflow when the mean is finite. `rmse` and semantic diversity no longer return 0 for tiny nonzero differences.
+  - Printed formulas now keep enough digits in a divisor just above the protected-division threshold (`0.001`) to match the model.
+  - SLIM telemetry no longer counts accepted block replacements as `fallbacks`.
+
+### Changed
+
+- `configs/regression_sweep.json` now sets `min_delta` to `0.0`, because one value in original units cannot suit datasets with different target scales.
+
+### Breaking Changes and Migration
+
+- **Early-stopping units**: With `scale_targets`, `early_stopping.min_delta` and `early_stopping.target_fitness` are now in original target units. Multiply old values by the standard deviation of the training targets for `rmse` and `mae`, or by its square for `mse`. Values for `r2` do not change.
+- **Resume**: `execution_params_hash` now includes a results revision. If you resume a campaign from 0.5.0 or earlier, its runs report `CONFIGURATION_MISMATCH`. Use a fresh output directory, or pass `--no-resume` to run the fits again.
 
 ---
 

@@ -21,7 +21,7 @@ The solver maximizes `r2` and minimizes the other objectives. `mae_int` rounds p
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `pop_size`, `n_iter` | 100, 1000 | Individuals and generations |
+| `pop_size`, `n_iter` | 100, 1000 | Individuals (at most 10,000,000) and generations |
 | `n_jobs` | 1 | Solver threads |
 | `elitism`, `n_elites` | true, 1 | Retain the best individuals. When `elitism` is true, `n_elites` must be at least 1 and smaller than `pop_size`. |
 | `tournament_size` | 2 | Candidates per tournament |
@@ -58,12 +58,14 @@ Set optional fields in `early_stopping` (all disabled by default):
 
 When validation data is active, early stopping monitors validation fitness and restores the best validation elite at termination; otherwise it monitors training fitness.
 
+With `scale_targets`, give `min_delta` and `target_fitness` in the original target units (squared units for `mse`). The runner converts them before evolution. They have no unit for `r2`.
+
 ## Preprocessing
 
 Set these fields in `preprocessing`.
 
 - `scale_features` defaults to false. The scaler fits training rows (or internal sub-training rows when validation early stopping is enabled) and transforms all partitions.
-- `scale_targets` defaults to false (regression only; incompatible with `mae_int`). Fits a [`TargetScaler`](rust.md) strictly on training/sub-training targets, evolves in zero-mean unit-variance space, and inverse-transforms predictions back to original target units before computing `result.json`, `per_gen.csv`, `predictions.csv`, and reload-parity checks. Recommended for `SLIM+` and `GSGP` on unscaled large-magnitude regression targets.
+- `scale_targets` defaults to false (regression only; incompatible with `mae_int`). Fits a [`TargetScaler`](rust.md) strictly on training/sub-training targets, evolves in zero-mean unit-variance space, and converts predictions, training objectives and `validation_fitness` back to original target units for `result.json`, `per_gen.csv` and `predictions.csv`. A saved `model.json` still predicts standardized targets; use the `target_scaler` in `result.json` to convert them. Recommended for `SLIM+` and `GSGP` on unscaled large-magnitude regression targets.
 - For binary classification, `encode_minority_as_one` defaults to false. Enable it to label the less frequent class 1 using the full dataset before the split.
 - `imbalance_treatment` defaults to `none`. For classification, `smote` adds minority samples to the training set only. `smote_k_neighbors` defaults to 5.
 - `threshold_strategy` defaults to `fixed_zero_five` (`score > 0.0`). For binary classification, set `youden` to fit a maximum-margin Youden threshold strictly on validation scores (when `early_stopping.validation_fraction` is set) or un-SMOTEd training rows (`0..n_train`), saved to `result.json` as `decision_threshold`.

@@ -347,7 +347,7 @@ fn plan_inflate_for_parent<R: Rng>(
                     cached_t2,
                     replace_cands,
                 },
-                true,
+                false,
             );
         }
         return (plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng), true);
@@ -376,7 +376,7 @@ fn plan_inflate_for_parent<R: Rng>(
                     cached_t2,
                     replace_cands,
                 },
-                true,
+                false,
             );
         }
         return (plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng), true);
@@ -1632,7 +1632,7 @@ fn evolve_generation<R: Rng>(
                             &train_metric,
                             &mut w.clamp_buf,
                         );
-                        return Ok((child, cache_update, copy_eval, 1, 0));
+                        return Ok((child, cache_update, copy_eval, 1, 1));
                     };
                     let parent_fit = parent.fitness.unwrap_or_else(|| {
                         eval_clamped_slice(parent_agg, y_train, &train_metric, &mut w.clamp_buf)
@@ -1676,8 +1676,7 @@ fn evolve_generation<R: Rng>(
                         &train_metric,
                         &mut w.clamp_buf,
                     );
-                    // ReplaceOnly was already counted as a fallback in Phase 1; add only copy count.
-                    Ok((child, cache_update, rep_evals + copy_eval, 1, 0))
+                    Ok((child, cache_update, rep_evals + copy_eval, 1, 1))
                 }
             },
         )?

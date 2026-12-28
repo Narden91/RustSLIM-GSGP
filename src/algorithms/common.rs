@@ -179,11 +179,13 @@ pub struct GenerationStats {
     pub copies: usize,
     /// Extra bounded-operator retry iterations (`attempts - 1`) in GP (`0` in GSGP/SLIM).
     pub retries: usize,
-    /// Fallback clones/deflations triggered by depth/block caps or `size == 1`.
+    /// Fallback clones/deflations triggered by depth/block caps or `size == 1`, plus parents
+    /// copied because no fitted step or block replacement was accepted.
     pub fallbacks: usize,
     /// Unique DAG or block-DAG nodes in the generation elite (`0` when `reconstruct == false` in GSGP/SLIM).
     pub unique_graph_nodes: usize,
-    /// Expanded symbolic expression node count of the generation elite.
+    /// Expanded node count of the generation elite, as reported by the engine. SLIM counts blocks
+    /// like the Python reference, so its value can be lower than the count of the printed tree.
     pub expanded_nodes: usize,
     /// Total node count across all individuals in the population.
     pub pop_nodes: usize,

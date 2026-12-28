@@ -46,7 +46,7 @@ For standalone runs, open `index.csv` in the method or variant folder. It lists 
 | `result.json` | Train and test metrics (including binary `log_loss` and `brier_score`), optional `target_scaler`, optional `decision_threshold`, early-stopping metadata (`early_stopped`, `stop_reason`, `best_generation`, `validation_fitness`), model size, timings, environment, seeds, `dataset_sha256`, and hashes |
 | `split.json` | Train and test row indices, split seed, sample count and SHA-256 split hash |
 | `predictions.csv` | Test rows with sample IDs, targets and predictions |
-| `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation |
+| `per_gen.csv` | Training objective, test metrics, model size and elapsed time by generation. Errors are in original target units. |
 | `model.json` | Model for reuse and optional reload checks |
 
 To repeat a standalone run, save the `config` object from `result.json` as a JSON file. A numbered standalone run always gets a new folder. Repeating the same settings keeps the same seeds. Use the same data, row order and working directory.
@@ -125,4 +125,4 @@ The same seed, settings, program version and CPU give bit-identical results for 
 
 For the `+` SLIM variants, the stored training fitness can differ from `predict()` in the last bits. A deflate subtracts the removed block from the cached sum instead of adding the remaining blocks again. After 32 such deflates the sum is recomputed exactly.
 
-A new program version can change results. Start a fresh output directory after an upgrade, because resume does not compare program versions.
+A new program version can change results. Resume does not compare version numbers. The execution hash includes a results revision, which a release raises when it changes the results of an unchanged configuration. Resume then reports older runs as `CONFIGURATION_MISMATCH`. Start a fresh output directory after such an upgrade, or pass `--no-resume` to run the fits again.

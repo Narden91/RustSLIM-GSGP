@@ -21,7 +21,7 @@ Use `campaign_name`, an optional `description`, `task`, `data_dir` and `output_d
 
 Choose `slim`, `gsgp` or `gp`. Include only axes that apply to the method and task. Set `clamp_init_depth_to_max` to cap each initial depth at the corresponding maximum. SLIM depth limits still apply.
 
-`pop_size_override` and `n_iter_override` must be at least 1. When `elitism` is true, `n_elites` must stay smaller than `pop_size_override`. `reconstruct_override` cannot be false for `gp`. Two experiments that share a run must resolve to the same execution settings, or validation fails.
+`pop_size_override` and `n_iter_override` must be at least 1. A sweep can have at most 10,000,000 grid runs. When `elitism` is true, `n_elites` must stay smaller than `pop_size_override`. `reconstruct_override` cannot be false for `gp`. Two experiments that share a run must resolve to the same execution settings, or validation fails.
 
 ## Repeat a model or change the split
 
@@ -43,7 +43,7 @@ Shared runs execute once. With `--primary-experiment-only`, only the first exper
 
 `execution.mode` defaults to `multiprocess` with `workers` set to 4. Set `worker_timeout_secs` only for this mode. Choose `threads` for one process. Each run uses one solver thread. `enforce_single_thread_workers` defaults to `true`.
 
-`max_retries` defaults to 0. With `resume` enabled by default, repeat the command to reuse matching completed runs with the required files. If an existing run ID has a different execution or split hash, the runner reports `CONFIGURATION_MISMATCH`. Restore the settings or use a fresh output directory. Use a fresh output directory after a data change. See [CLI filters](cli.md).
+`max_retries` defaults to 0. With `resume` enabled by default, repeat the command to reuse matching completed runs with the required files. If an existing run ID has a different execution or split hash, the runner reports `CONFIGURATION_MISMATCH`. Restore the settings or use a fresh output directory. A filtered run applies the same check to the finished rows of the other experiments. After you restore the settings, repeat the filter that produced those rows. Use a fresh output directory after a data change. See [CLI filters](cli.md).
 
 ## Run files
 

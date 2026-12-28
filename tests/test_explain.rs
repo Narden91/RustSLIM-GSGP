@@ -1589,3 +1589,24 @@ fn test_slim_sig1_zero_body_degeneracy_and_effective_feature_counts() {
     assert_eq!(legacy_fu.effective_count, 0);
     assert_eq!(legacy_fu.total_count, 3);
 }
+
+#[test]
+fn printed_divisor_stays_on_its_side_of_the_protection_threshold() {
+    let opts = FormatOptions {
+        unicode: false,
+        ..FormatOptions::default()
+    };
+    let div = |c| {
+        bin(
+            FunctionOp::Divide,
+            ExprNode::Terminal(0),
+            ExprNode::Constant(c),
+        )
+    };
+    assert_eq!(format_expr_infix(&div(0.00104), &opts), "pdiv(x0, 0.00104)");
+    assert!(format_expr_latex(&div(0.00104), &opts).contains("0.00104"));
+    // No extra digits when rounding does not change the result of the division.
+    assert_eq!(format_expr_infix(&div(0.00196), &opts), "pdiv(x0, 0.002)");
+    // At the threshold itself the division is protected, so the formula simplifies to 1.
+    assert_eq!(format_expr_infix(&div(0.001), &opts), "1");
+}

@@ -1,6 +1,6 @@
 # RustSLIM-GSGP
 
-[![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.5.0-orange?logo=rust)](Cargo.toml)
+[![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.6.0-orange?logo=rust)](Cargo.toml)
 [![Docs](https://img.shields.io/badge/docs-docs.rs-blue?logo=docs.rs)](https://docs.rs/slim_gsgp)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584?logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
@@ -42,10 +42,10 @@ Or add the dependency directly in `Cargo.toml`:
 slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
 ```
 
-Once `0.5.0` is published on crates.io:
+Once `0.6.0` is published on crates.io:
 
 ```sh
-cargo add slim_gsgp@0.5.0
+cargo add slim_gsgp@0.6.0
 ```
 
 | Feature | Default | Effect |
@@ -227,7 +227,7 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 
 | Topic | Guide |
 | --- | --- |
-| Release history and v0.5.0 changes | [CHANGELOG.md](CHANGELOG.md) |
+| Release history and v0.6.0 changes | [CHANGELOG.md](CHANGELOG.md) |
 | Install crate, features, and prebuilt binary | [docs/installation.md](docs/installation.md) |
 | Direct Rust solvers, observers, telemetry, and memory estimates | [docs/rust.md](docs/rust.md) |
 | CLI subcommands, overrides, and sweep slicing | [docs/cli.md](docs/cli.md) |
@@ -248,7 +248,7 @@ If you use `RustSLIM-GSGP` (`slim_gsgp`) in academic work, cite the software and
   author  = {Nardone, Emanuele},
   title   = {RustSlimGSGP: Deterministic Multi-Threaded SLIM-GSGP with Block Ablation and Search Trajectory Networks},
   year    = {2026},
-  version = {0.5.0},
+  version = {0.6.0},
   note    = {Rust crate \texttt{slim\_gsgp}; manuscript in preparation for ACM Trans. Evol. Learn. Optim.}
 }
 ```

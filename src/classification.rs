@@ -1955,10 +1955,21 @@ pub fn random_train_test_split(
     Ok(split)
 }
 
+/// Returns the scale for a fitted column: `1.0` when `sigma` is within the rounding error of
+/// the mean (`n * eps * |mean|`, the constant-feature bound of scikit-learn), else `sigma`.
+fn scale_or_one(sigma: f64, mean: f64, n: f64) -> f64 {
+    if sigma <= n * f64::EPSILON * mean.abs() {
+        1.0
+    } else {
+        sigma
+    }
+}
+
 /// Zero-leakage per-feature z-score standardizer (`(x - mean) / std`, population `ddof = 0`).
 ///
-/// Matches `sklearn.preprocessing.StandardScaler`: zero-variance columns receive `std = 1.0`
-/// so constant features map cleanly to `0.0` without `NaN`.
+/// Follows `sklearn.preprocessing.StandardScaler`: columns whose spread is zero or within
+/// rounding error of the mean receive `std = 1.0`, so constant features map to about `0.0`.
+/// Unlike scikit-learn, columns with a tiny mean and tiny spread (such as `1e-200`) are scaled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StandardScaler {
     /// Per-feature training means.
@@ -2005,7 +2016,7 @@ impl StandardScaler {
                 )));
             }
             means.push(mean);
-            stds.push(if sigma == 0.0 { 1.0 } else { sigma });
+            stds.push(scale_or_one(sigma, mean, n_rows_f));
         }
 
         Ok(Self { means, stds })
@@ -2071,8 +2082,8 @@ impl StandardScaler {
 /// Zero-leakage regression target standardization (`z = (y - mean) / std`, inverse `y = mean + std * z`).
 ///
 /// Mirrors [`StandardScaler`]: fits training mean and population standard deviation (`ddof = 0`)
-/// strictly on training targets and assigns `std = 1.0` when all training targets are identical so
-/// constant targets map cleanly to `0.0` without `NaN`.
+/// strictly on training targets and assigns `std = 1.0` when all training targets are identical
+/// or differ only by rounding error, so constant targets map to about `0.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TargetScaler {
     /// Training target mean.
@@ -2121,7 +2132,7 @@ impl TargetScaler {
         }
         Ok(Self {
             mean,
-            std: if sigma == 0.0 { 1.0 } else { sigma },
+            std: scale_or_one(sigma, mean, n_f),
         })
     }
 

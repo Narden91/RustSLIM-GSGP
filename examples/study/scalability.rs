@@ -1,4 +1,4 @@
-//! Task 6: Isolated scalability, memory breakdown, numerical drift, and progressive-N trials.
+//! Isolated scalability, memory breakdown, numerical drift, and progressive-N trials.
 use super::{partition, Result};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;

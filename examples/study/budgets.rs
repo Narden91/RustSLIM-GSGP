@@ -1,4 +1,4 @@
-//! Task 7: Fixed-evaluation and fixed-wall-clock budget allocation & generalization study.
+//! Fixed-evaluation and fixed-wall-clock budget allocation & generalization study.
 use super::{partition, Result};
 use rayon::prelude::*;
 use serde::Serialize;

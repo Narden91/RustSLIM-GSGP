@@ -68,7 +68,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
 fn print_global_help() {
     println!(
         "\
-slim_campaign - RustSLIM-GSGP regression and classification campaign CLI
+slim_campaign - FLORA (slim_gsgp) regression and classification campaign CLI
 
 USAGE:
     slim_campaign <config.json> [OPTIONS]

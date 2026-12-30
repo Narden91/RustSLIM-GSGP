@@ -26,7 +26,7 @@ fn main() -> Result<()> {
 
 Use `ConfigDocument::from_file` to parse a [configuration](configuration.md) without training. For an embedded [sweep](sweeps.md), choose `execution.mode` of `threads` to avoid a separate worker executable.
 
-The configuration runner saves `per_gen.csv` under the standard and full profiles by default. When you call a solver directly, use its `*_with_observer` function to receive generation data. For binary classification, `TaskMetrics::as_binary_classification` gives access to the train and test metrics, each with a `confusion` field. See [result files](results.md).
+The configuration runner saves `per_gen.csv` under the standard and full profiles by default. When you call a solver directly, use its `*_with_observer` function to receive generation data. For binary classification, `campaign::TaskMetrics::as_binary_classification` gives access to the train and test metrics, each with a `confusion` field. See [result files](results.md).
 
 ## Telemetry and memory estimates
 
@@ -54,11 +54,11 @@ In addition to `explain_slim` and `explain_slim_on_data`, `slim_gsgp` exports fu
 
 - Formatting and DOT export: `format_gp_formula`, `format_gp_latex`, `format_gp_tree`, and `to_gp_dot`.
 - Structural and data explanations: `explain_gp` (`GpExplanation`) and `explain_gp_on_data` (`GpDataExplanation`).
-- Algebraic-intron filtering: both `GpFeatureUsage::effective_count` and SLIM's `FeatureUsage::effective_count` count terminal occurrences after `SimplifyMode::Algebraic` simplification (excluding algebraic introns such as `x1 - x1` or `x1 * 0`).
+- Algebraic-intron filtering: both `GpFeatureUsage::effective_count` and SLIM's `explain::FeatureUsage::effective_count` count terminal occurrences after `SimplifyMode::Algebraic` simplification (excluding algebraic introns such as `x1 - x1` or `x1 * 0`).
 
 ## Binary calibration and thresholding
 
-- Proper scoring rules: `log_loss`, `balanced_log_loss`, `log_loss_scores` (`softplus`-stabilized binary cross-entropy), and `brier_score_scores`, plus `FitnessMetric::{LogLoss, BalancedLogLoss}` and `BinaryMetrics::{log_loss, brier_score}`.
+- Proper scoring rules: `log_loss`, `balanced_log_loss`, `log_loss_scores` (`softplus`-stabilized binary cross-entropy), and `brier_score_scores`, plus `FitnessMetric::{LogLoss, BalancedLogLoss}` and `classification::BinaryMetrics::{log_loss, brier_score}`.
 - Threshold selection: `optimal_threshold_youden` selects the maximum-margin threshold maximizing Youden's $J = \text{TPR} - \text{FPR}$ on training or validation scores; pass it to `evaluate_binary_classification_at_threshold` (`sigmoid(sigma * score) > threshold`) or set `preprocessing.threshold_strategy: "youden"` in JSON configs.
 
 ## Pure-Rust statistics and campaign analysis

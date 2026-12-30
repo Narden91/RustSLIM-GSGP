@@ -5,6 +5,7 @@ use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
     write_settings_if_logged, BoundedExprCache, EarlyStoppingState, GenerationReport,
     GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
+    GP_FIT_CACHE_MIN_ROWS,
 };
 use crate::diversity::niche_entropy;
 use crate::fitness::PreparedMetric;
@@ -30,8 +31,6 @@ use std::time::Instant;
 const NICHE_ENTROPY_BINS: usize = 10;
 const MAX_OPERATOR_RETRIES: usize = 64;
 const FIT_CACHE_MAX_ENTRIES: usize = 8_192;
-/// Below this row count, direct evaluation is cheaper than cloning AST keys into the fitness cache.
-const FIT_CACHE_MIN_ROWS: usize = 128;
 
 /// Read-only per-generation best-individual snapshot passed to [`gp_with_observer`].
 #[derive(Debug, Clone, Copy)]
@@ -252,7 +251,7 @@ where
     );
 
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut fit_cache = if eff_x_train.n_rows() >= FIT_CACHE_MIN_ROWS {
+    let mut fit_cache = if eff_x_train.n_rows() >= GP_FIT_CACHE_MIN_ROWS {
         BoundedExprCache::<f64>::new(
             FIT_CACHE_MAX_ENTRIES,
             BoundedExprCache::<f64>::DEFAULT_MAX_BYTES,

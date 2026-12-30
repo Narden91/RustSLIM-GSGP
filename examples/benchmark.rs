@@ -1,4 +1,4 @@
-//! Reproducible CPU benchmark suite for RustSlimGSGP.
+//! Reproducible CPU benchmark suite for FLORA (`slim_gsgp`).
 //!
 //! Run all cases (human-readable table):
 //!     cargo run --release --example benchmark

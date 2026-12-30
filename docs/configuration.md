@@ -72,7 +72,7 @@ Set these fields in `preprocessing`.
 
 ## Output
 
-The default `standard` profile saves `result.json`, `predictions.csv` and `per_gen.csv`. The `full` profile also saves and checks the model when reconstruction is enabled. Choose `minimal` to skip per-run files by default.
+The default `standard` profile saves `result.json`, `split.json`, `predictions.csv` and `per_gen.csv`. The `full` profile also saves and checks the model when reconstruction is enabled. Choose `minimal` to skip per-run files by default.
 
 Set `output.per_gen_stride` to record fewer generations. Generation 0 and the final generation are always included when history is enabled. Set `output.save_per_gen` to `false` to skip history.
 

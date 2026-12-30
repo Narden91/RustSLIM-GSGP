@@ -23,6 +23,7 @@ results[0-9]*/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .venv/
 *.egg-info/
 slim-main/*

@@ -1,4 +1,6 @@
-# Reproduce the release
+# Reproduce the v0.2.0 release archive
+
+> Historical v0.2.0 kit: this procedure targets release commit `60b2eb1` against reference `266e580` (`configs/release.json`) and is not updated for `v0.6.0` HEAD. Check out the tagged `v0.2.0` commit before running these commands.
 
 Use the Git checkout with revision `266e580d4900aa6198ad8a1d530187e97598eb8a` available locally. Run from the repository root. The full command needs Rust 1.94.1, Cargo, CPython 3.12.12 and cached locked crates. Python uses only its standard library. The measured system ran Windows x86-64 with AVX2 and FMA.
 
@@ -35,10 +37,10 @@ The coordinator compares the resolved export settings and checks requested files
 
 The [six-requirement model](campaign-matrix.json) and [computed result](campaign-result.json) agree at low and medium confidence. Resume depends on folder allocation and export. Those three responsibilities form one coupled group. Run identity can affect all six requirements. The history contains only 23 non-merge commits, so the analysis omits the historical co-change check.
 
-To repeat the design check with the installed axiomatic-design skill, run both commands.
+To repeat the design check with `dm_analyze.py`, run both commands.
 
 ```powershell
-$tool = "$HOME/.agents/skills/axiomatic-design/scripts/dm_analyze.py"
+$tool = "<path-to-dm_analyze.py>"
 uv run --offline --no-cache python $tool docs/campaign-matrix.json --min-confidence low --json target/dm-low.json
 uv run --offline --no-cache python $tool docs/campaign-matrix.json --min-confidence medium --json target/dm-medium.json
 ```

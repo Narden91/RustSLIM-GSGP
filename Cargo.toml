@@ -39,6 +39,8 @@ exclude = [
     "docs/report/",
     "/figures/",
     "graft/",
+    ".ignore",
+    ".ruff_cache/",
     "log/",
     "results/",
     "results_*/",

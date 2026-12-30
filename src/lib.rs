@@ -66,7 +66,7 @@
 //! # Ok::<(), slim_gsgp::SlimError>(())
 //! ```
 //!
-//! # Statistical Analysis, Calibration, and v0.5.0 Improvements
+//! # Statistical Analysis, Calibration, and Search Extensions
 //!
 //! `slim_gsgp` includes zero-dependency descriptive and inferential statistics ([`stats`]:
 //! [`summarize_sample`], [`wilcoxon_signed_rank`], [`holm_bonferroni`], and the tie-corrected

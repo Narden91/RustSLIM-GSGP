@@ -110,8 +110,8 @@ pub const CLAMP_MAX: f64 = 1e12;
 /// [`Precision::F64`] (the default) uses double-precision IEEE-754 arithmetic everywhere and
 /// preserves bit-exact parity with v0.6.0. [`Precision::F32`] evaluates expressions and stores
 /// population semantic vectors in 32-bit `f32` (8-wide AVX2+FMA) while accumulating fitness
-/// reductions in `f64` and guarding SLIM deflation against cancellation, cutting semantic memory
-/// roughly in half and accelerating large-dataset evolution.
+/// reductions in `f64` and guarding SLIM deflation against cancellation. This halves the bytes per
+/// stored semantic value in GSGP and SLIM. Any speedup depends on the algorithm and thread count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Precision {

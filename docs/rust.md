@@ -55,7 +55,7 @@ Set `early_stopping: EarlyStoppingConfig` on `GpConfig`, `GsgpConfig`, or `SlimC
 Set `precision` on `GpConfig`, `GsgpConfig`, or `SlimConfig` to choose `Precision::F64` (default) or `Precision::F32`.
 
 - `Precision::F64` uses 64-bit IEEE-754 arithmetic everywhere and preserves bit-exact parity with v0.6.0.
-- `Precision::F32` evaluates trees and stores population semantic vectors in 32-bit `f32` (8-wide runtime AVX2+FMA with scalar fallback). It accumulates fitness reductions in `f64` and guards SLIM deflation against cancellation. This cuts semantic memory about in half, speeds up large-dataset runs, and keeps `n_jobs = 1` and `n_jobs > 1` bit-identical.
+- `Precision::F32` evaluates trees and stores population semantic vectors in 32-bit `f32` (8-wide runtime AVX2+FMA with scalar fallback). It accumulates fitness reductions in `f64` and guards SLIM deflation against cancellation. This halves the bytes per stored semantic value in GSGP and SLIM, and keeps `n_jobs = 1` and `n_jobs > 1` bit-identical. In a test with 100,000 rows, GP and GSGP searches ran faster than with `f64`. On one thread, SLIM showed no clear gain. GP peak memory did not decrease.
 
 ## GP explainability and intron-filtered feature usage
 

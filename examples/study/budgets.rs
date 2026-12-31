@@ -1,13 +1,13 @@
 //! Fixed-evaluation and fixed-wall-clock budget allocation & generalization study.
 use super::{partition, Result};
+use flora::datasets::{load_benchmark, BenchmarkDataset};
+use flora::{
+    gp_run, gsgp_run, rmse, slim_run, summarize_sample, Dataset, GenerationSnapshot,
+    GenerationStats, GpConfig, GpIndividual, GsgpConfig, GsgpTree, LogLevel, RunOptions,
+    SlimConfig, SlimIndividual,
+};
 use rayon::prelude::*;
 use serde::Serialize;
-use slim_gsgp::datasets::{load_benchmark, BenchmarkDataset};
-use slim_gsgp::{
-    gp_with_observer_and_stats, gsgp_with_observer_and_stats, rmse, slim_with_observer_and_stats,
-    Dataset, GenerationStats, GpConfig, GpIndividual, GsgpConfig, GsgpMutator, GsgpTree, LogLevel,
-    SlimConfig, SlimIndividual, SlimVersion,
-};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::ControlFlow;
@@ -78,7 +78,7 @@ pub enum CapturedElite {
 }
 
 impl CapturedElite {
-    fn predict(&self, x: &slim_gsgp::Matrix) -> Result<Vec<f64>> {
+    fn predict(&self, x: &flora::Matrix) -> Result<Vec<f64>> {
         match self {
             Self::Gp(ind) => Ok(ind.predict(x)?),
             Self::Gsgp(ind) => Ok(ind.predict(x)?),
@@ -223,6 +223,18 @@ impl BudgetTracker {
         ControlFlow::Continue(())
     }
 
+    pub fn observe_snap<I: Clone>(
+        &mut self,
+        t0: Instant,
+        snap: GenerationSnapshot<'_, I>,
+        stats: &GenerationStats,
+        wrap: fn(I) -> CapturedElite,
+    ) -> ControlFlow<()> {
+        self.observe(stats, t0.elapsed().as_secs_f64() * 1000.0, || {
+            wrap(snap.elite.clone())
+        })
+    }
+
     pub fn finish(mut self) -> Vec<CheckpointCapture> {
         if self.next_idx < self.targets.len() {
             if let Some((generation, cumulative, last_gen, elapsed_ms, elite)) = self.last_state {
@@ -304,22 +316,16 @@ fn target_label(is_time: bool, val: f64) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_budget_trajectory(
     experiment: &str,
-    data_name: &str,
-    train: &Dataset,
-    val: &Dataset,
-    test: &Dataset,
-    train_sd: f64,
-    split_seed: u64,
+    split: &SplitBundle,
     algo: StudyAlgo,
     pop_size: usize,
     targets: &[f64],
     is_time: bool,
     timeout_secs: f64,
 ) -> Result<Vec<BudgetRow>> {
-    let seed = split_seed * 100;
+    let seed = split.split_seed * 100;
     let max_n_iter = if is_time {
         200_000usize
     } else {
@@ -334,28 +340,26 @@ fn run_budget_trajectory(
     match algo {
         StudyAlgo::Gp => {
             let cfg = GpConfig {
-                dataset_name: data_name.into(),
+                dataset_name: split.name.clone(),
                 pop_size,
                 n_iter: max_n_iter,
-                p_xo: 0.8,
-                init_depth: 6,
-                max_depth: Some(17),
-                n_jobs: 1,
                 seed,
                 log_level: LogLevel::None,
                 test_elite: false,
-                verbose: false,
                 ..GpConfig::default()
             };
-            let _ =
-                gp_with_observer_and_stats(&train.x, &train.y, None, None, &cfg, |snap, stats| {
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    tracker.observe(stats, elapsed_ms, || CapturedElite::Gp(snap.elite.clone()))
-                })?;
+            let _ = gp_run(
+                &split.train.x,
+                &split.train.y,
+                &cfg,
+                RunOptions::<GpIndividual>::new()
+                    .with_record_test(true)
+                    .with_observer(&mut |s, st| tracker.observe_snap(t0, s, st, CapturedElite::Gp)),
+            )?;
         }
         StudyAlgo::GsgpXo05 | StudyAlgo::GsgpMut => {
             let cfg = GsgpConfig {
-                dataset_name: data_name.into(),
+                dataset_name: split.name.clone(),
                 pop_size,
                 n_iter: max_n_iter,
                 p_xo: if algo == StudyAlgo::GsgpXo05 {
@@ -364,63 +368,47 @@ fn run_budget_trajectory(
                     0.0
                 },
                 init_depth: 6,
-                mutator: GsgpMutator::StandardTwoTrees,
                 reconstruct: true,
-                n_jobs: 1,
                 seed,
                 log_level: LogLevel::None,
                 test_elite: false,
-                verbose: false,
                 ..GsgpConfig::default()
             };
-            let _ = gsgp_with_observer_and_stats(
-                &train.x,
-                &train.y,
-                None,
-                None,
+            let _ = gsgp_run(
+                &split.train.x,
+                &split.train.y,
                 &cfg,
-                |snap, stats| {
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    tracker.observe(stats, elapsed_ms, || {
-                        CapturedElite::Gsgp(snap.elite.clone())
-                    })
-                },
+                RunOptions::<GsgpTree>::new()
+                    .with_record_test(true)
+                    .with_observer(&mut |s, st| {
+                        tracker.observe_snap(t0, s, st, CapturedElite::Gsgp)
+                    }),
             )?;
         }
         StudyAlgo::SlimPlus02 | StudyAlgo::SlimPlus05 => {
             let cfg = SlimConfig {
-                dataset_name: data_name.into(),
-                slim_version: SlimVersion::PlusSig2,
+                dataset_name: split.name.clone(),
                 pop_size,
                 n_iter: max_n_iter,
-                init_depth: 6,
-                max_depth: Some(15),
                 p_inflate: if algo == StudyAlgo::SlimPlus02 {
                     0.2
                 } else {
                     0.5
                 },
-                reconstruct: true,
-                n_jobs: 1,
                 seed,
                 log_level: LogLevel::None,
                 test_elite: false,
-                verbose: false,
                 ..SlimConfig::default()
             };
-            let _ = slim_with_observer_and_stats(
-                &train.x,
-                &train.y,
-                None,
-                None,
+            let _ = slim_run(
+                &split.train.x,
+                &split.train.y,
                 &cfg,
-                false,
-                |snap, stats| {
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    tracker.observe(stats, elapsed_ms, || {
-                        CapturedElite::Slim(snap.elite.clone())
-                    })
-                },
+                RunOptions::<SlimIndividual>::new()
+                    .with_record_test(false)
+                    .with_observer(&mut |s, st| {
+                        tracker.observe_snap(t0, s, st, CapturedElite::Slim)
+                    }),
             )?;
         }
     }
@@ -429,10 +417,8 @@ fn run_budget_trajectory(
     let mut rows = Vec::new();
     for cap in tracker.finish() {
         let target_val = targets[cap.target_idx];
-        let val_preds = cap.elite.predict(&val.x)?;
-        let test_preds = cap.elite.predict(&test.x)?;
-        let val_rmse = rmse(&val.y, &val_preds);
-        let test_rmse = rmse(&test.y, &test_preds);
+        let val_rmse = rmse(&split.val.y, &cap.elite.predict(&split.val.x)?);
+        let test_rmse = rmse(&split.test.y, &cap.elite.predict(&split.test.x)?);
         let train_rmse = cap.elite.train_fitness();
 
         let (eval_overshoot, time_overshoot) = if is_time {
@@ -443,8 +429,8 @@ fn run_budget_trajectory(
 
         rows.push(BudgetRow {
             experiment: experiment.to_string(),
-            data: data_name.to_string(),
-            split: split_seed,
+            data: split.name.clone(),
+            split: split.split_seed,
             seed,
             algorithm: algo.label().to_string(),
             pop_size,
@@ -476,7 +462,7 @@ fn run_budget_trajectory(
             train_rmse,
             val_rmse,
             test_rmse,
-            train_sd,
+            train_sd: split.sd,
         });
     }
     Ok(rows)
@@ -491,10 +477,87 @@ fn write_rows(writer: &mut BufWriter<File>, rows: &[BudgetRow]) -> Result<()> {
     Ok(())
 }
 
-fn target_sd(y: &[f64]) -> f64 {
-    let n = y.len() as f64;
-    let mean = y.iter().sum::<f64>() / n;
-    (y.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()
+struct SplitBundle {
+    name: String,
+    split_seed: u64,
+    train: Dataset,
+    val: Dataset,
+    test: Dataset,
+    sd: f64,
+}
+
+fn load_splits(datasets: &[BenchmarkDataset], n_splits: usize) -> Result<Vec<SplitBundle>> {
+    let mut splits = Vec::new();
+    for &ds in datasets {
+        let loaded = load_benchmark(ds)?;
+        let name = format!("{ds:?}");
+        for split_idx in 0..n_splits {
+            let split_seed = 8000 + split_idx as u64;
+            let [train, val, test] = partition(&loaded, split_seed)?;
+            let sd = summarize_sample(&train.y)?.std_sample;
+            splits.push(SplitBundle {
+                name: name.clone(),
+                split_seed,
+                train,
+                val,
+                test,
+                sd,
+            });
+        }
+    }
+    Ok(splits)
+}
+
+struct GridRunner<'a> {
+    pool: &'a rayon::ThreadPool,
+    writer: &'a mut BufWriter<File>,
+    t_total: Instant,
+}
+
+impl GridRunner<'_> {
+    fn run_parallel(
+        &mut self,
+        experiment: &str,
+        splits: &[SplitBundle],
+        algos: &[StudyAlgo],
+        pops: &[usize],
+        targets: &[usize],
+        timeout_secs: f64,
+    ) -> Result<()> {
+        let targets: Vec<f64> = targets.iter().map(|&b| b as f64).collect();
+        let jobs: Vec<(usize, StudyAlgo, usize)> = (0..splits.len())
+            .flat_map(|s_idx| {
+                algos
+                    .iter()
+                    .flat_map(move |&algo| pops.iter().map(move |&pop| (s_idx, algo, pop)))
+            })
+            .collect();
+        let results: Vec<Vec<BudgetRow>> = self.pool.install(|| {
+            jobs.par_iter()
+                .map(|&(s_idx, algo, pop)| {
+                    run_budget_trajectory(
+                        experiment,
+                        &splits[s_idx],
+                        algo,
+                        pop,
+                        &targets,
+                        false,
+                        timeout_secs,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()
+        })?;
+        for rows in &results {
+            write_rows(self.writer, rows)?;
+        }
+        eprintln!(
+            "[budgets] {experiment} finished ({} runs, {:.1}s)",
+            results.len(),
+            self.t_total.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -525,163 +588,44 @@ pub fn run() -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let file = File::create(&out_path)?;
-    let mut writer = BufWriter::new(file);
-
+    let mut writer = BufWriter::new(File::create(&out_path)?);
     let t_total = Instant::now();
-
-    struct SplitBundle {
-        name: String,
-        split_seed: u64,
-        train: Dataset,
-        val: Dataset,
-        test: Dataset,
-        sd: f64,
-    }
-
-    let mut eval_splits = Vec::new();
-    for ds in DATASETS {
-        let loaded = load_benchmark(ds)?;
-        let name = format!("{ds:?}");
-        for split_idx in 0..n_splits {
-            let split_seed = 8000 + split_idx as u64;
-            let [train, val, test] = partition(&loaded, split_seed)?;
-            let sd = target_sd(&train.y);
-            eval_splits.push(SplitBundle {
-                name: name.clone(),
-                split_seed,
-                train,
-                val,
-                test,
-                sd,
-            });
-        }
-    }
-
-    let mut pilot_splits = Vec::new();
-    for ds in PILOT_DATASETS {
-        let loaded = load_benchmark(ds)?;
-        let name = format!("{ds:?}");
-        for split_idx in 0..n_pilot_splits {
-            let split_seed = 8000 + split_idx as u64;
-            let [train, val, test] = partition(&loaded, split_seed)?;
-            let sd = target_sd(&train.y);
-            pilot_splits.push(SplitBundle {
-                name: name.clone(),
-                split_seed,
-                train,
-                val,
-                test,
-                sd,
-            });
-        }
-    }
-
+    let eval_splits = load_splits(&DATASETS, n_splits)?;
+    let pilot_splits = load_splits(&PILOT_DATASETS, n_pilot_splits)?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build()?;
+    let mut runner = GridRunner {
+        pool: &pool,
+        writer: &mut writer,
+        t_total,
+    };
 
     // 1. Fixed-evaluation P x B grid (parallel across deterministic evaluation runs)
-    let eval_targets: Vec<f64> = EVAL_TARGETS.iter().map(|&b| b as f64).collect();
-    let mut eval_jobs = Vec::new();
-    for (s_idx, _) in eval_splits.iter().enumerate() {
-        for algo in ALL_ALGOS {
-            for pop in EVAL_POPS {
-                eval_jobs.push((s_idx, algo, pop));
-            }
-        }
-    }
-    let eval_results: Vec<Vec<BudgetRow>> = pool.install(|| {
-        eval_jobs
-            .par_iter()
-            .map(|&(s_idx, algo, pop)| {
-                let b = &eval_splits[s_idx];
-                run_budget_trajectory(
-                    "fixed_eval",
-                    &b.name,
-                    &b.train,
-                    &b.val,
-                    &b.test,
-                    b.sd,
-                    b.split_seed,
-                    algo,
-                    pop,
-                    &eval_targets,
-                    false,
-                    EVAL_TIMEOUT_SECS,
-                )
-                .map_err(|e| e.to_string())
-            })
-            .collect::<std::result::Result<Vec<_>, String>>()
-    })?;
-    for rows in &eval_results {
-        write_rows(&mut writer, rows)?;
-    }
-    eprintln!(
-        "[budgets] fixed_eval finished ({} runs, {:.1}s)",
-        eval_results.len(),
-        t_total.elapsed().as_secs_f64()
-    );
+    runner.run_parallel(
+        "fixed_eval",
+        &eval_splits,
+        &ALL_ALGOS,
+        &EVAL_POPS,
+        &EVAL_TARGETS,
+        EVAL_TIMEOUT_SECS,
+    )?;
 
     // 2. Fixed-evaluation 1e6 & 1e7 feasibility pilot on anchor subset (parallel)
-    let pilot_targets: Vec<f64> = PILOT_TARGETS.iter().map(|&b| b as f64).collect();
-    let mut pilot_jobs = Vec::new();
-    for (s_idx, _) in pilot_splits.iter().enumerate() {
-        for algo in PILOT_ALGOS {
-            for pop in PILOT_POPS {
-                pilot_jobs.push((s_idx, algo, pop));
-            }
-        }
-    }
-    let pilot_results: Vec<Vec<BudgetRow>> = pool.install(|| {
-        pilot_jobs
-            .par_iter()
-            .map(|&(s_idx, algo, pop)| {
-                let b = &pilot_splits[s_idx];
-                run_budget_trajectory(
-                    "fixed_eval_pilot",
-                    &b.name,
-                    &b.train,
-                    &b.val,
-                    &b.test,
-                    b.sd,
-                    b.split_seed,
-                    algo,
-                    pop,
-                    &pilot_targets,
-                    false,
-                    PILOT_TIMEOUT_SECS,
-                )
-                .map_err(|e| e.to_string())
-            })
-            .collect::<std::result::Result<Vec<_>, String>>()
-    })?;
-    for rows in &pilot_results {
-        write_rows(&mut writer, rows)?;
-    }
-    eprintln!(
-        "[budgets] fixed_eval_pilot finished ({} runs, {:.1}s)",
-        pilot_results.len(),
-        t_total.elapsed().as_secs_f64()
-    );
+    runner.run_parallel(
+        "fixed_eval_pilot",
+        &pilot_splits,
+        &PILOT_ALGOS,
+        &PILOT_POPS,
+        &PILOT_TARGETS,
+        PILOT_TIMEOUT_SECS,
+    )?;
 
     // 3. Fixed wall-clock time budgets (strictly sequential so wall-clock timing has zero contention)
     let time_targets = TIME_TARGETS_MS.to_vec();
     for b in &eval_splits {
         for algo in PILOT_ALGOS {
             for pop in TIME_POPS {
-                let rows = run_budget_trajectory(
-                    "fixed_time",
-                    &b.name,
-                    &b.train,
-                    &b.val,
-                    &b.test,
-                    b.sd,
-                    b.split_seed,
-                    algo,
-                    pop,
-                    &time_targets,
-                    true,
-                    5.0,
-                )?;
+                let rows =
+                    run_budget_trajectory("fixed_time", b, algo, pop, &time_targets, true, 5.0)?;
                 write_rows(&mut writer, &rows)?;
             }
         }
@@ -703,7 +647,7 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slim_gsgp::ExprNode;
+    use flora::ExprNode;
 
     fn dummy_elite() -> CapturedElite {
         CapturedElite::Gp(GpIndividual::from_expr(ExprNode::Terminal(0)))

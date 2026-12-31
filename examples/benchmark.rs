@@ -1,4 +1,4 @@
-//! Reproducible CPU benchmark suite for FLORA (`slim_gsgp`).
+//! Reproducible CPU benchmark suite for FLORA.
 //!
 //! Run all cases (human-readable table):
 //!     cargo run --release --example benchmark
@@ -7,14 +7,15 @@
 //!     cargo run --release --example benchmark -- --case slim_sig2_parkinson_1t --json
 
 mod runner {
+    use flora::datasets::{load_benchmark, BenchmarkDataset};
+    use flora::fitness::rmse;
+    use flora::gp::{gp, GpConfig};
+    use flora::gsgp::{gsgp, GsgpConfig};
+    use flora::slim::{slim, SlimConfig};
+    use flora::stats::summarize_sample;
+    use flora::types::{LogLevel, Matrix, Result, SlimError, SlimVersion};
+    use flora::utils::train_test_split;
     use serde::Serialize;
-    use slim_gsgp::datasets::{load_benchmark, BenchmarkDataset};
-    use slim_gsgp::fitness::rmse;
-    use slim_gsgp::gp::{gp, GpConfig};
-    use slim_gsgp::gsgp::{gsgp, GsgpConfig};
-    use slim_gsgp::slim::{slim, SlimConfig};
-    use slim_gsgp::types::{LogLevel, Matrix, Result, SlimError, SlimVersion};
-    use slim_gsgp::utils::train_test_split;
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -340,19 +341,18 @@ mod runner {
         })
     }
 
-    fn median(values: &[f64]) -> f64 {
-        let mut sorted = values.to_vec();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let mid = sorted.len() / 2;
-        if sorted.len() % 2 == 1 {
-            sorted[mid]
-        } else {
-            0.5 * (sorted[mid - 1] + sorted[mid])
-        }
-    }
-
-    fn mean(values: &[f64]) -> f64 {
-        values.iter().sum::<f64>() / values.len() as f64
+    fn finish_seed_timing(
+        t0: Instant,
+        predict: impl FnOnce() -> Result<Vec<f64>>,
+    ) -> Result<(f64, f64, Vec<f64>)> {
+        let t1 = Instant::now();
+        let preds = predict()?;
+        let t2 = Instant::now();
+        Ok((
+            (t1 - t0).as_secs_f64() * 1000.0,
+            (t2 - t1).as_secs_f64() * 1000.0,
+            preds,
+        ))
     }
 
     fn run_single_seed(
@@ -377,17 +377,11 @@ mod runner {
                     pop_size,
                     n_iter,
                     p_xo,
-                    elitism: true,
-                    n_elites: 1,
                     max_depth,
                     init_depth,
-                    log_path: None,
                     seed,
                     log_level: LogLevel::None,
-                    verbose: false,
                     n_jobs,
-                    prob_const: 0.0,
-                    test_elite: true,
                     ..GpConfig::default()
                 };
                 let elite = gp(
@@ -397,14 +391,7 @@ mod runner {
                     Some(&data.y_val),
                     &config,
                 )?;
-                let t1 = Instant::now();
-                let preds = elite.predict(&data.x_test)?;
-                let t2 = Instant::now();
-                (
-                    (t1 - t0).as_secs_f64() * 1000.0,
-                    (t2 - t1).as_secs_f64() * 1000.0,
-                    preds,
-                )
+                finish_seed_timing(t0, || elite.predict(&data.x_test))?
             }
             CaseSpec::Gsgp {
                 pop_size,
@@ -419,11 +406,7 @@ mod runner {
                     pop_size,
                     n_iter,
                     p_xo,
-                    elitism: true,
-                    n_elites: 1,
                     init_depth,
-                    ms_lower: 0.0,
-                    ms_upper: 1.0,
                     log_path: diagnostics.then(|| "diagnostics.csv".into()),
                     seed,
                     log_level: if diagnostics {
@@ -431,11 +414,8 @@ mod runner {
                     } else {
                         LogLevel::None
                     },
-                    verbose: false,
                     reconstruct,
-                    prob_const: 0.2,
                     n_jobs,
-                    test_elite: true,
                     ..GsgpConfig::default()
                 };
                 let elite = gsgp(
@@ -445,25 +425,16 @@ mod runner {
                     Some(&data.y_val),
                     &config,
                 )?;
-                let t1 = Instant::now();
-                let preds = if validation_only {
-                    // Both reconstruction profiles already scored the validation set during solve.
-                    elite
-                        .test_semantics
-                        .as_deref()
-                        .ok_or(SlimError::PredictionUnavailable(
-                            "missing validation semantics",
-                        ))?
-                        .clone()
-                } else {
-                    elite.predict(&data.x_test)?
-                };
-                let t2 = Instant::now();
-                (
-                    (t1 - t0).as_secs_f64() * 1000.0,
-                    (t2 - t1).as_secs_f64() * 1000.0,
-                    preds,
-                )
+                finish_seed_timing(t0, || {
+                    if validation_only {
+                        // Both reconstruction profiles already scored the validation set during solve.
+                        elite.test_semantics.as_deref().cloned().ok_or(
+                            SlimError::PredictionUnavailable("missing validation semantics"),
+                        )
+                    } else {
+                        elite.predict(&data.x_test)
+                    }
+                })?
             }
             CaseSpec::Slim {
                 version,
@@ -480,22 +451,13 @@ mod runner {
                     slim_version: version,
                     pop_size,
                     n_iter,
-                    elitism: true,
-                    n_elites: 1,
                     init_depth,
-                    ms_lower: 0.0,
-                    ms_upper: 1.0,
                     p_inflate,
-                    log_path: None,
                     seed,
                     log_level: LogLevel::None,
-                    verbose: false,
                     reconstruct,
-                    prob_const: 0.2,
-                    copy_parent: true,
                     max_depth,
                     n_jobs,
-                    test_elite: true,
                     ..SlimConfig::default()
                 };
                 let elite = slim(
@@ -505,14 +467,7 @@ mod runner {
                     Some(&data.y_val),
                     &config,
                 )?;
-                let t1 = Instant::now();
-                let preds = elite.predict(&data.x_test)?;
-                let t2 = Instant::now();
-                (
-                    (t1 - t0).as_secs_f64() * 1000.0,
-                    (t2 - t1).as_secs_f64() * 1000.0,
-                    preds,
-                )
+                finish_seed_timing(t0, || elite.predict(&data.x_test))?
             }
         };
 
@@ -579,10 +534,10 @@ mod runner {
             pop_size,
             n_iter,
             n_jobs,
-            median_solve_ms: median(&solve_vals),
-            median_predict_ms: median(&predict_vals),
-            median_total_ms: median(&total_vals),
-            mean_test_rmse: mean(&rmse_vals),
+            median_solve_ms: summarize_sample(&solve_vals)?.median,
+            median_predict_ms: summarize_sample(&predict_vals)?.median,
+            median_total_ms: summarize_sample(&total_vals)?.median,
+            mean_test_rmse: summarize_sample(&rmse_vals)?.mean,
             runs,
         })
     }
@@ -625,7 +580,7 @@ mod runner {
     }
 
     fn trial() -> Result<()> {
-        use slim_gsgp::utils::train_test_split_indices;
+        use flora::utils::train_test_split_indices;
         let args: Trial = serde_json::from_reader(std::io::stdin().lock())?;
         if matches!(
             args.spec,
@@ -735,6 +690,6 @@ mod runner {
     }
 }
 
-fn main() -> slim_gsgp::Result<()> {
+fn main() -> flora::Result<()> {
     runner::run()
 }

@@ -1,11 +1,42 @@
 //! Iterative simplification, formatting, and structural analysis for [`ExprNode`] trees.
 
-use super::{FormatOptions, SimplifyMode};
+use super::{escape_dot_label, FormatOptions, SimplifyMode};
 use crate::functions::{apply_op_scalar_clamped, is_safe_divisor};
 use crate::tree::{ExprKey, ExprNode};
 use crate::types::{FunctionOp, CLAMP_MAX, CLAMP_MIN};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// Target mathematical syntax shared by expression and SLIM formula renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderSyntax {
+    Unicode,
+    Ascii,
+    Latex,
+}
+
+impl RenderSyntax {
+    #[inline]
+    pub(super) const fn from_opts(opts: &FormatOptions<'_>, latex: bool) -> Self {
+        if latex {
+            Self::Latex
+        } else if opts.unicode {
+            Self::Unicode
+        } else {
+            Self::Ascii
+        }
+    }
+
+    #[inline]
+    pub(super) const fn mul_op(self) -> &'static str {
+        match self {
+            Self::Unicode => "·",
+            Self::Ascii => "*",
+            Self::Latex => "\\cdot",
+        }
+    }
+}
 
 #[inline]
 fn is_already_clamped(node: &ExprNode) -> bool {
@@ -295,7 +326,7 @@ fn escape_latex_text(s: &str) -> String {
 }
 
 /// Returns the LaTeX math representation for feature `idx`.
-pub(super) fn feature_name_latex(idx: usize, opts: &FormatOptions<'_>) -> String {
+fn feature_name_latex(idx: usize, opts: &FormatOptions<'_>) -> String {
     if let Some(name) = named_feature(idx, opts) {
         return format!("\\mathrm{{{}}}", escape_latex_text(name));
     }
@@ -336,16 +367,16 @@ fn needs_parens_left(parent_op: FunctionOp, left: &ExprNode, infix_div: bool) ->
 fn needs_parens_right(
     parent_op: FunctionOp,
     right: &ExprNode,
-    infix_div: bool,
-    latex_mode: bool,
+    syntax: RenderSyntax,
     precision: usize,
 ) -> bool {
+    let infix_div = syntax != RenderSyntax::Ascii;
     match right {
         ExprNode::Constant(c) => {
             if *c < 0.0 {
                 return true;
             }
-            if latex_mode
+            if syntax == RenderSyntax::Latex
                 && parent_op == FunctionOp::Divide
                 && format_constant(*c, precision).contains('e')
             {
@@ -372,18 +403,22 @@ fn needs_parens_right(
 
 /// Formats an already-simplified [`ExprNode`] as a precedence-aware infix string.
 pub(super) fn format_expr_infix_raw(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
-    format_expr_raw(expr, opts, false)
+    format_expr_raw(expr, opts, RenderSyntax::from_opts(opts, false))
 }
 
-/// Shared paren-stack traversal; `latex` selects LaTeX tokens instead of plain infix text.
-fn format_expr_raw(expr: &ExprNode, opts: &FormatOptions<'_>, latex: bool) -> String {
+/// Shared paren-stack traversal parameterized by [`RenderSyntax`].
+pub(super) fn format_expr_raw(
+    expr: &ExprNode,
+    opts: &FormatOptions<'_>,
+    syntax: RenderSyntax,
+) -> String {
     enum Step<'a> {
         Node(&'a ExprNode),
         Lit(&'static str),
     }
 
-    // LaTeX always uses infix division precedence; plain text does so only with unicode `⊘`.
-    let infix_div = latex || opts.unicode;
+    // LaTeX and Unicode use infix division precedence; ASCII renders `pdiv(a, b)`.
+    let infix_div = syntax != RenderSyntax::Ascii;
     let mut out = String::new();
     let mut stack = Vec::with_capacity(64);
     stack.push(Step::Node(expr));
@@ -392,33 +427,38 @@ fn format_expr_raw(expr: &ExprNode, opts: &FormatOptions<'_>, latex: bool) -> St
         match step {
             Step::Lit(s) => out.push_str(s),
             Step::Node(node) => match node {
-                ExprNode::Terminal(idx) if latex => out.push_str(&feature_name_latex(*idx, opts)),
-                ExprNode::Terminal(idx) => out.push_str(&feature_name(*idx, opts)),
-                ExprNode::Constant(c) if latex => {
-                    out.push_str(&format_float_latex(*c, opts.precision));
-                }
-                ExprNode::Constant(c) => out.push_str(&format_constant(*c, opts.precision)),
-                ExprNode::Binary { op, left, right } => {
-                    if !latex && *op == FunctionOp::Divide && !opts.unicode {
-                        out.push_str("pdiv(");
-                        stack.push(Step::Lit(")"));
-                        stack.push(Step::Node(right));
-                        stack.push(Step::Lit(", "));
-                        stack.push(Step::Node(left));
-                        continue;
+                ExprNode::Terminal(idx) => match syntax {
+                    RenderSyntax::Latex => out.push_str(&feature_name_latex(*idx, opts)),
+                    RenderSyntax::Unicode | RenderSyntax::Ascii => {
+                        out.push_str(&feature_name(*idx, opts));
                     }
-                    let op_str = match (op, latex) {
+                },
+                ExprNode::Constant(c) => match syntax {
+                    RenderSyntax::Latex => out.push_str(&format_float_latex(*c, opts.precision)),
+                    RenderSyntax::Unicode | RenderSyntax::Ascii => {
+                        out.push_str(&format_constant(*c, opts.precision));
+                    }
+                },
+                ExprNode::Binary { op, left, right } => {
+                    let op_str = match (*op, syntax) {
+                        (FunctionOp::Divide, RenderSyntax::Ascii) => {
+                            out.push_str("pdiv(");
+                            stack.push(Step::Lit(")"));
+                            stack.push(Step::Node(right));
+                            stack.push(Step::Lit(", "));
+                            stack.push(Step::Node(left));
+                            continue;
+                        }
                         (FunctionOp::Add, _) => " + ",
                         (FunctionOp::Subtract, _) => " - ",
-                        (FunctionOp::Multiply, true) => " \\cdot ",
-                        (FunctionOp::Multiply, false) if opts.unicode => " · ",
-                        (FunctionOp::Multiply, false) => " * ",
-                        (FunctionOp::Divide, true) => " \\oslash ",
-                        (FunctionOp::Divide, false) => " ⊘ ",
+                        (FunctionOp::Multiply, RenderSyntax::Latex) => " \\cdot ",
+                        (FunctionOp::Multiply, RenderSyntax::Unicode) => " · ",
+                        (FunctionOp::Multiply, RenderSyntax::Ascii) => " * ",
+                        (FunctionOp::Divide, RenderSyntax::Latex) => " \\oslash ",
+                        (FunctionOp::Divide, RenderSyntax::Unicode) => " ⊘ ",
                     };
                     let wrap_left = needs_parens_left(*op, left, infix_div);
-                    let wrap_right =
-                        needs_parens_right(*op, right, infix_div, latex, opts.precision);
+                    let wrap_right = needs_parens_right(*op, right, syntax, opts.precision);
 
                     if wrap_right {
                         stack.push(Step::Lit(")"));
@@ -459,7 +499,7 @@ pub fn format_expr_infix(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
 
 /// Formats an already-simplified [`ExprNode`] as a LaTeX math expression.
 pub(super) fn format_expr_latex_raw(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
-    format_expr_raw(expr, opts, true)
+    format_expr_raw(expr, opts, RenderSyntax::Latex)
 }
 
 /// Formats an [`ExprNode`] iteratively as a LaTeX mathematical expression.
@@ -477,7 +517,7 @@ pub fn format_expr_latex(expr: &ExprNode, opts: &FormatOptions<'_>) -> String {
 }
 
 /// Returns the short node label used in hierarchical tree and DOT views.
-pub(super) fn expr_node_label(node: &ExprNode, opts: &FormatOptions<'_>) -> String {
+fn expr_node_label(node: &ExprNode, opts: &FormatOptions<'_>) -> String {
     match node {
         ExprNode::Terminal(idx) => feature_name(*idx, opts).into_owned(),
         ExprNode::Constant(c) => format_constant(*c, opts.precision),
@@ -620,8 +660,43 @@ pub(super) fn expr_features(expr: &ExprNode) -> BTreeMap<usize, usize> {
     counts
 }
 
-/// Returns the total number of nodes in `expr` iteratively.
-#[inline]
-pub(super) fn expr_node_count(expr: &ExprNode) -> usize {
-    expr.node_count()
+/// Emits an iterative Graphviz DOT AST subtree for `expr` with node IDs `{id_prefix}n0`,
+/// `{id_prefix}n1`, ..., returning the root node ID.
+pub(super) fn write_dot_expr_subtree(
+    out: &mut String,
+    id_prefix: &str,
+    expr: &ExprNode,
+    opts: &FormatOptions<'_>,
+) -> String {
+    let mut next_id = 0usize;
+    let root_id = format!("{id_prefix}n{next_id}");
+    next_id += 1;
+
+    let mut stack: Vec<(String, &ExprNode)> = Vec::with_capacity(64);
+    stack.push((root_id.clone(), expr));
+
+    while let Some((node_id, node)) = stack.pop() {
+        let label = escape_dot_label(&expr_node_label(node, opts));
+        let fill = match node {
+            ExprNode::Terminal(_) => "#E6F2F6",
+            ExprNode::Constant(_) => "#F5F5F5",
+            ExprNode::Binary { .. } => "#FFFFFF",
+        };
+        let _ = writeln!(
+            out,
+            "  {node_id} [label=\"{label}\", shape=ellipse, style=filled, fillcolor=\"{fill}\"];",
+        );
+        if let ExprNode::Binary { left, right, .. } = node {
+            let left_id = format!("{id_prefix}n{next_id}");
+            next_id += 1;
+            let right_id = format!("{id_prefix}n{next_id}");
+            next_id += 1;
+            let _ = writeln!(out, "  {node_id} -> {left_id};");
+            let _ = writeln!(out, "  {node_id} -> {right_id};");
+            stack.push((right_id, right));
+            stack.push((left_id, left));
+        }
+    }
+
+    root_id
 }

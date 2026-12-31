@@ -1,8 +1,8 @@
-fn main() -> slim_gsgp::Result<()> {
-    use slim_gsgp::datasets::load_ppb;
-    use slim_gsgp::fitness::rmse;
-    use slim_gsgp::gp::{gp, GpConfig};
-    use slim_gsgp::utils::train_test_split;
+fn main() -> flora::Result<()> {
+    use flora::datasets::load_ppb;
+    use flora::fitness::rmse;
+    use flora::gp::{gp, GpConfig};
+    use flora::utils::train_test_split;
 
     // Load the PPB dataset and split into train (60%), validation (20%), and test (20%).
     let dataset = load_ppb()?;

@@ -350,10 +350,7 @@ mod tests {
     #[test]
     fn load_csv_and_delimited_file_roundtrip_and_missing_io_error() {
         let mut path: PathBuf = std::env::temp_dir();
-        path.push(format!(
-            "slim_gsgp_datasets_test_{}.csv",
-            std::process::id()
-        ));
+        path.push(format!("flora_datasets_test_{}.csv", std::process::id()));
         std::fs::write(&path, "f0,f1,y\n1.5,2.5,3.5\n4.5,5.5,6.5\n").expect("write temp csv");
 
         let ds = load_csv_file(&path, true).expect("load_csv_file should succeed");
@@ -364,7 +361,7 @@ mod tests {
         assert_eq!(ds.y, vec![3.5, 6.5]);
 
         let mut ws_path: PathBuf = std::env::temp_dir();
-        ws_path.push(format!("slim_gsgp_datasets_ws_{}.txt", std::process::id()));
+        ws_path.push(format!("flora_datasets_ws_{}.txt", std::process::id()));
         std::fs::write(&ws_path, "row0 10.0 20.0 30.0\nrow1 40.0 50.0 60.0\n")
             .expect("write temp ws file");
 
@@ -384,7 +381,7 @@ mod tests {
         assert_eq!(ws_ds.x.col(0), &[10.0, 40.0]);
         assert_eq!(ws_ds.y, vec![30.0, 60.0]);
 
-        let missing = Path::new("definitely_nonexistent_slim_gsgp_dataset_file.csv");
+        let missing = Path::new("definitely_nonexistent_flora_dataset_file.csv");
         assert!(matches!(
             load_csv_file(missing, true),
             Err(SlimError::Io(_))

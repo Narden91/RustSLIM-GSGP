@@ -1,15 +1,16 @@
 //! Group-disjoint fitness traces for two measured regression datasets.
+use flora::{
+    datasets::{load_airfoil, load_concrete_strength},
+    gp_run, rmse, Dataset, GpConfig, GpIndividual, LogLevel, Matrix, RunOptions,
+};
 use rand::{seq::SliceRandom, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
-use slim_gsgp::{
-    datasets::{load_airfoil, load_concrete_strength},
-    gp_with_observer, rmse, Dataset, GpConfig, LogLevel, Matrix,
-};
 use std::{
     collections::BTreeMap,
     error::Error,
     io::{self, Write},
+    ops::ControlFlow,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -34,15 +35,9 @@ fn partition(d: &Dataset, airfoil: bool, seed: u64) -> [Vec<usize>; 3] {
 }
 
 fn moments(values: &[f64], rows: &[usize]) -> (f64, f64) {
-    let n = rows.len() as f64;
-    let mean = rows.iter().map(|&i| values[i]).sum::<f64>() / n;
-    let sd = (rows
-        .iter()
-        .map(|&i| (values[i] - mean).powi(2))
-        .sum::<f64>()
-        / n)
-        .sqrt();
-    (mean, sd)
+    let sub: Vec<f64> = rows.iter().map(|&i| values[i]).collect();
+    let mean = sub.iter().sum::<f64>() / sub.len() as f64;
+    (mean, flora::utils::std_dev(&sub))
 }
 
 #[derive(Serialize)]
@@ -104,14 +99,22 @@ fn run(
     };
     if log_inputs {
         cfg.tree_functions
-            .retain(|op| !matches!(op, slim_gsgp::FunctionOp::Divide));
+            .retain(|op| !matches!(op, flora::FunctionOp::Divide));
     }
     let mut train = Vec::new();
     let mut elites = Vec::new();
-    gp_with_observer(&x.select_rows(rows)?, &y, None, None, &cfg, |s| {
-        train.push(s.elite.fitness.expect("evaluated elite") * sd);
-        elites.push(s.elite.clone());
-    })?;
+    let _ = gp_run(
+        &x.select_rows(rows)?,
+        &y,
+        &cfg,
+        RunOptions::<GpIndividual>::new()
+            .with_record_test(true)
+            .with_observer(&mut |s, _| {
+                train.push(s.elite.fitness.expect("evaluated elite") * sd);
+                elites.push(s.elite.clone());
+                ControlFlow::Continue(())
+            }),
+    )?;
     let score = |ids: &[usize]| -> Result<(f64, Vec<f64>)> {
         let labels: Vec<_> = ids.iter().map(|&i| d.y[i]).collect();
         let baseline = rmse(&labels, &vec![mean; ids.len()]);

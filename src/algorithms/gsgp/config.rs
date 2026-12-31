@@ -1,14 +1,11 @@
-use crate::algorithms::common::{validate_early_stopping, EarlyStoppingConfig};
+use crate::algorithms::common::{effective_constants, validate_algo_config, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
 use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Precision, Result, SlimError,
 };
-use crate::utils::{
-    validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
-    validate_ms_bounds, validate_probability, CommonValidation,
-};
+use crate::utils::{validate_ms_bounds, validate_probability, CommonValidation};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -39,12 +36,6 @@ impl GsgpMutator {
             Self::ProductTwoTrees => "product_two_trees_geometric_mutation",
             Self::ProductOneTree => "product_one_trees_geometric_mutation",
         }
-    }
-
-    /// Returns the canonical mutator identifier (alias for [`Self::as_str`]).
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        self.as_str()
     }
 }
 
@@ -167,45 +158,39 @@ impl GsgpConfig {
         x_test: Option<&Matrix>,
         y_test: Option<&[f64]>,
     ) -> Result<()> {
-        let effective_constants: &[f64] =
-            if self.tree_constants.is_empty() && self.erc_range.is_some() {
-                &[0.0]
-            } else {
-                &self.tree_constants
-            };
-        validate_common_inputs(&CommonValidation {
-            x_train,
-            y_train,
-            x_test,
-            y_test,
-            pop_size: self.pop_size,
-            n_iter: self.n_iter,
-            elitism: self.elitism,
-            n_elites: self.n_elites,
-            init_depth: self.init_depth,
-            prob_const: self.prob_const,
-            tree_functions: &self.tree_functions,
-            tree_constants: effective_constants,
-            n_jobs: self.n_jobs,
-            tournament_size: self.tournament_size,
-        })?;
-        validate_probability("p_xo", self.p_xo)?;
-        validate_ms_bounds(self.ms_lower, self.ms_upper)?;
-        validate_fitness_direction(&self.fitness_function, self.minimization)?;
-        validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
-        if self.early_stopping.validation_fraction.is_some() && !self.reconstruct {
-            return Err(SlimError::InvalidConfig(
-                "early_stopping.validation_fraction requires reconstruct = true".into(),
-            ));
-        }
-        self.grow_options().validate()?;
-        validate_early_stopping(
+        let tree_constants = effective_constants(&self.tree_constants, self.erc_range);
+        validate_algo_config(
+            &CommonValidation {
+                x_train,
+                y_train,
+                x_test,
+                y_test,
+                pop_size: self.pop_size,
+                n_iter: self.n_iter,
+                elitism: self.elitism,
+                n_elites: self.n_elites,
+                init_depth: self.init_depth,
+                prob_const: self.prob_const,
+                tree_functions: &self.tree_functions,
+                tree_constants,
+                n_jobs: self.n_jobs,
+                tournament_size: self.tournament_size,
+            },
+            &self.fitness_function,
+            self.minimization,
+            self.grow_options(),
             &self.early_stopping,
-            x_train.n_rows(),
-            y_train,
-            self.fitness_function.is_binary_classification(),
-        )?;
-        Ok(())
+            || {
+                validate_probability("p_xo", self.p_xo)?;
+                validate_ms_bounds(self.ms_lower, self.ms_upper)?;
+                if self.early_stopping.validation_fraction.is_some() && !self.reconstruct {
+                    return Err(SlimError::InvalidConfig(
+                        "early_stopping.validation_fraction requires reconstruct = true".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )
     }
 
     #[inline]
@@ -333,7 +318,6 @@ mod tests {
         ];
         for (mutator, expected) in cases {
             assert_eq!(mutator.as_str(), expected);
-            assert_eq!(mutator.name(), expected);
             assert_eq!(mutator.to_string(), expected);
         }
     }

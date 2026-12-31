@@ -1,4 +1,4 @@
-# Contributing to FLORA (crate `slim_gsgp`)
+# Contributing to FLORA
 
 Contributions are welcome under the repository's MIT license (see [LICENSE](LICENSE)).
 
@@ -10,7 +10,7 @@ The crate is organized into an acyclic layered layout under `src/`:
 - **Diagnostics (`src/explain/`, `src/stn/`, `src/stats.rs`):** simplification rules, ablation reports, STN encoders, and nonparametric statistical tests.
 - **Bindings and tooling (`examples/`, `scripts/`):** Python bindings (for example PyO3), plotting presets, and cross-platform benchmarks.
 
-If you only need a custom objective or stopping rule, you do not need to modify the crate: use `FitnessMetric::custom` and the `*_with_observer_and_stats` functions directly from Rust (see [docs/rust.md](docs/rust.md)).
+If you only need a custom objective or stopping rule, you do not need to modify the crate: use `FitnessMetric::custom` with `gp_run`, `gsgp_run`, or `slim_run` and `RunOptions::with_observer` directly from Rust (see [docs/rust.md](docs/rust.md)).
 
 ## Architectural invariants
 
@@ -35,8 +35,8 @@ cargo test --doc
 cargo clippy --all-targets --all-features
 ```
 
-For algorithm changes, add a regression test verifying bit-for-bit equality between `n_jobs = 1` and `n_jobs = 4` (see `slim_with_observer_matches_slim_and_parallel_bit_for_bit` in `src/algorithms/slim/engine.rs`).
+For algorithm changes, add a regression test that verifies bit-for-bit equality between `n_jobs = 1` and `n_jobs = 4` (see `slim_run_matches_slim_and_parallel_bit_for_bit` in `src/algorithms/slim/engine.rs`).
 
 ## Reporting issues
 
-Include the crate version (`slim_campaign --version`), Rust toolchain version (`rustc --version`), OS and CPU architecture, and a minimal JSON config or Rust snippet that reproduces the issue.
+Include the crate version (`flora --version`), Rust toolchain version (`rustc --version`), OS and CPU architecture, and a minimal JSON config or Rust snippet that reproduces the issue.

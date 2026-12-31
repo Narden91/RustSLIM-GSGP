@@ -206,7 +206,7 @@ mod tests {
     fn temp_path(label: &str, ext: &str) -> PathBuf {
         let seq = TEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "slim_gsgp_gp_unit_{label}_{}_{}.{ext}",
+            "flora_gp_unit_{label}_{}_{}.{ext}",
             std::process::id(),
             seq
         ))

@@ -1,5 +1,6 @@
-//! Structural and semantic population diversity metrics.
+//! Population semantic diversity metrics (plus crate-internal structural diversity helpers).
 
+#[cfg(target_arch = "x86_64")]
 use crate::functions::has_avx2_fma;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ const PARALLEL_UNIQUE_THRESHOLD: usize = 16;
 ///
 /// Returns `0.0` for empty populations, `n_niches <= 1`, or equal node counts.
 #[must_use]
-pub fn niche_entropy(node_counts: &[usize], n_niches: usize) -> f64 {
+pub(crate) fn niche_entropy(node_counts: &[usize], n_niches: usize) -> f64 {
     if node_counts.is_empty() || n_niches <= 1 {
         return 0.0;
     }

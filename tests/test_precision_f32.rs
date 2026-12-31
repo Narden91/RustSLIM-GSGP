@@ -1,34 +1,12 @@
-use slim_gsgp::{
+mod common;
+
+use common::{make_binary_data, make_regression_data};
+use flora::{
     estimate_gsgp_memory, estimate_slim_memory, gp, gsgp, slim, EarlyStoppingConfig, FitnessKind,
-    FitnessMetric, GpConfig, GsgpConfig, GsgpMutator, Matrix, Precision, SingleRunConfig,
-    SlimConfig, SlimStepStrategy, SlimVersion,
+    FitnessMetric, GpConfig, GsgpConfig, GsgpMutator, Precision, SingleRunConfig, SlimConfig,
+    SlimStepStrategy, SlimVersion,
 };
 use std::sync::Arc;
-
-fn make_regression_data(n: usize, d: usize) -> (Matrix, Vec<f64>) {
-    let mut cols = vec![0.0_f64; n * d];
-    let mut y = vec![0.0_f64; n];
-    for i in 0..n {
-        let t = (i as f64) * 0.031_25 - 2.0;
-        for c in 0..d {
-            cols[c * n + i] = ((t + (c as f64) * 0.7).sin()) * 1.5;
-        }
-        let x0 = cols[i];
-        let x1 = cols[n + i];
-        let x2 = cols[2 * n + i];
-        y[i] = 1.4 * x0 * x1 - 0.7 * x2 + 0.25 * x0 * x0;
-    }
-    (Matrix::from_col_major(n, d, cols).unwrap(), y)
-}
-
-fn make_binary_data(n: usize, d: usize) -> (Matrix, Vec<f64>) {
-    let (x, y_cont) = make_regression_data(n, d);
-    let y = y_cont
-        .into_iter()
-        .map(|v| if v >= 0.0 { 1.0 } else { 0.0 })
-        .collect();
-    (x, y)
-}
 
 #[test]
 fn precision_serde_and_memory_estimator_defaults() {
@@ -175,7 +153,7 @@ fn gsgp_f32_all_mutators_crossover_and_thread_determinism() {
                 let p4 = e4.predict(&x_te).unwrap();
                 assert_eq!(p1, p4);
                 let recomputed =
-                    slim_gsgp::GsgpTree::from_node(e1.structure.clone().unwrap(), e1.n_features);
+                    flora::GsgpTree::from_node(e1.structure.clone().unwrap(), e1.n_features);
                 assert_eq!(
                     (e1.nodes, e1.depth),
                     (recomputed.nodes, recomputed.depth),
@@ -269,7 +247,7 @@ fn slim_f32_all_versions_strategies_thread_determinism_and_deflate_drift() {
     let elite = slim(&x_tr, &y_tr, None, None, &drift_cfg).unwrap();
     let pred_f64 = elite.predict(&x_tr).unwrap();
     let cached_fit = elite.fitness.unwrap();
-    let exact_fit = slim_gsgp::rmse(&y_tr, &pred_f64);
+    let exact_fit = flora::rmse(&y_tr, &pred_f64);
     let y_mean = y_tr.iter().sum::<f64>() / (y_tr.len() as f64);
     let y_std =
         (y_tr.iter().map(|v| (v - y_mean).powi(2)).sum::<f64>() / (y_tr.len() as f64)).sqrt();

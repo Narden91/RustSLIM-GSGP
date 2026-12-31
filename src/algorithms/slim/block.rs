@@ -1,7 +1,7 @@
 use crate::fitness::{PreparedMetric, TiledFitnessAcc, EVAL_TILE};
 #[cfg(target_arch = "x86_64")]
 use crate::functions::sigmoid_slice_avx2_fma;
-use crate::functions::{clamp_slice_in_place, has_avx2_fma, sigmoid_slice_in_place};
+use crate::functions::{clamp_slice_in_place, sigmoid_slice_in_place};
 use crate::tree::{
     eval_compiled_slice_into_tile, eval_compiled_slice_readonly, AlignedTile, CompiledSlice,
     EvalScratch, ExprKey, ExprNode, RpnOp,
@@ -12,6 +12,25 @@ use crate::types::{Matrix, Result, SlimOperator, CLAMP_MAX, CLAMP_MIN};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// Dispatches to `$avx2` on `x86_64` when runtime AVX2+FMA is available, else `$scalar`.
+macro_rules! dispatch_avx2 {
+    (avx2: $avx2:expr, scalar: $scalar:expr $(,)?) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::functions::has_avx2_fma() {
+                $avx2
+            } else {
+                $scalar
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            $scalar
+        }
+    }};
+}
+pub(super) use dispatch_avx2;
 
 const TILE: usize = EVAL_TILE;
 const PARALLEL_PREDICT_MIN_ROWS: usize = 32_768;
@@ -165,85 +184,43 @@ impl SlimBlock {
         out: &mut Vec<f64>,
         _tmp_buf: &mut Vec<f64>,
     ) -> Result<()> {
+        let operator = match self {
+            Self::Base(expr) => return expr.eval_into(x, scratch, out),
+            Self::TwoTreeDelta { operator, .. } | Self::OneTreeDelta { operator, .. } => *operator,
+        };
+        scratch.clear_ops();
+        let (compiled, slots) = compile_single_block(self, x.n_cols(), scratch)?;
+        scratch.ensure_tile_stack_pub(slots.max(2));
         let n = x.n_rows();
-        match self {
-            Self::Base(expr) => expr.eval_into(x, scratch, out),
-            Self::TwoTreeDelta {
-                tree1,
-                tree2,
-                ms,
-                operator,
-            } => {
-                let n_cols = x.n_cols();
-                scratch.clear_ops();
-                let c1 = scratch.compile_append(tree1, n_cols, true)?;
-                let same = ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2);
-                let c2 = if same {
-                    c1
-                } else {
-                    scratch.compile_append(tree2, n_cols, true)?
-                };
-                let slots = c1.stack_slots().max(c2.stack_slots() + 1).max(2);
-                scratch.ensure_tile_stack_pub(slots);
-                let (ops, stack) = scratch.ops_and_stack();
-                out.clear();
-                out.reserve(n);
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2_fma() {
-                    // SAFETY: Runtime feature check confirmed AVX2+FMA.
-                    unsafe {
-                        eval_two_tree_delta_tiled_avx2(
-                            c1, c2, same, *ms, *operator, ops, x, n, stack, out,
-                        );
-                    }
-                    return Ok(());
-                }
+        let (ops, stack) = scratch.ops_and_stack();
+        out.clear();
+        out.reserve(n);
+        dispatch_avx2!(
+            // SAFETY: Runtime feature check confirmed AVX2+FMA.
+            avx2: unsafe { eval_compiled_delta_tiled_avx2(compiled, operator, ops, x, n, stack, out) },
+            scalar: {
                 let mut start = 0;
                 while start < n {
                     let len = (n - start).min(TILE);
-                    let delta = eval_two_tree_delta_tile_scalar(
-                        c1, c2, same, *ms, *operator, ops, x, start, len, stack,
-                    );
+                    let delta = match compiled {
+                        CompiledPredictBlock::TwoTree { c1, c2, same, ms } => {
+                            eval_two_tree_delta_tile_scalar(
+                                c1, c2, same, ms, operator, ops, x, start, len, stack,
+                            )
+                        }
+                        CompiledPredictBlock::OneTree { c1, ms, sigmoid } => {
+                            eval_one_tree_delta_tile_scalar(
+                                c1, ms, operator, sigmoid, ops, x, start, len, stack,
+                            )
+                        }
+                        CompiledPredictBlock::Base(_) => unreachable!("handled above"),
+                    };
                     out.extend_from_slice(delta);
                     start += len;
                 }
-                Ok(())
-            }
-            Self::OneTreeDelta {
-                tree,
-                ms,
-                operator,
-                sigmoid,
-            } => {
-                let n_cols = x.n_cols();
-                scratch.clear_ops();
-                let c1 = scratch.compile_append(tree, n_cols, *sigmoid)?;
-                scratch.ensure_tile_stack_pub(c1.stack_slots().max(1));
-                let (ops, stack) = scratch.ops_and_stack();
-                out.clear();
-                out.reserve(n);
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2_fma() {
-                    // SAFETY: Runtime feature check confirmed AVX2+FMA.
-                    unsafe {
-                        eval_one_tree_delta_tiled_avx2(
-                            c1, *ms, *operator, *sigmoid, ops, x, n, stack, out,
-                        );
-                    }
-                    return Ok(());
-                }
-                let mut start = 0;
-                while start < n {
-                    let len = (n - start).min(TILE);
-                    let delta = eval_one_tree_delta_tile_scalar(
-                        c1, *ms, *operator, *sigmoid, ops, x, start, len, stack,
-                    );
-                    out.extend_from_slice(delta);
-                    start += len;
-                }
-                Ok(())
-            }
-        }
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn format_block(&self) -> String {
@@ -315,92 +292,28 @@ unsafe fn accumulate_slice_in_place_avx2(acc: &mut [f64], rhs: &[f64], operator:
 /// Applies `acc[i] = acc[i] op rhs[i]` elementwise for [`SlimOperator::Sum`] or [`SlimOperator::Mul`].
 #[inline]
 pub(crate) fn accumulate_slice_in_place(acc: &mut [f64], rhs: &[f64], operator: SlimOperator) {
-    debug_assert_eq!(acc.len(), rhs.len());
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            accumulate_slice_in_place_avx2(acc, rhs, operator);
-        }
-        return;
-    }
-    accumulate_slice_in_place_inner(acc, rhs, operator);
+    assert_eq!(acc.len(), rhs.len());
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; slice lengths match.
+        avx2: unsafe { accumulate_slice_in_place_avx2(acc, rhs, operator) },
+        scalar: accumulate_slice_in_place_inner(acc, rhs, operator),
+    );
 }
 
 #[inline(always)]
 fn combine_two_sigs_lhs_mut_inner(sig1: &mut [f64], sig2: &[f64], ms: f64, operator: SlimOperator) {
     debug_assert_eq!(sig1.len(), sig2.len());
-    match operator {
-        SlimOperator::Sum => {
-            for (a, &b) in sig1.iter_mut().zip(sig2.iter()) {
-                *a = ms * (*a - b);
-            }
-        }
-        SlimOperator::Mul => {
-            for (a, &b) in sig1.iter_mut().zip(sig2.iter()) {
-                *a = 1.0 + ms * (*a - b);
-            }
-        }
-    }
-}
-
-/// Non-FMA AVX2 `sig1[i] = (1.0 +) ms * (sig1[i] - sig2[i])` preserving 0-bit parity with scalar.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn combine_two_sigs_lhs_mut_avx2(
-    sig1: &mut [f64],
-    sig2: &[f64],
-    ms: f64,
-    operator: SlimOperator,
-) {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
-        _mm256_sub_pd,
-    };
-    let n = sig1.len().min(sig2.len());
-    let (p1, p2) = (sig1.as_mut_ptr(), sig2.as_ptr());
-    let vms = _mm256_set1_pd(ms);
-    let vone = _mm256_set1_pd(1.0);
     let is_mul = operator == SlimOperator::Mul;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let diff = _mm256_sub_pd(_mm256_loadu_pd(p1.add(i)), _mm256_loadu_pd(p2.add(i)));
-        let scaled = _mm256_mul_pd(vms, diff);
-        let out = if is_mul {
-            _mm256_add_pd(vone, scaled)
-        } else {
-            scaled
-        };
-        _mm256_storeu_pd(p1.add(i), out);
-        i += 4;
-    }
-    while i < n {
-        let scaled = ms * (*p1.add(i) - *p2.add(i));
-        *p1.add(i) = if is_mul { 1.0 + scaled } else { scaled };
-        i += 1;
+    for (a, &b) in sig1.iter_mut().zip(sig2.iter()) {
+        let s = ms * (*a - b);
+        *a = if is_mul { 1.0 + s } else { s };
     }
 }
 
-#[inline]
-pub(super) fn combine_two_sigs_lhs_mut(
-    sig1: &mut [f64],
-    sig2: &[f64],
-    ms: f64,
-    operator: SlimOperator,
-) {
-    debug_assert_eq!(sig1.len(), sig2.len());
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            combine_two_sigs_lhs_mut_avx2(sig1, sig2, ms, operator);
-        }
-        return;
-    }
-    combine_two_sigs_lhs_mut_inner(sig1, sig2, ms, operator);
-}
-
+/// Non-FMA AVX2 `dp[i] = (1.0 +) ms * (p1[i] - p2[i])` preserving 0-bit parity with scalar.
+///
+/// Supports disjoint `dp` as well as in-place `dp == p1` or `dp == p2` when both pointers
+/// derive from a single `as_mut_ptr()` call.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -441,38 +354,44 @@ unsafe fn combine_two_sigs_into_ptr_avx2(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn combine_two_sigs_lhs_mut_avx2(
+    sig1: &mut [f64],
+    sig2: &[f64],
+    ms: f64,
+    operator: SlimOperator,
+) {
+    let n = sig1.len().min(sig2.len());
+    let p1 = sig1.as_mut_ptr();
+    combine_two_sigs_into_ptr_avx2(p1 as *const f64, sig2.as_ptr(), p1, n, ms, operator);
+}
+
+#[inline]
+pub(super) fn combine_two_sigs_lhs_mut(
+    sig1: &mut [f64],
+    sig2: &[f64],
+    ms: f64,
+    operator: SlimOperator,
+) {
+    assert_eq!(sig1.len(), sig2.len());
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; slice lengths match.
+        avx2: unsafe { combine_two_sigs_lhs_mut_avx2(sig1, sig2, ms, operator) },
+        scalar: combine_two_sigs_lhs_mut_inner(sig1, sig2, ms, operator),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn combine_two_sigs_rhs_mut_avx2(
     sig1: &[f64],
     sig2: &mut [f64],
     ms: f64,
     operator: SlimOperator,
 ) {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
-        _mm256_sub_pd,
-    };
     let n = sig1.len().min(sig2.len());
-    let (p1, p2) = (sig1.as_ptr(), sig2.as_mut_ptr());
-    let vms = _mm256_set1_pd(ms);
-    let vone = _mm256_set1_pd(1.0);
-    let is_mul = operator == SlimOperator::Mul;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let diff = _mm256_sub_pd(_mm256_loadu_pd(p1.add(i)), _mm256_loadu_pd(p2.add(i)));
-        let scaled = _mm256_mul_pd(vms, diff);
-        let out = if is_mul {
-            _mm256_add_pd(vone, scaled)
-        } else {
-            scaled
-        };
-        _mm256_storeu_pd(p2.add(i), out);
-        i += 4;
-    }
-    while i < n {
-        let scaled = ms * (*p1.add(i) - *p2.add(i));
-        *p2.add(i) = if is_mul { 1.0 + scaled } else { scaled };
-        i += 1;
-    }
+    let p2 = sig2.as_mut_ptr();
+    combine_two_sigs_into_ptr_avx2(sig1.as_ptr(), p2 as *const f64, p2, n, ms, operator);
 }
 
 #[inline]
@@ -482,27 +401,18 @@ pub(super) fn combine_two_sigs_rhs_mut(
     ms: f64,
     operator: SlimOperator,
 ) {
-    debug_assert_eq!(sig1.len(), sig2.len());
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            combine_two_sigs_rhs_mut_avx2(sig1, sig2, ms, operator);
-        }
-        return;
-    }
-    match operator {
-        SlimOperator::Sum => {
+    assert_eq!(sig1.len(), sig2.len());
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; slice lengths match.
+        avx2: unsafe { combine_two_sigs_rhs_mut_avx2(sig1, sig2, ms, operator) },
+        scalar: {
+            let is_mul = operator == SlimOperator::Mul;
             for (&a, b) in sig1.iter().zip(sig2.iter_mut()) {
-                *b = ms * (a - *b);
+                let s = ms * (a - *b);
+                *b = if is_mul { 1.0 + s } else { s };
             }
-        }
-        SlimOperator::Mul => {
-            for (&a, b) in sig1.iter().zip(sig2.iter_mut()) {
-                *b = 1.0 + ms * (a - *b);
-            }
-        }
-    }
+        },
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -540,26 +450,17 @@ unsafe fn apply_one_sig_delta_in_place_avx2(sig: &mut [f64], ms: f64, operator: 
 
 #[inline]
 fn apply_one_sig_delta_in_place(sig: &mut [f64], ms: f64, operator: SlimOperator) {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
+    dispatch_avx2!(
         // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            apply_one_sig_delta_in_place_avx2(sig, ms, operator);
-        }
-        return;
-    }
-    match operator {
-        SlimOperator::Sum => {
+        avx2: unsafe { apply_one_sig_delta_in_place_avx2(sig, ms, operator) },
+        scalar: {
+            let is_mul = operator == SlimOperator::Mul;
             for v in sig {
-                *v = ms * (2.0 * *v - 1.0);
+                let s = ms * (2.0 * *v - 1.0);
+                *v = if is_mul { 1.0 + s } else { s };
             }
-        }
-        SlimOperator::Mul => {
-            for v in sig {
-                *v = 1.0 + ms * (2.0 * *v - 1.0);
-            }
-        }
-    }
+        },
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -614,26 +515,65 @@ unsafe fn apply_one_abs_delta_in_place_avx2(raw: &mut [f64], ms: f64, operator: 
 
 #[inline]
 fn apply_one_abs_delta_in_place(raw: &mut [f64], ms: f64, operator: SlimOperator) {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
+    dispatch_avx2!(
         // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            apply_one_abs_delta_in_place_avx2(raw, ms, operator);
-        }
-        return;
-    }
-    match operator {
-        SlimOperator::Sum => {
+        avx2: unsafe { apply_one_abs_delta_in_place_avx2(raw, ms, operator) },
+        scalar: {
+            let is_mul = operator == SlimOperator::Mul;
             for v in raw {
-                *v = ms * (1.0 - 2.0 / (1.0 + v.abs()));
+                let s = ms * (1.0 - 2.0 / (1.0 + v.abs()));
+                *v = if is_mul { 1.0 + s } else { s };
+            }
+        },
+    );
+}
+
+macro_rules! eval_two_tree_delta_tile_body {
+    ($c1:expr, $c2:expr, $same:expr, $ms:expr, $operator:expr, $ops:expr, $x:expr, $start:expr, $len:expr, $stack:expr,
+     eval: $eval:ident, sig: $sig:ident, combine: $combine:ident) => {{
+        {
+            let s1 = $eval($c1, $ops, $x, $start, $len, $stack);
+            if !matches!($c1, CompiledSlice::Const(_)) {
+                $sig(s1);
             }
         }
-        SlimOperator::Mul => {
-            for v in raw {
-                *v = 1.0 + ms * (1.0 - 2.0 / (1.0 + v.abs()));
+        if $same {
+            let s1 = &mut $stack[0].0[..$len];
+            for v in s1.iter_mut() {
+                let diff = if v.is_finite() { 0.0 } else { f64::NAN };
+                let scaled = $ms * diff;
+                *v = if $operator == SlimOperator::Mul {
+                    1.0 + scaled
+                } else {
+                    scaled
+                };
             }
+        } else {
+            let (slot0, rest) = $stack.split_at_mut(1);
+            let s2 = $eval($c2, $ops, $x, $start, $len, rest);
+            if !matches!($c2, CompiledSlice::Const(_)) {
+                $sig(s2);
+            }
+            $combine(&mut slot0[0].0[..$len], &rest[0].0[..$len], $ms, $operator);
         }
-    }
+        &$stack[0].0[..$len]
+    }};
+}
+
+macro_rules! eval_one_tree_delta_tile_body {
+    ($c1:expr, $ms:expr, $operator:expr, $sigmoid:expr, $ops:expr, $x:expr, $start:expr, $len:expr, $stack:expr,
+     eval: $eval:ident, sig: $sig:ident, one_sig: $one_sig:ident, one_abs: $one_abs:ident) => {{
+        let tile = $eval($c1, $ops, $x, $start, $len, $stack);
+        if $sigmoid {
+            if !matches!($c1, CompiledSlice::Const(_)) {
+                $sig(tile);
+            }
+            $one_sig(tile, $ms, $operator);
+        } else {
+            $one_abs(tile, $ms, $operator);
+        }
+        &$stack[0].0[..$len]
+    }};
 }
 
 #[inline]
@@ -650,32 +590,12 @@ fn eval_two_tree_delta_tile_scalar<'a>(
     len: usize,
     stack: &'a mut [AlignedTile],
 ) -> &'a [f64] {
-    {
-        let s1 = eval_compiled_slice_into_tile(c1, ops, x, start, len, stack);
-        if !matches!(c1, CompiledSlice::Const(_)) {
-            sigmoid_slice_in_place(s1);
-        }
-    }
-    if same {
-        let s1 = &mut stack[0].0[..len];
-        for v in s1.iter_mut() {
-            let diff = if v.is_finite() { 0.0 } else { f64::NAN };
-            let scaled = ms * diff;
-            *v = if operator == SlimOperator::Mul {
-                1.0 + scaled
-            } else {
-                scaled
-            };
-        }
-    } else {
-        let (slot0, rest) = stack.split_at_mut(1);
-        let s2 = eval_compiled_slice_into_tile(c2, ops, x, start, len, rest);
-        if !matches!(c2, CompiledSlice::Const(_)) {
-            sigmoid_slice_in_place(s2);
-        }
-        combine_two_sigs_lhs_mut_inner(&mut slot0[0].0[..len], &rest[0].0[..len], ms, operator);
-    }
-    &stack[0].0[..len]
+    eval_two_tree_delta_tile_body!(
+        c1, c2, same, ms, operator, ops, x, start, len, stack,
+        eval: eval_compiled_slice_into_tile,
+        sig: sigmoid_slice_in_place,
+        combine: combine_two_sigs_lhs_mut_inner
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -694,58 +614,12 @@ unsafe fn eval_two_tree_delta_tile_avx2<'a>(
     len: usize,
     stack: &'a mut [AlignedTile],
 ) -> &'a [f64] {
-    // Evaluate tree1 directly using all of `stack`, then tree2 using `stack[1..]` so slot 0 holds s1.
-    {
-        let s1 = eval_compiled_slice_into_tile_avx2(c1, ops, x, start, len, stack);
-        if !matches!(c1, CompiledSlice::Const(_)) {
-            sigmoid_slice_avx2_fma(s1);
-        }
-    }
-    if same {
-        let s1 = &mut stack[0].0[..len];
-        for v in s1.iter_mut() {
-            let diff = if v.is_finite() { 0.0 } else { f64::NAN };
-            let scaled = ms * diff;
-            *v = if operator == SlimOperator::Mul {
-                1.0 + scaled
-            } else {
-                scaled
-            };
-        }
-    } else {
-        let (slot0, rest) = stack.split_at_mut(1);
-        let s2 = eval_compiled_slice_into_tile_avx2(c2, ops, x, start, len, rest);
-        if !matches!(c2, CompiledSlice::Const(_)) {
-            sigmoid_slice_avx2_fma(s2);
-        }
-        combine_two_sigs_lhs_mut_avx2(&mut slot0[0].0[..len], &rest[0].0[..len], ms, operator);
-    }
-    &stack[0].0[..len]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_two_tree_delta_tiled_avx2(
-    c1: CompiledSlice,
-    c2: CompiledSlice,
-    same: bool,
-    ms: f64,
-    operator: SlimOperator,
-    ops: &[RpnOp],
-    x: &Matrix,
-    n: usize,
-    stack: &mut [AlignedTile],
-    out: &mut Vec<f64>,
-) {
-    let mut start = 0;
-    while start < n {
-        let len = (n - start).min(TILE);
-        let delta =
-            eval_two_tree_delta_tile_avx2(c1, c2, same, ms, operator, ops, x, start, len, stack);
-        out.extend_from_slice(delta);
-        start += len;
-    }
+    eval_two_tree_delta_tile_body!(
+        c1, c2, same, ms, operator, ops, x, start, len, stack,
+        eval: eval_compiled_slice_into_tile_avx2,
+        sig: sigmoid_slice_avx2_fma,
+        combine: combine_two_sigs_lhs_mut_avx2
+    )
 }
 
 #[inline]
@@ -761,16 +635,13 @@ fn eval_one_tree_delta_tile_scalar<'a>(
     len: usize,
     stack: &'a mut [AlignedTile],
 ) -> &'a [f64] {
-    let tile = eval_compiled_slice_into_tile(c1, ops, x, start, len, stack);
-    if sigmoid {
-        if !matches!(c1, CompiledSlice::Const(_)) {
-            sigmoid_slice_in_place(tile);
-        }
-        apply_one_sig_delta_in_place(tile, ms, operator);
-    } else {
-        apply_one_abs_delta_in_place(tile, ms, operator);
-    }
-    &stack[0].0[..len]
+    eval_one_tree_delta_tile_body!(
+        c1, ms, operator, sigmoid, ops, x, start, len, stack,
+        eval: eval_compiled_slice_into_tile,
+        sig: sigmoid_slice_in_place,
+        one_sig: apply_one_sig_delta_in_place,
+        one_abs: apply_one_abs_delta_in_place
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -788,26 +659,20 @@ unsafe fn eval_one_tree_delta_tile_avx2<'a>(
     len: usize,
     stack: &'a mut [AlignedTile],
 ) -> &'a [f64] {
-    let tile = eval_compiled_slice_into_tile_avx2(c1, ops, x, start, len, stack);
-    if sigmoid {
-        if !matches!(c1, CompiledSlice::Const(_)) {
-            sigmoid_slice_avx2_fma(tile);
-        }
-        apply_one_sig_delta_in_place_avx2(tile, ms, operator);
-    } else {
-        apply_one_abs_delta_in_place_avx2(tile, ms, operator);
-    }
-    &stack[0].0[..len]
+    eval_one_tree_delta_tile_body!(
+        c1, ms, operator, sigmoid, ops, x, start, len, stack,
+        eval: eval_compiled_slice_into_tile_avx2,
+        sig: sigmoid_slice_avx2_fma,
+        one_sig: apply_one_sig_delta_in_place_avx2,
+        one_abs: apply_one_abs_delta_in_place_avx2
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_one_tree_delta_tiled_avx2(
-    c1: CompiledSlice,
-    ms: f64,
+unsafe fn eval_compiled_delta_tiled_avx2(
+    compiled: CompiledPredictBlock,
     operator: SlimOperator,
-    sigmoid: bool,
     ops: &[RpnOp],
     x: &Matrix,
     n: usize,
@@ -817,125 +682,43 @@ unsafe fn eval_one_tree_delta_tiled_avx2(
     let mut start = 0;
     while start < n {
         let len = (n - start).min(TILE);
-        let delta =
-            eval_one_tree_delta_tile_avx2(c1, ms, operator, sigmoid, ops, x, start, len, stack);
+        let delta = match compiled {
+            CompiledPredictBlock::TwoTree { c1, c2, same, ms } => {
+                eval_two_tree_delta_tile_avx2(c1, c2, same, ms, operator, ops, x, start, len, stack)
+            }
+            CompiledPredictBlock::OneTree { c1, ms, sigmoid } => {
+                eval_one_tree_delta_tile_avx2(c1, ms, operator, sigmoid, ops, x, start, len, stack)
+            }
+            CompiledPredictBlock::Base(_) => unreachable!("only delta blocks"),
+        };
         out.extend_from_slice(delta);
         start += len;
     }
 }
 
-/// Computes the two-tree SLIM delta vector from raw (pre-sigmoid) tree evaluations.
-///
-/// Applies the vectorized logistic sigmoid kernel to both inputs internally:
-/// - `SlimOperator::Sum`: `ms * (sigmoid(t1) - sigmoid(t2))`
-/// - `SlimOperator::Mul`: `1.0 + ms * (sigmoid(t1) - sigmoid(t2))`
-///
-/// # Panics
-///
-/// Panics if `t1_raw.len() != t2_raw.len()`.
-#[must_use]
-pub fn two_trees_delta(
-    t1_raw: &[f64],
-    t2_raw: &[f64],
-    ms: f64,
+fn aggregate_unclamped_with<T>(
+    blocks: &[T],
     operator: SlimOperator,
+    label: &str,
+    as_slice: impl Fn(&T) -> &[f64],
 ) -> Vec<f64> {
-    assert_eq!(
-        t1_raw.len(),
-        t2_raw.len(),
-        "two_trees_delta requires equal slice lengths ({} != {})",
-        t1_raw.len(),
-        t2_raw.len()
-    );
-    let n = t1_raw.len();
-    let mut out = Vec::with_capacity(n);
-    let mut s1_tile = [0.0_f64; TILE];
-    let mut s2_tile = [0.0_f64; TILE];
-    for start in (0..n).step_by(TILE) {
-        let len = (n - start).min(TILE);
-        let end = start + len;
-        let s1 = &mut s1_tile[..len];
-        let s2 = &mut s2_tile[..len];
-        s1.copy_from_slice(&t1_raw[start..end]);
-        s2.copy_from_slice(&t2_raw[start..end]);
-        sigmoid_slice_in_place(s1);
-        sigmoid_slice_in_place(s2);
-        combine_two_sigs_lhs_mut(s1, s2, ms, operator);
-        out.extend_from_slice(s1);
+    let Some((first, rest)) = blocks.split_first() else {
+        return Vec::new();
+    };
+    let first_s = as_slice(first);
+    let n = first_s.len();
+    let mut acc = first_s.to_vec();
+    for block in rest {
+        let s = as_slice(block);
+        assert_eq!(
+            s.len(),
+            n,
+            "{label} requires equal block lengths ({} != {n})",
+            s.len()
+        );
+        accumulate_slice_in_place(&mut acc, s, operator);
     }
-    out
-}
-
-/// Computes the two-tree SLIM delta vector from pre-sigmoided tree evaluations.
-///
-/// Bit-exact to [`two_trees_delta`] when `sig1` and `sig2` are produced via
-/// `sigmoid_slice_in_place` / `eval_logistic_into`.
-#[cfg(test)]
-pub(super) fn two_trees_delta_from_sigmoid(
-    sig1: &[f64],
-    sig2: &[f64],
-    ms: f64,
-    operator: SlimOperator,
-) -> Vec<f64> {
-    assert_eq!(
-        sig1.len(),
-        sig2.len(),
-        "two_trees_delta_from_sigmoid requires equal slice lengths ({} != {})",
-        sig1.len(),
-        sig2.len()
-    );
-    match operator {
-        SlimOperator::Sum => sig1
-            .iter()
-            .zip(sig2.iter())
-            .map(|(&s1, &s2)| ms * (s1 - s2))
-            .collect(),
-        SlimOperator::Mul => sig1
-            .iter()
-            .zip(sig2.iter())
-            .map(|(&s1, &s2)| 1.0 + ms * (s1 - s2))
-            .collect(),
-    }
-}
-
-/// Computes the one-tree SLIM delta vector from raw (pre-sigmoid) tree evaluations.
-///
-/// - When `use_sigmoid` is `true` (`SLIM+SIG1` / `SLIM*SIG1`):
-///   `scaled = ms * (2.0 * sigmoid(t1) - 1.0)` (using the vectorized logistic sigmoid kernel).
-/// - When `use_sigmoid` is `false` (`SLIM+ABS` / `SLIM*ABS`):
-///   `scaled = ms * (1.0 - 2.0 / (1.0 + |t1|))`.
-/// - `SlimOperator::Sum` returns `scaled`; `SlimOperator::Mul` returns `1.0 + scaled`.
-#[must_use]
-pub fn one_tree_delta(
-    t1_raw: &[f64],
-    ms: f64,
-    operator: SlimOperator,
-    use_sigmoid: bool,
-) -> Vec<f64> {
-    let mut out = t1_raw.to_vec();
-    if use_sigmoid {
-        sigmoid_slice_in_place(&mut out);
-        apply_one_sig_delta_in_place(&mut out, ms, operator);
-    } else {
-        apply_one_abs_delta_in_place(&mut out, ms, operator);
-    }
-    out
-}
-
-/// Computes the one-tree sigmoid SLIM delta vector from pre-sigmoided tree evaluations.
-///
-/// Bit-exact to [`one_tree_delta`] with `use_sigmoid = true` when `sig` is produced via
-/// `sigmoid_slice_in_place` / `eval_logistic_into`.
-#[cfg(test)]
-pub(super) fn one_tree_delta_from_sigmoid(
-    sig: &[f64],
-    ms: f64,
-    operator: SlimOperator,
-) -> Vec<f64> {
-    match operator {
-        SlimOperator::Sum => sig.iter().map(|&s| ms * (2.0 * s - 1.0)).collect(),
-        SlimOperator::Mul => sig.iter().map(|&s| 1.0 + ms * (2.0 * s - 1.0)).collect(),
-    }
+    acc
 }
 
 /// Reduces per-block semantic vectors across blocks (`Sum` or `Mul`) and clamps to
@@ -948,21 +731,7 @@ pub(super) fn one_tree_delta_from_sigmoid(
 /// Panics if any block in `blocks` has a different length from `blocks[0]`.
 #[must_use]
 pub fn aggregate_slim_semantics(blocks: &[&[f64]], operator: SlimOperator) -> Vec<f64> {
-    let Some((&first, rest)) = blocks.split_first() else {
-        return Vec::new();
-    };
-    let n = first.len();
-    let mut acc = first.to_vec();
-    for &block in rest {
-        assert_eq!(
-            block.len(),
-            n,
-            "aggregate_slim_semantics requires equal block lengths ({} != {})",
-            block.len(),
-            n
-        );
-        accumulate_slice_in_place(&mut acc, block, operator);
-    }
+    let mut acc = aggregate_unclamped_with(blocks, operator, "aggregate_slim_semantics", |b| b);
     clamp_slice_in_place(&mut acc, CLAMP_MIN, CLAMP_MAX);
     acc
 }
@@ -972,22 +741,9 @@ pub(super) fn aggregate_unclamped_arc(
     blocks: &[Arc<Vec<f64>>],
     operator: SlimOperator,
 ) -> Vec<f64> {
-    let Some((first, rest)) = blocks.split_first() else {
-        return Vec::new();
-    };
-    let n = first.len();
-    let mut acc = first.as_ref().clone();
-    for block in rest {
-        assert_eq!(
-            block.len(),
-            n,
-            "aggregate_unclamped_arc requires equal block lengths ({} != {})",
-            block.len(),
-            n
-        );
-        accumulate_slice_in_place(&mut acc, block, operator);
-    }
-    acc
+    aggregate_unclamped_with(blocks, operator, "aggregate_unclamped_arc", |b| {
+        b.as_slice()
+    })
 }
 
 /// Writes `src` clamped to `[CLAMP_MIN, CLAMP_MAX]` into `dst`, reusing `dst`'s allocation.
@@ -996,6 +752,23 @@ pub(super) fn clamp_into(src: &[f64], dst: &mut Vec<f64>) {
     dst.clear();
     dst.extend_from_slice(src);
     clamp_slice_in_place(dst, CLAMP_MIN, CLAMP_MAX);
+}
+
+/// Finishes a tiled fitness accumulator or falls back to clamping `agg` into `clamp_buf`.
+#[inline]
+fn finish_tiled_or_eval(
+    acc: Option<TiledFitnessAcc>,
+    n: usize,
+    agg: &[f64],
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp_buf: &mut Vec<f64>,
+) -> f64 {
+    if let Some(score) = acc.and_then(|a| a.finish(n)) {
+        return score;
+    }
+    clamp_into(agg, clamp_buf);
+    metric.evaluate(y_true, clamp_buf)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1025,35 +798,28 @@ pub(super) fn eval_clamped_slice(
     let n = src.len();
     if metric.supports_tiled_eval() {
         let mut acc = TiledFitnessAcc::new(metric);
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-            unsafe {
-                eval_clamped_slice_avx2(src, y_true, &mut acc);
-            }
-            if let Some(score) = acc.finish(n) {
-                return score;
-            }
-            clamp_into(src, clamp_buf);
-            return metric.evaluate(y_true, clamp_buf);
-        }
-        for (yt_chunk, pred_chunk) in y_true.chunks(TILE).zip(src.chunks(TILE)) {
-            acc.push_clamped_tile(yt_chunk, pred_chunk);
-        }
-        if let Some(score) = acc.finish(n) {
-            return score;
-        }
+        dispatch_avx2!(
+            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; slice lengths match.
+            avx2: unsafe { eval_clamped_slice_avx2(src, y_true, &mut acc) },
+            scalar: {
+                for (yt_chunk, pred_chunk) in y_true.chunks(TILE).zip(src.chunks(TILE)) {
+                    acc.push_clamped_tile(yt_chunk, pred_chunk);
+                }
+            },
+        );
+        return finish_tiled_or_eval(Some(acc), n, src, y_true, metric, clamp_buf);
     }
     clamp_into(src, clamp_buf);
     metric.evaluate(y_true, clamp_buf)
 }
 
-/// Single-pass 0-bit-exact AVX2 fused `next_agg = parent op block` + register clamp + sq_diff.
+/// Single-pass 0-bit-exact AVX2 fused `next_agg = parent op block`, optionally accumulating
+/// clamped squared error (`SQ_DIFF = true`) in register with zero extra loads.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn combine_tile_sq_diff_avx2(
+unsafe fn combine_tile_avx2<const SQ_DIFF: bool>(
     parent: *const f64,
     block: *const f64,
     y_true: *const f64,
@@ -1070,7 +836,11 @@ unsafe fn combine_tile_sq_diff_avx2(
     };
     let lo = _mm256_set1_pd(CLAMP_MIN);
     let hi = _mm256_set1_pd(CLAMP_MAX);
-    let mut a = _mm256_loadu_pd(acc.as_ptr());
+    let mut a = if SQ_DIFF {
+        _mm256_loadu_pd(acc.as_ptr())
+    } else {
+        lo
+    };
     let mut i = 0usize;
     while i + 4 <= len {
         let vp = _mm256_loadu_pd(parent.add(i));
@@ -1081,49 +851,17 @@ unsafe fn combine_tile_sq_diff_avx2(
             _mm256_add_pd(vp, vb)
         };
         _mm256_storeu_pd(dst.add(i), vnext);
-        let vd = _mm256_sub_pd(
-            _mm256_loadu_pd(y_true.add(i)),
-            clamp_vec_avx2(vnext, lo, hi),
-        );
-        a = _mm256_add_pd(a, _mm256_mul_pd(vd, vd));
+        if SQ_DIFF {
+            let vd = _mm256_sub_pd(
+                _mm256_loadu_pd(y_true.add(i)),
+                clamp_vec_avx2(vnext, lo, hi),
+            );
+            a = _mm256_add_pd(a, _mm256_mul_pd(vd, vd));
+        }
         i += 4;
     }
-    _mm256_storeu_pd(acc.as_mut_ptr(), a);
-    while i < len {
-        let s = if is_mul {
-            *parent.add(i) * *block.add(i)
-        } else {
-            *parent.add(i) + *block.add(i)
-        };
-        dst.add(i).write(s);
-        let d = *y_true.add(i) - s.clamp(CLAMP_MIN, CLAMP_MAX);
-        *tail += d * d;
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn combine_tile_write_avx2(
-    parent: *const f64,
-    block: *const f64,
-    dst: *mut f64,
-    len: usize,
-    is_mul: bool,
-) {
-    use std::arch::x86_64::{_mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_storeu_pd};
-    let mut i = 0usize;
-    while i + 4 <= len {
-        let vp = _mm256_loadu_pd(parent.add(i));
-        let vb = _mm256_loadu_pd(block.add(i));
-        let vnext = if is_mul {
-            _mm256_mul_pd(vp, vb)
-        } else {
-            _mm256_add_pd(vp, vb)
-        };
-        _mm256_storeu_pd(dst.add(i), vnext);
-        i += 4;
+    if SQ_DIFF {
+        _mm256_storeu_pd(acc.as_mut_ptr(), a);
     }
     while i < len {
         let s = if is_mul {
@@ -1132,6 +870,10 @@ unsafe fn combine_tile_write_avx2(
             *parent.add(i) + *block.add(i)
         };
         dst.add(i).write(s);
+        if SQ_DIFF {
+            let d = *y_true.add(i) - s.clamp(CLAMP_MIN, CLAMP_MAX);
+            *tail += d * d;
+        }
         i += 1;
     }
 }
@@ -1143,7 +885,7 @@ unsafe fn combine_unclamped_and_eval_avx2(
     block_sem: &[f64],
     operator: SlimOperator,
     y_true: &[f64],
-    acc: &mut TiledFitnessAcc,
+    mut acc: Option<&mut TiledFitnessAcc>,
     next_agg: &mut Vec<f64>,
 ) {
     let n = parent_agg.len();
@@ -1151,232 +893,46 @@ unsafe fn combine_unclamped_and_eval_avx2(
     next_agg.clear();
     next_agg.reserve(n);
     let dp = next_agg.as_mut_ptr();
-    if acc.is_sq_diff() {
-        let mut lanes = [0.0_f64; 4];
-        let mut tail = 0.0_f64;
-        combine_tile_sq_diff_avx2(
-            parent_agg.as_ptr(),
-            block_sem.as_ptr(),
-            y_true.as_ptr(),
-            dp,
-            n,
-            is_mul,
-            &mut lanes,
-            &mut tail,
-        );
-        next_agg.set_len(n);
-        acc.add_sq_diff_lanes(lanes, tail);
-        return;
+    let mut lanes = [0.0_f64; 4];
+    let mut tail = 0.0_f64;
+    if let Some(a) = acc.as_deref_mut() {
+        if a.is_sq_diff() {
+            combine_tile_avx2::<true>(
+                parent_agg.as_ptr(),
+                block_sem.as_ptr(),
+                y_true.as_ptr(),
+                dp,
+                n,
+                is_mul,
+                &mut lanes,
+                &mut tail,
+            );
+            next_agg.set_len(n);
+            a.add_sq_diff_lanes(lanes, tail);
+            return;
+        }
     }
     let mut start = 0;
     while start < n {
         let len = (n - start).min(TILE);
         let end = start + len;
-        combine_tile_write_avx2(
+        combine_tile_avx2::<false>(
             parent_agg.as_ptr().add(start),
             block_sem.as_ptr().add(start),
+            std::ptr::null(),
             dp.add(start),
             len,
             is_mul,
-        );
-        let written = std::slice::from_raw_parts(dp.add(start), len);
-        acc.push_tile_avx2::<true>(&y_true[start..end], written);
-        start = end;
-    }
-    next_agg.set_len(n);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn combine_in_place_and_eval_avx2(
-    agg: &mut [f64],
-    block_sem: &[f64],
-    operator: SlimOperator,
-    y_true: &[f64],
-    acc: &mut TiledFitnessAcc,
-) {
-    let n = agg.len();
-    let is_mul = operator == SlimOperator::Mul;
-    let ap = agg.as_mut_ptr();
-    if acc.is_sq_diff() {
-        let mut lanes = [0.0_f64; 4];
-        let mut tail = 0.0_f64;
-        combine_tile_sq_diff_avx2(
-            ap,
-            block_sem.as_ptr(),
-            y_true.as_ptr(),
-            ap,
-            n,
-            is_mul,
             &mut lanes,
             &mut tail,
         );
-        acc.add_sq_diff_lanes(lanes, tail);
-        return;
-    }
-    let mut start = 0;
-    while start < n {
-        let len = (n - start).min(TILE);
-        let end = start + len;
-        let tile_ptr = ap.add(start);
-        combine_tile_write_avx2(
-            tile_ptr,
-            block_sem.as_ptr().add(start),
-            tile_ptr,
-            len,
-            is_mul,
-        );
-        // Derive the read-only slice from `ap` so Stacked/Tree Borrows keeps `ap` valid for subsequent tiles.
-        let written = std::slice::from_raw_parts(tile_ptr, len);
-        acc.push_tile_avx2::<true>(&y_true[start..end], written);
+        if let Some(ref mut a) = acc {
+            let written = std::slice::from_raw_parts(dp.add(start), len);
+            a.push_tile_avx2::<true>(&y_true[start..end], written);
+        }
         start = end;
     }
-}
-
-/// Incremental left-fold step writing into a recycled or in-place [`AggTarget`].
-pub(super) fn combine_unclamped_and_eval_into(
-    target: AggTarget<'_>,
-    block_sem: &[f64],
-    operator: SlimOperator,
-    y_true: &[f64],
-    metric: &PreparedMetric<'_>,
-    clamp_buf: &mut Vec<f64>,
-) -> (Vec<f64>, f64) {
-    let n = block_sem.len();
-    assert_eq!(
-        n,
-        y_true.len(),
-        "combine_unclamped_and_eval requires matching target length ({} != {})",
-        n,
-        y_true.len()
-    );
-
-    match target {
-        AggTarget::InPlace(mut agg) => {
-            assert_eq!(
-                agg.len(),
-                n,
-                "combine_unclamped_and_eval requires equal slice lengths ({} != {})",
-                agg.len(),
-                n
-            );
-            if metric.supports_tiled_eval() {
-                let mut acc = TiledFitnessAcc::new(metric);
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2_fma() {
-                    // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-                    unsafe {
-                        combine_in_place_and_eval_avx2(
-                            &mut agg, block_sem, operator, y_true, &mut acc,
-                        );
-                    }
-                    let score = acc.finish(n).unwrap_or_else(|| {
-                        clamp_into(&agg, clamp_buf);
-                        metric.evaluate(y_true, clamp_buf)
-                    });
-                    return (agg, score);
-                }
-                for chunk_start in (0..n).step_by(TILE) {
-                    let end = (chunk_start + TILE).min(n);
-                    accumulate_slice_in_place_inner(
-                        &mut agg[chunk_start..end],
-                        &block_sem[chunk_start..end],
-                        operator,
-                    );
-                    acc.push_clamped_tile(&y_true[chunk_start..end], &agg[chunk_start..end]);
-                }
-                let score = acc.finish(n).unwrap_or_else(|| {
-                    clamp_into(&agg, clamp_buf);
-                    metric.evaluate(y_true, clamp_buf)
-                });
-                return (agg, score);
-            }
-            accumulate_slice_in_place(&mut agg, block_sem, operator);
-            clamp_into(&agg, clamp_buf);
-            let score = metric.evaluate(y_true, clamp_buf);
-            (agg, score)
-        }
-        AggTarget::OutOfPlace {
-            parent: parent_agg,
-            out: mut next_agg,
-        } => {
-            assert_eq!(
-                parent_agg.len(),
-                n,
-                "combine_unclamped_and_eval requires equal slice lengths ({} != {})",
-                parent_agg.len(),
-                n
-            );
-            if metric.supports_tiled_eval() {
-                let mut acc = TiledFitnessAcc::new(metric);
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2_fma() {
-                    // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-                    unsafe {
-                        combine_unclamped_and_eval_avx2(
-                            parent_agg,
-                            block_sem,
-                            operator,
-                            y_true,
-                            &mut acc,
-                            &mut next_agg,
-                        );
-                    }
-                    let score = acc.finish(n).unwrap_or_else(|| {
-                        clamp_into(&next_agg, clamp_buf);
-                        metric.evaluate(y_true, clamp_buf)
-                    });
-                    return (next_agg, score);
-                }
-                next_agg.clear();
-                next_agg.reserve(n);
-                for chunk_start in (0..n).step_by(TILE) {
-                    let end = (chunk_start + TILE).min(n);
-                    let p_slice = &parent_agg[chunk_start..end];
-                    let b_slice = &block_sem[chunk_start..end];
-                    match operator {
-                        SlimOperator::Sum => {
-                            next_agg
-                                .extend(p_slice.iter().zip(b_slice.iter()).map(|(&p, &b)| p + b));
-                        }
-                        SlimOperator::Mul => {
-                            next_agg
-                                .extend(p_slice.iter().zip(b_slice.iter()).map(|(&p, &b)| p * b));
-                        }
-                    }
-                    acc.push_clamped_tile(&y_true[chunk_start..end], &next_agg[chunk_start..end]);
-                }
-                let score = acc.finish(n).unwrap_or_else(|| {
-                    clamp_into(&next_agg, clamp_buf);
-                    metric.evaluate(y_true, clamp_buf)
-                });
-                return (next_agg, score);
-            }
-            next_agg.clear();
-            next_agg.reserve(n);
-            match operator {
-                SlimOperator::Sum => {
-                    next_agg.extend(
-                        parent_agg
-                            .iter()
-                            .zip(block_sem.iter())
-                            .map(|(&p, &b)| p + b),
-                    );
-                }
-                SlimOperator::Mul => {
-                    next_agg.extend(
-                        parent_agg
-                            .iter()
-                            .zip(block_sem.iter())
-                            .map(|(&p, &b)| p * b),
-                    );
-                }
-            }
-            clamp_into(&next_agg, clamp_buf);
-            let score = metric.evaluate(y_true, clamp_buf);
-            (next_agg, score)
-        }
-    }
+    next_agg.set_len(n);
 }
 
 /// Performs one incremental left-fold step `parent_agg[i] op block_sem[i]` and evaluates
@@ -1389,18 +945,73 @@ pub(super) fn combine_unclamped_and_eval(
     metric: &PreparedMetric<'_>,
     clamp_buf: &mut Vec<f64>,
 ) -> (Vec<f64>, f64) {
-    let out = Vec::with_capacity(parent_agg.len());
-    combine_unclamped_and_eval_into(
-        AggTarget::OutOfPlace {
-            parent: parent_agg,
-            out,
+    let n = block_sem.len();
+    assert_eq!(
+        parent_agg.len(),
+        n,
+        "combine_unclamped_and_eval requires equal slice lengths ({} != {})",
+        parent_agg.len(),
+        n
+    );
+    assert_eq!(
+        n,
+        y_true.len(),
+        "combine_unclamped_and_eval requires matching target length ({} != {})",
+        n,
+        y_true.len()
+    );
+
+    let mut next_agg = Vec::with_capacity(n);
+    let mut acc = metric
+        .supports_tiled_eval()
+        .then(|| TiledFitnessAcc::new(metric));
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; all slice lengths equal `n`.
+        avx2: unsafe {
+            combine_unclamped_and_eval_avx2(
+                parent_agg,
+                block_sem,
+                operator,
+                y_true,
+                acc.as_mut(),
+                &mut next_agg,
+            );
         },
-        block_sem,
-        operator,
-        y_true,
-        metric,
-        clamp_buf,
-    )
+        scalar: {
+            for chunk_start in (0..n).step_by(TILE) {
+                let end = (chunk_start + TILE).min(n);
+                let p_slice = &parent_agg[chunk_start..end];
+                let b_slice = &block_sem[chunk_start..end];
+                match operator {
+                    SlimOperator::Sum => {
+                        next_agg.extend(p_slice.iter().zip(b_slice.iter()).map(|(&p, &b)| p + b));
+                    }
+                    SlimOperator::Mul => {
+                        next_agg.extend(p_slice.iter().zip(b_slice.iter()).map(|(&p, &b)| p * b));
+                    }
+                }
+                if let Some(ref mut a) = acc {
+                    a.push_clamped_tile(&y_true[chunk_start..end], &next_agg[chunk_start..end]);
+                }
+            }
+        },
+    );
+    let score = finish_tiled_or_eval(acc, n, &next_agg, y_true, metric, clamp_buf);
+    (next_agg, score)
+}
+
+fn compile_delta_source<'a>(
+    src: DeltaTreeSource<'a>,
+    n_cols: usize,
+    logistic: bool,
+    scratch: &mut EvalScratch,
+) -> Result<CompiledDeltaSource<'a>> {
+    match src {
+        DeltaTreeSource::Cached(s) => Ok(CompiledDeltaSource::Cached(s)),
+        DeltaTreeSource::Expr(e) => Ok(CompiledDeltaSource::Compiled(
+            scratch.compile_append(e, n_cols, logistic)?,
+        )),
+    }
 }
 
 /// Single-pass L1-tiled fused SLIM block evaluation + optional `block_sem` materialization +
@@ -1424,7 +1035,14 @@ pub(super) fn eval_block_and_inflate_fused(
     let n = x_train.n_rows();
     let n_cols = x_train.n_cols();
     assert_eq!(n, y_train.len(), "y_train length must match x_train rows");
+    if let DeltaTreeSource::Cached(s) = t1_src {
+        assert_eq!(s.len(), n, "cached t1 length must match x_train rows");
+    }
+    if let Some(DeltaTreeSource::Cached(s)) = t2_src {
+        assert_eq!(s.len(), n, "cached t2 length must match x_train rows");
+    }
 
+    scratch.clear_ops();
     let (ms, operator, is_two_tree, use_sigmoid, c1, c2, same_expr) = match block {
         SlimBlock::TwoTreeDelta {
             tree1,
@@ -1432,13 +1050,7 @@ pub(super) fn eval_block_and_inflate_fused(
             ms,
             operator,
         } => {
-            scratch.clear_ops();
-            let c1 = match t1_src {
-                DeltaTreeSource::Cached(s) => CompiledDeltaSource::Cached(s),
-                DeltaTreeSource::Expr(e) => {
-                    CompiledDeltaSource::Compiled(scratch.compile_append(e, n_cols, true)?)
-                }
-            };
+            let c1 = compile_delta_source(t1_src, n_cols, true, scratch)?;
             let same_expr = matches!(
                 (t1_src, t2_src),
                 (DeltaTreeSource::Expr(_), Some(DeltaTreeSource::Expr(_)))
@@ -1446,15 +1058,14 @@ pub(super) fn eval_block_and_inflate_fused(
             let c2 = if same_expr {
                 c1
             } else {
-                match t2_src.expect("TwoTreeDelta requires t2_src") {
-                    DeltaTreeSource::Cached(s) => CompiledDeltaSource::Cached(s),
-                    DeltaTreeSource::Expr(e) => {
-                        CompiledDeltaSource::Compiled(scratch.compile_append(e, n_cols, true)?)
-                    }
-                }
+                compile_delta_source(
+                    t2_src.expect("TwoTreeDelta requires t2_src"),
+                    n_cols,
+                    true,
+                    scratch,
+                )?
             };
-            let slots = c1.stack_slots().max(c2.stack_slots() + 1).max(2);
-            scratch.ensure_tile_stack_pub(slots);
+            scratch.ensure_tile_stack_pub(c1.stack_slots().max(c2.stack_slots() + 1).max(2));
             (*ms, *operator, true, true, c1, Some(c2), same_expr)
         }
         SlimBlock::OneTreeDelta {
@@ -1463,13 +1074,7 @@ pub(super) fn eval_block_and_inflate_fused(
             sigmoid,
             ..
         } => {
-            scratch.clear_ops();
-            let c1 = match t1_src {
-                DeltaTreeSource::Cached(s) => CompiledDeltaSource::Cached(s),
-                DeltaTreeSource::Expr(e) => {
-                    CompiledDeltaSource::Compiled(scratch.compile_append(e, n_cols, *sigmoid)?)
-                }
-            };
+            let c1 = compile_delta_source(t1_src, n_cols, *sigmoid, scratch)?;
             scratch.ensure_tile_stack_pub(c1.stack_slots().max(1));
             (*ms, *operator, false, *sigmoid, c1, None, false)
         }
@@ -1487,128 +1092,138 @@ pub(super) fn eval_block_and_inflate_fused(
     let supports_tiled = metric.supports_tiled_eval();
     let mut acc = TiledFitnessAcc::new(metric);
 
-    let next_agg = match target {
-        AggTarget::InPlace(mut agg) => {
+    let (parent_opt, mut next_agg) = match target {
+        AggTarget::InPlace(agg) => {
             assert_eq!(agg.len(), n);
-            #[cfg(target_arch = "x86_64")]
-            let done_avx2 = if has_avx2_fma() {
-                // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-                unsafe {
-                    run_fused_inflate_loop_avx2(
-                        c1,
-                        c2,
-                        same_expr,
-                        is_two_tree,
-                        use_sigmoid,
-                        ms,
-                        operator,
-                        ops,
-                        x_train,
-                        y_train,
-                        None,
-                        &mut agg,
-                        out_block_sem.as_mut(),
-                        supports_tiled.then_some(&mut acc),
-                        stack,
-                    );
-                }
-                true
-            } else {
-                false
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let done_avx2 = false;
-
-            if !done_avx2 {
-                run_fused_inflate_loop_scalar(
-                    c1,
-                    c2,
-                    same_expr,
-                    is_two_tree,
-                    use_sigmoid,
-                    ms,
-                    operator,
-                    ops,
-                    x_train,
-                    y_train,
-                    None,
-                    &mut agg,
-                    out_block_sem.as_mut(),
-                    supports_tiled.then_some(&mut acc),
-                    stack,
-                );
-            }
-            agg
+            (None, agg)
         }
-        AggTarget::OutOfPlace {
-            parent,
-            out: mut out_agg,
-        } => {
+        AggTarget::OutOfPlace { parent, mut out } => {
             assert_eq!(parent.len(), n);
-            out_agg.clear();
-            out_agg.reserve(n);
-            #[cfg(target_arch = "x86_64")]
-            let done_avx2 = if has_avx2_fma() {
-                // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-                unsafe {
-                    run_fused_inflate_loop_avx2(
-                        c1,
-                        c2,
-                        same_expr,
-                        is_two_tree,
-                        use_sigmoid,
-                        ms,
-                        operator,
-                        ops,
-                        x_train,
-                        y_train,
-                        Some(parent),
-                        &mut out_agg,
-                        out_block_sem.as_mut(),
-                        supports_tiled.then_some(&mut acc),
-                        stack,
-                    );
-                }
-                true
-            } else {
-                false
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let done_avx2 = false;
-
-            if !done_avx2 {
-                run_fused_inflate_loop_scalar(
-                    c1,
-                    c2,
-                    same_expr,
-                    is_two_tree,
-                    use_sigmoid,
-                    ms,
-                    operator,
-                    ops,
-                    x_train,
-                    y_train,
-                    Some(parent),
-                    &mut out_agg,
-                    out_block_sem.as_mut(),
-                    supports_tiled.then_some(&mut acc),
-                    stack,
-                );
-            }
-            out_agg
+            out.clear();
+            out.reserve(n);
+            (Some(parent), out)
         }
     };
 
-    let score = if supports_tiled {
-        acc.finish(n).unwrap_or_else(|| {
-            clamp_into(&next_agg, clamp_buf);
-            metric.evaluate(y_train, clamp_buf)
-        })
-    } else {
-        clamp_into(&next_agg, clamp_buf);
-        metric.evaluate(y_train, clamp_buf)
-    };
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; all input/output slice lengths equal `n`.
+        avx2: unsafe {
+            run_fused_inflate_loop_avx2(
+                c1,
+                c2,
+                same_expr,
+                is_two_tree,
+                use_sigmoid,
+                ms,
+                operator,
+                ops,
+                x_train,
+                y_train,
+                parent_opt,
+                &mut next_agg,
+                out_block_sem.as_mut(),
+                supports_tiled.then_some(&mut acc),
+                stack,
+            );
+        },
+        scalar: {
+            run_fused_inflate_loop_scalar(
+                c1,
+                c2,
+                same_expr,
+                is_two_tree,
+                use_sigmoid,
+                ms,
+                operator,
+                ops,
+                x_train,
+                y_train,
+                parent_opt,
+                &mut next_agg,
+                out_block_sem.as_mut(),
+                supports_tiled.then_some(&mut acc),
+                stack,
+            );
+        },
+    );
+
+    let score = finish_tiled_or_eval(
+        supports_tiled.then_some(acc),
+        n,
+        &next_agg,
+        y_train,
+        metric,
+        clamp_buf,
+    );
     Ok((next_agg, out_block_sem, score))
+}
+
+macro_rules! eval_fused_delta_tile {
+    ($c1:expr, $c2:expr, $same_expr:expr, $is_two_tree:expr, $use_sigmoid:expr,
+     $ms:expr, $operator:expr, $ops:expr, $x:expr, $start:expr, $len:expr, $end:expr, $stack:expr,
+     cached_pair: |$s1:ident, $s2:ident| $cached_pair:expr,
+     eval_slice: $eval_slice:ident,
+     sigmoid: $sigmoid:ident,
+     combine_rhs: $combine_rhs:ident,
+     combine_lhs: $combine_lhs:ident,
+     eval_two: $eval_two:ident,
+     one_sig: $one_sig:ident,
+     one_abs: $one_abs:ident,
+     eval_one: $eval_one:ident) => {{
+        if $is_two_tree {
+            match ($c1, $c2.expect("two tree c2")) {
+                (CompiledDeltaSource::Cached($s1), CompiledDeltaSource::Cached($s2)) => {
+                    $cached_pair;
+                    &$stack[0].0[..$len]
+                }
+                (CompiledDeltaSource::Cached(s1), CompiledDeltaSource::Compiled(cs2)) => {
+                    let t2 = $eval_slice(cs2, $ops, $x, $start, $len, $stack);
+                    if !matches!(cs2, CompiledSlice::Const(_)) {
+                        $sigmoid(t2);
+                    }
+                    $combine_rhs(&s1[$start..$end], t2, $ms, $operator);
+                    &$stack[0].0[..$len]
+                }
+                (CompiledDeltaSource::Compiled(cs1), CompiledDeltaSource::Cached(s2)) => {
+                    let t1 = $eval_slice(cs1, $ops, $x, $start, $len, $stack);
+                    if !matches!(cs1, CompiledSlice::Const(_)) {
+                        $sigmoid(t1);
+                    }
+                    $combine_lhs(t1, &s2[$start..$end], $ms, $operator);
+                    &$stack[0].0[..$len]
+                }
+                (CompiledDeltaSource::Compiled(cs1), CompiledDeltaSource::Compiled(cs2)) => {
+                    $eval_two(
+                        cs1, cs2, $same_expr, $ms, $operator, $ops, $x, $start, $len, $stack,
+                    )
+                }
+            }
+        } else {
+            match $c1 {
+                CompiledDeltaSource::Cached(s1) => {
+                    let dst = &mut $stack[0].0[..$len];
+                    dst.copy_from_slice(&s1[$start..$end]);
+                    if $use_sigmoid {
+                        $one_sig(dst, $ms, $operator);
+                    } else {
+                        $one_abs(dst, $ms, $operator);
+                    }
+                    &$stack[0].0[..$len]
+                }
+                CompiledDeltaSource::Compiled(cs1) => $eval_one(
+                    cs1,
+                    $ms,
+                    $operator,
+                    $use_sigmoid,
+                    $ops,
+                    $x,
+                    $start,
+                    $len,
+                    $stack,
+                ),
+            }
+        }
+    }};
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1634,67 +1249,24 @@ fn run_fused_inflate_loop_scalar(
     while start < n {
         let len = (n - start).min(TILE);
         let end = start + len;
-        let delta: &[f64] = if is_two_tree {
-            match (c1, c2.expect("two tree c2")) {
-                (CompiledDeltaSource::Cached(s1), CompiledDeltaSource::Cached(s2)) => {
-                    let dst = &mut stack[0].0[..len];
-                    for i in 0..len {
-                        let sc = ms * (s1[start + i] - s2[start + i]);
-                        dst[i] = if operator == SlimOperator::Mul {
-                            1.0 + sc
-                        } else {
-                            sc
-                        };
-                    }
-                    &stack[0].0[..len]
+        let delta: &[f64] = eval_fused_delta_tile!(
+            c1, c2, same_expr, is_two_tree, use_sigmoid, ms, operator, ops, x, start, len, end, stack,
+            cached_pair: |s1, s2| {
+                let dst = &mut stack[0].0[..len];
+                for i in 0..len {
+                    let sc = ms * (s1[start + i] - s2[start + i]);
+                    dst[i] = if operator == SlimOperator::Mul { 1.0 + sc } else { sc };
                 }
-                (CompiledDeltaSource::Cached(s1), CompiledDeltaSource::Compiled(cs2)) => {
-                    let t2 = eval_compiled_slice_into_tile(cs2, ops, x, start, len, stack);
-                    if !matches!(cs2, CompiledSlice::Const(_)) {
-                        sigmoid_slice_in_place(t2);
-                    }
-                    combine_two_sigs_rhs_mut(&s1[start..end], t2, ms, operator);
-                    &stack[0].0[..len]
-                }
-                (CompiledDeltaSource::Compiled(cs1), CompiledDeltaSource::Cached(s2)) => {
-                    let t1 = eval_compiled_slice_into_tile(cs1, ops, x, start, len, stack);
-                    if !matches!(cs1, CompiledSlice::Const(_)) {
-                        sigmoid_slice_in_place(t1);
-                    }
-                    combine_two_sigs_lhs_mut_inner(t1, &s2[start..end], ms, operator);
-                    &stack[0].0[..len]
-                }
-                (CompiledDeltaSource::Compiled(cs1), CompiledDeltaSource::Compiled(cs2)) => {
-                    eval_two_tree_delta_tile_scalar(
-                        cs1, cs2, same_expr, ms, operator, ops, x, start, len, stack,
-                    )
-                }
-            }
-        } else {
-            match c1 {
-                CompiledDeltaSource::Cached(s1) => {
-                    let dst = &mut stack[0].0[..len];
-                    dst.copy_from_slice(&s1[start..end]);
-                    if use_sigmoid {
-                        apply_one_sig_delta_in_place(dst, ms, operator);
-                    } else {
-                        apply_one_abs_delta_in_place(dst, ms, operator);
-                    }
-                    &stack[0].0[..len]
-                }
-                CompiledDeltaSource::Compiled(cs1) => eval_one_tree_delta_tile_scalar(
-                    cs1,
-                    ms,
-                    operator,
-                    use_sigmoid,
-                    ops,
-                    x,
-                    start,
-                    len,
-                    stack,
-                ),
-            }
-        };
+            },
+            eval_slice: eval_compiled_slice_into_tile,
+            sigmoid: sigmoid_slice_in_place,
+            combine_rhs: combine_two_sigs_rhs_mut,
+            combine_lhs: combine_two_sigs_lhs_mut_inner,
+            eval_two: eval_two_tree_delta_tile_scalar,
+            one_sig: apply_one_sig_delta_in_place,
+            one_abs: apply_one_abs_delta_in_place,
+            eval_one: eval_one_tree_delta_tile_scalar
+        );
 
         if let Some(ref mut b_out) = out_block_sem {
             b_out.extend_from_slice(delta);
@@ -1751,66 +1323,27 @@ unsafe fn run_fused_inflate_loop_avx2(
     while start < n {
         let len = (n - start).min(TILE);
         let end = start + len;
-        let delta: &[f64] = if is_two_tree {
-            match (c1, c2.expect("two tree c2")) {
-                (CompiledDeltaSource::Cached(s1), CompiledDeltaSource::Cached(s2)) => {
-                    combine_two_sigs_into_ptr_avx2(
-                        s1[start..end].as_ptr(),
-                        s2[start..end].as_ptr(),
-                        stack[0].0.as_mut_ptr(),
-                        len,
-                        ms,
-                        operator,
-                    );
-                    &stack[0].0[..len]
-                }
-                (CompiledDeltaSource::Cached(s1), CompiledDeltaSource::Compiled(cs2)) => {
-                    let t2 = eval_compiled_slice_into_tile_avx2(cs2, ops, x, start, len, stack);
-                    if !matches!(cs2, CompiledSlice::Const(_)) {
-                        sigmoid_slice_avx2_fma(t2);
-                    }
-                    combine_two_sigs_rhs_mut_avx2(&s1[start..end], t2, ms, operator);
-                    &stack[0].0[..len]
-                }
-                (CompiledDeltaSource::Compiled(cs1), CompiledDeltaSource::Cached(s2)) => {
-                    let t1 = eval_compiled_slice_into_tile_avx2(cs1, ops, x, start, len, stack);
-                    if !matches!(cs1, CompiledSlice::Const(_)) {
-                        sigmoid_slice_avx2_fma(t1);
-                    }
-                    combine_two_sigs_lhs_mut_avx2(t1, &s2[start..end], ms, operator);
-                    &stack[0].0[..len]
-                }
-                (CompiledDeltaSource::Compiled(cs1), CompiledDeltaSource::Compiled(cs2)) => {
-                    eval_two_tree_delta_tile_avx2(
-                        cs1, cs2, same_expr, ms, operator, ops, x, start, len, stack,
-                    )
-                }
-            }
-        } else {
-            match c1 {
-                CompiledDeltaSource::Cached(s1) => {
-                    let dst = &mut stack[0].0[..len];
-                    dst.copy_from_slice(&s1[start..end]);
-                    if use_sigmoid {
-                        apply_one_sig_delta_in_place_avx2(dst, ms, operator);
-                    } else {
-                        apply_one_abs_delta_in_place_avx2(dst, ms, operator);
-                    }
-                    &stack[0].0[..len]
-                }
-                CompiledDeltaSource::Compiled(cs1) => eval_one_tree_delta_tile_avx2(
-                    cs1,
+        let delta: &[f64] = eval_fused_delta_tile!(
+            c1, c2, same_expr, is_two_tree, use_sigmoid, ms, operator, ops, x, start, len, end, stack,
+            cached_pair: |s1, s2| {
+                combine_two_sigs_into_ptr_avx2(
+                    s1[start..end].as_ptr(),
+                    s2[start..end].as_ptr(),
+                    stack[0].0.as_mut_ptr(),
+                    len,
                     ms,
                     operator,
-                    use_sigmoid,
-                    ops,
-                    x,
-                    start,
-                    len,
-                    stack,
-                ),
-            }
-        };
+                );
+            },
+            eval_slice: eval_compiled_slice_into_tile_avx2,
+            sigmoid: sigmoid_slice_avx2_fma,
+            combine_rhs: combine_two_sigs_rhs_mut_avx2,
+            combine_lhs: combine_two_sigs_lhs_mut_avx2,
+            eval_two: eval_two_tree_delta_tile_avx2,
+            one_sig: apply_one_sig_delta_in_place_avx2,
+            one_abs: apply_one_abs_delta_in_place_avx2,
+            eval_one: eval_one_tree_delta_tile_avx2
+        );
 
         if let Some(ref mut b_out) = out_block_sem {
             b_out.extend_from_slice(delta);
@@ -1822,7 +1355,7 @@ unsafe fn run_fused_inflate_loop_avx2(
         };
         let dst_ptr = out_ptr.add(start);
         if use_sq_diff {
-            combine_tile_sq_diff_avx2(
+            combine_tile_avx2::<true>(
                 parent_ptr,
                 delta.as_ptr(),
                 y_true.as_ptr().add(start),
@@ -1833,7 +1366,16 @@ unsafe fn run_fused_inflate_loop_avx2(
                 &mut sq_tail,
             );
         } else {
-            combine_tile_write_avx2(parent_ptr, delta.as_ptr(), dst_ptr, len, is_mul);
+            combine_tile_avx2::<false>(
+                parent_ptr,
+                delta.as_ptr(),
+                std::ptr::null(),
+                dst_ptr,
+                len,
+                is_mul,
+                &mut sq_lanes,
+                &mut sq_tail,
+            );
             if let Some(ref mut acc) = acc_opt {
                 let written = std::slice::from_raw_parts(dst_ptr, len);
                 acc.push_tile_avx2::<true>(&y_true[start..end], written);
@@ -1871,53 +1413,43 @@ pub(super) fn eval_delta_block_from_sources_into(
             operator,
         } => match (t1_src, t2_src.expect("TwoTreeDelta requires t2_src")) {
             (DeltaTreeSource::Cached(s1), DeltaTreeSource::Cached(s2)) => {
-                assert_eq!(
-                    s1.len(),
-                    n,
-                    "eval_delta_block_from_sources_into: s1 length ({}) != x rows ({n})",
-                    s1.len()
-                );
-                assert_eq!(
-                    s2.len(),
-                    n,
-                    "eval_delta_block_from_sources_into: s2 length ({}) != x rows ({n})",
-                    s2.len()
-                );
+                assert_eq!(s1.len(), n);
+                assert_eq!(s2.len(), n);
                 out.clear();
                 out.reserve(n);
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2_fma() {
-                    // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; s1.len() == s2.len() == n
-                    // and out.capacity() >= n; combine_two_sigs_into_ptr_avx2 initializes all n slots via raw pointer.
-                    unsafe {
-                        combine_two_sigs_into_ptr_avx2(
-                            s1.as_ptr(),
-                            s2.as_ptr(),
-                            out.as_mut_ptr(),
-                            n,
-                            *ms,
-                            *operator,
-                        );
-                        out.set_len(n);
-                    }
-                    return Ok(());
-                }
-                match operator {
-                    SlimOperator::Sum => {
-                        out.extend(s1.iter().zip(s2.iter()).map(|(&a, &b)| *ms * (a - b)));
-                    }
-                    SlimOperator::Mul => {
-                        out.extend(s1.iter().zip(s2.iter()).map(|(&a, &b)| 1.0 + *ms * (a - b)));
-                    }
-                }
+                dispatch_avx2!(
+                    avx2: {
+                        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; s1/s2 have len n and out capacity >= n.
+                        unsafe {
+                            combine_two_sigs_into_ptr_avx2(
+                                s1.as_ptr(),
+                                s2.as_ptr(),
+                                out.as_mut_ptr(),
+                                n,
+                                *ms,
+                                *operator,
+                            );
+                            out.set_len(n);
+                        }
+                    },
+                    scalar: {
+                        let is_mul = *operator == SlimOperator::Mul;
+                        out.extend(s1.iter().zip(s2.iter()).map(|(&a, &b)| {
+                            let s = *ms * (a - b);
+                            if is_mul { 1.0 + s } else { s }
+                        }));
+                    },
+                );
                 Ok(())
             }
             (DeltaTreeSource::Cached(s1), DeltaTreeSource::Expr(_)) => {
+                assert_eq!(s1.len(), n);
                 tree2.eval_logistic_into(x_train, scratch, out)?;
                 combine_two_sigs_rhs_mut(s1, out, *ms, *operator);
                 Ok(())
             }
             (DeltaTreeSource::Expr(_), DeltaTreeSource::Cached(s2)) => {
+                assert_eq!(s2.len(), n);
                 tree1.eval_logistic_into(x_train, scratch, out)?;
                 combine_two_sigs_lhs_mut(out, s2, *ms, *operator);
                 Ok(())
@@ -1933,6 +1465,7 @@ pub(super) fn eval_delta_block_from_sources_into(
             ..
         } => match t1_src {
             DeltaTreeSource::Cached(s1) => {
+                assert_eq!(s1.len(), n);
                 out.clear();
                 out.extend_from_slice(s1);
                 if *sigmoid {
@@ -1948,6 +1481,63 @@ pub(super) fn eval_delta_block_from_sources_into(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn combine_scaled_tile_avx2<const SQ_DIFF: bool>(
+    pp: *const f64,
+    hp: *mut f64,
+    yp: *const f64,
+    dp: *mut f64,
+    len: usize,
+    a_star: f64,
+    scale_h_in_place: bool,
+    lanes: &mut [f64; 4],
+    tail: &mut f64,
+) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let va = _mm256_set1_pd(a_star);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut sum = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let vh = _mm256_loadu_pd(hp.add(i));
+        let vs = _mm256_mul_pd(va, vh);
+        if scale_h_in_place {
+            _mm256_storeu_pd(hp.add(i), vs);
+        }
+        let vnext = _mm256_add_pd(_mm256_loadu_pd(pp.add(i)), vs);
+        _mm256_storeu_pd(dp.add(i), vnext);
+        if SQ_DIFF {
+            let vd = _mm256_sub_pd(_mm256_loadu_pd(yp.add(i)), clamp_vec_avx2(vnext, lo, hi));
+            sum = _mm256_add_pd(sum, _mm256_mul_pd(vd, vd));
+        }
+        i += 4;
+    }
+    if SQ_DIFF {
+        _mm256_storeu_pd(lanes.as_mut_ptr(), sum);
+    }
+    while i < len {
+        let s = a_star * *hp.add(i);
+        if scale_h_in_place {
+            *hp.add(i) = s;
+        }
+        let next = *pp.add(i) + s;
+        dp.add(i).write(next);
+        if SQ_DIFF {
+            let d = *yp.add(i) - next.clamp(CLAMP_MIN, CLAMP_MAX);
+            *tail += d * d;
+        }
+        i += 1;
+    }
+}
+
 /// Single-pass 0-bit-exact AVX2 fused `s = a_star * h; next_agg = parent_agg + s` + clamped
 /// squared-error accumulation (used by `FittedInflate` to eliminate `scaled_sem` allocation).
 #[cfg(target_arch = "x86_64")]
@@ -1959,81 +1549,52 @@ unsafe fn combine_scaled_sum_and_eval_avx2(
     a_star: f64,
     scale_h_in_place: bool,
     y_true: &[f64],
-    acc: &mut TiledFitnessAcc,
+    mut acc: Option<&mut TiledFitnessAcc>,
     out_agg: &mut Vec<f64>,
 ) {
-    use crate::functions::clamp_vec_avx2;
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
-        _mm256_storeu_pd, _mm256_sub_pd,
-    };
     let n = parent_agg.len();
     out_agg.clear();
     out_agg.reserve(n);
-    let pp = parent_agg.as_ptr();
-    let hp = h.as_mut_ptr();
-    let yp = y_true.as_ptr();
-    let dp = out_agg.as_mut_ptr();
-    let va = _mm256_set1_pd(a_star);
-    if acc.is_sq_diff() {
-        let lo = _mm256_set1_pd(CLAMP_MIN);
-        let hi = _mm256_set1_pd(CLAMP_MAX);
-        let mut sum = _mm256_setzero_pd();
-        let mut i = 0usize;
-        while i + 4 <= n {
-            let vh = _mm256_loadu_pd(hp.add(i));
-            let vs = _mm256_mul_pd(va, vh);
-            if scale_h_in_place {
-                _mm256_storeu_pd(hp.add(i), vs);
-            }
-            let vnext = _mm256_add_pd(_mm256_loadu_pd(pp.add(i)), vs);
-            _mm256_storeu_pd(dp.add(i), vnext);
-            let vd = _mm256_sub_pd(_mm256_loadu_pd(yp.add(i)), clamp_vec_avx2(vnext, lo, hi));
-            sum = _mm256_add_pd(sum, _mm256_mul_pd(vd, vd));
-            i += 4;
+    let (pp, hp, dp) = (parent_agg.as_ptr(), h.as_mut_ptr(), out_agg.as_mut_ptr());
+    let mut lanes = [0.0_f64; 4];
+    let mut tail = 0.0_f64;
+    if let Some(a) = acc.as_deref_mut() {
+        if a.is_sq_diff() {
+            combine_scaled_tile_avx2::<true>(
+                pp,
+                hp,
+                y_true.as_ptr(),
+                dp,
+                n,
+                a_star,
+                scale_h_in_place,
+                &mut lanes,
+                &mut tail,
+            );
+            out_agg.set_len(n);
+            a.add_sq_diff_lanes(lanes, tail);
+            return;
         }
-        let mut lanes = [0.0_f64; 4];
-        _mm256_storeu_pd(lanes.as_mut_ptr(), sum);
-        let mut tail = 0.0_f64;
-        while i < n {
-            let s = a_star * *hp.add(i);
-            if scale_h_in_place {
-                *hp.add(i) = s;
-            }
-            let next = *pp.add(i) + s;
-            dp.add(i).write(next);
-            let d = *yp.add(i) - next.clamp(CLAMP_MIN, CLAMP_MAX);
-            tail += d * d;
-            i += 1;
-        }
-        out_agg.set_len(n);
-        acc.add_sq_diff_lanes(lanes, tail);
-        return;
     }
     let mut start = 0;
     while start < n {
         let len = (n - start).min(TILE);
         let end = start + len;
-        let mut i = start;
-        while i + 4 <= end {
-            let vh = _mm256_loadu_pd(hp.add(i));
-            let vs = _mm256_mul_pd(va, vh);
-            if scale_h_in_place {
-                _mm256_storeu_pd(hp.add(i), vs);
-            }
-            _mm256_storeu_pd(dp.add(i), _mm256_add_pd(_mm256_loadu_pd(pp.add(i)), vs));
-            i += 4;
+        combine_scaled_tile_avx2::<false>(
+            pp.add(start),
+            hp.add(start),
+            std::ptr::null(),
+            dp.add(start),
+            len,
+            a_star,
+            scale_h_in_place,
+            &mut lanes,
+            &mut tail,
+        );
+        if let Some(ref mut a) = acc {
+            let written = std::slice::from_raw_parts(dp.add(start), len);
+            a.push_tile_avx2::<true>(&y_true[start..end], written);
         }
-        while i < end {
-            let s = a_star * *hp.add(i);
-            if scale_h_in_place {
-                *hp.add(i) = s;
-            }
-            dp.add(i).write(*pp.add(i) + s);
-            i += 1;
-        }
-        let written = std::slice::from_raw_parts(dp.add(start), len);
-        acc.push_tile_avx2::<true>(&y_true[start..end], written);
         start = end;
     }
     out_agg.set_len(n);
@@ -2055,72 +1616,55 @@ pub(super) fn combine_scaled_sum_and_eval_into(
     let n = parent_agg.len();
     assert_eq!(n, h.len());
     assert_eq!(n, y_true.len());
-    if metric.supports_tiled_eval() {
-        let mut acc = TiledFitnessAcc::new(metric);
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-            unsafe {
-                combine_scaled_sum_and_eval_avx2(
-                    parent_agg,
-                    h,
-                    a_star,
-                    scale_h_in_place,
-                    y_true,
-                    &mut acc,
-                    out_agg,
-                );
-            }
-            return acc.finish(n).unwrap_or_else(|| {
-                clamp_into(out_agg, clamp_buf);
-                metric.evaluate(y_true, clamp_buf)
-            });
-        }
-        out_agg.clear();
-        out_agg.reserve(n);
-        for chunk_start in (0..n).step_by(TILE) {
-            let end = (chunk_start + TILE).min(n);
-            for i in chunk_start..end {
-                let s = a_star * h[i];
-                if scale_h_in_place {
-                    h[i] = s;
+    let mut acc = metric
+        .supports_tiled_eval()
+        .then(|| TiledFitnessAcc::new(metric));
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; slice lengths match.
+        avx2: unsafe {
+            combine_scaled_sum_and_eval_avx2(
+                parent_agg,
+                h,
+                a_star,
+                scale_h_in_place,
+                y_true,
+                acc.as_mut(),
+                out_agg,
+            );
+        },
+        scalar: {
+            out_agg.clear();
+            out_agg.reserve(n);
+            for chunk_start in (0..n).step_by(TILE) {
+                let end = (chunk_start + TILE).min(n);
+                for i in chunk_start..end {
+                    let s = a_star * h[i];
+                    if scale_h_in_place {
+                        h[i] = s;
+                    }
+                    out_agg.push(parent_agg[i] + s);
                 }
-                out_agg.push(parent_agg[i] + s);
+                if let Some(ref mut a) = acc {
+                    a.push_clamped_tile(&y_true[chunk_start..end], &out_agg[chunk_start..end]);
+                }
             }
-            acc.push_clamped_tile(&y_true[chunk_start..end], &out_agg[chunk_start..end]);
-        }
-        return acc.finish(n).unwrap_or_else(|| {
-            clamp_into(out_agg, clamp_buf);
-            metric.evaluate(y_true, clamp_buf)
-        });
-    }
-    out_agg.clear();
-    out_agg.reserve(n);
-    for i in 0..n {
-        let s = a_star * h[i];
-        if scale_h_in_place {
-            h[i] = s;
-        }
-        out_agg.push(parent_agg[i] + s);
-    }
-    clamp_into(out_agg, clamp_buf);
-    metric.evaluate(y_true, clamp_buf)
+        },
+    );
+    finish_tiled_or_eval(acc, n, out_agg, y_true, metric, clamp_buf)
 }
 
 /// Scales `slice` in place by `factor` (`v = factor * v`).
 #[inline]
 pub(super) fn scale_slice_in_place(slice: &mut [f64], factor: f64) {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
+    dispatch_avx2!(
         // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            scale_slice_in_place_avx2(slice, factor);
-        }
-        return;
-    }
-    for v in slice {
-        *v *= factor;
-    }
+        avx2: unsafe { scale_slice_in_place_avx2(slice, factor) },
+        scalar: {
+            for v in slice {
+                *v *= factor;
+            }
+        },
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2141,6 +1685,67 @@ unsafe fn scale_slice_in_place_avx2(slice: &mut [f64], factor: f64) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn subtract_guarded_tile_avx2<const SQ_DIFF: bool>(
+    parent_ptr: *const f64,
+    removed_ptr: *const f64,
+    y_ptr: *const f64,
+    dst_ptr: *mut f64,
+    len: usize,
+    lanes: &mut [f64; 4],
+    tail: &mut f64,
+) -> bool {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_cmp_pd, _mm256_loadu_pd,
+        _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+        _mm256_sub_pd, _CMP_EQ_OQ, _CMP_LE_OQ,
+    };
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+    let max_abs = _mm256_set1_pd(FAST_DEFLATE_MAX_ABS);
+    let mut ok = _mm256_cmp_pd::<_CMP_EQ_OQ>(max_abs, max_abs);
+    let mut va = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let vp = _mm256_loadu_pd(parent_ptr.add(i));
+        let vr = _mm256_loadu_pd(removed_ptr.add(i));
+        let ok_v = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vp), max_abs),
+            _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vr), max_abs),
+        );
+        ok = _mm256_and_pd(ok, ok_v);
+        let d = _mm256_sub_pd(vp, vr);
+        _mm256_storeu_pd(dst_ptr.add(i), d);
+        if SQ_DIFF {
+            let e = _mm256_sub_pd(_mm256_loadu_pd(y_ptr.add(i)), d);
+            va = _mm256_add_pd(va, _mm256_mul_pd(e, e));
+        }
+        i += 4;
+    }
+    if _mm256_movemask_pd(ok) != 0xF {
+        return false;
+    }
+    if SQ_DIFF {
+        _mm256_storeu_pd(lanes.as_mut_ptr(), va);
+    }
+    while i < len {
+        let (p, r) = (*parent_ptr.add(i), *removed_ptr.add(i));
+        if !(p.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
+            return false;
+        }
+        let d = p - r;
+        dst_ptr.add(i).write(d);
+        if SQ_DIFF {
+            let e = *y_ptr.add(i) - d;
+            *tail += e * e;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Single-pass 0-bit-exact AVX2 guarded deflate `d = p - r` + sq_diff (omits no-op clamp since
 /// `|p| <= 1e8 && |r| <= 1e8 => |p - r| <= 2e8 << CLAMP_MAX`).
 #[cfg(target_arch = "x86_64")]
@@ -2153,51 +1758,20 @@ unsafe fn subtract_guarded_and_eval_avx2(
     n: usize,
     acc_opt: Option<&mut TiledFitnessAcc>,
 ) -> bool {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_cmp_pd, _mm256_loadu_pd,
-        _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
-        _mm256_sub_pd, _CMP_EQ_OQ, _CMP_LE_OQ,
-    };
-    let sign_mask = _mm256_set1_pd(-0.0_f64);
-    let max_abs = _mm256_set1_pd(FAST_DEFLATE_MAX_ABS);
-    let all_ones = _mm256_cmp_pd::<_CMP_EQ_OQ>(max_abs, max_abs);
-
+    let mut lanes = [0.0_f64; 4];
+    let mut tail = 0.0_f64;
     if let Some(acc) = acc_opt {
         if acc.is_sq_diff() {
-            let yp = y_true.as_ptr();
-            let mut ok = all_ones;
-            let mut va = _mm256_setzero_pd();
-            let mut i = 0usize;
-            while i + 4 <= n {
-                let vp = _mm256_loadu_pd(parent_ptr.add(i));
-                let vr = _mm256_loadu_pd(removed_ptr.add(i));
-                let ok_v = _mm256_and_pd(
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vp), max_abs),
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vr), max_abs),
-                );
-                ok = _mm256_and_pd(ok, ok_v);
-                let d = _mm256_sub_pd(vp, vr);
-                _mm256_storeu_pd(dst_ptr.add(i), d);
-                let e = _mm256_sub_pd(_mm256_loadu_pd(yp.add(i)), d);
-                va = _mm256_add_pd(va, _mm256_mul_pd(e, e));
-                i += 4;
-            }
-            if _mm256_movemask_pd(ok) != 0xF {
+            if !subtract_guarded_tile_avx2::<true>(
+                parent_ptr,
+                removed_ptr,
+                y_true.as_ptr(),
+                dst_ptr,
+                n,
+                &mut lanes,
+                &mut tail,
+            ) {
                 return false;
-            }
-            let mut lanes = [0.0_f64; 4];
-            _mm256_storeu_pd(lanes.as_mut_ptr(), va);
-            let mut tail = 0.0_f64;
-            while i < n {
-                let (p, r) = (*parent_ptr.add(i), *removed_ptr.add(i));
-                if !(p.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
-                    return false;
-                }
-                let d = p - r;
-                dst_ptr.add(i).write(d);
-                let e = *yp.add(i) - d;
-                tail += e * e;
-                i += 1;
             }
             acc.add_sq_diff_lanes(lanes, tail);
             return true;
@@ -2206,29 +1780,16 @@ unsafe fn subtract_guarded_and_eval_avx2(
         while start < n {
             let len = (n - start).min(TILE);
             let end = start + len;
-            let mut ok = all_ones;
-            let mut i = start;
-            while i + 4 <= end {
-                let vp = _mm256_loadu_pd(parent_ptr.add(i));
-                let vr = _mm256_loadu_pd(removed_ptr.add(i));
-                let ok_v = _mm256_and_pd(
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vp), max_abs),
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vr), max_abs),
-                );
-                ok = _mm256_and_pd(ok, ok_v);
-                _mm256_storeu_pd(dst_ptr.add(i), _mm256_sub_pd(vp, vr));
-                i += 4;
-            }
-            if _mm256_movemask_pd(ok) != 0xF {
+            if !subtract_guarded_tile_avx2::<false>(
+                parent_ptr.add(start),
+                removed_ptr.add(start),
+                std::ptr::null(),
+                dst_ptr.add(start),
+                len,
+                &mut lanes,
+                &mut tail,
+            ) {
                 return false;
-            }
-            while i < end {
-                let (p, r) = (*parent_ptr.add(i), *removed_ptr.add(i));
-                if !(p.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
-                    return false;
-                }
-                dst_ptr.add(i).write(p - r);
-                i += 1;
             }
             let written = std::slice::from_raw_parts(dst_ptr.add(start), len);
             acc.push_tile_avx2::<false>(&y_true[start..end], written);
@@ -2236,32 +1797,15 @@ unsafe fn subtract_guarded_and_eval_avx2(
         }
         return true;
     }
-
-    let mut ok = all_ones;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let vp = _mm256_loadu_pd(parent_ptr.add(i));
-        let vr = _mm256_loadu_pd(removed_ptr.add(i));
-        let ok_v = _mm256_and_pd(
-            _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vp), max_abs),
-            _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_andnot_pd(sign_mask, vr), max_abs),
-        );
-        ok = _mm256_and_pd(ok, ok_v);
-        _mm256_storeu_pd(dst_ptr.add(i), _mm256_sub_pd(vp, vr));
-        i += 4;
-    }
-    if _mm256_movemask_pd(ok) != 0xF {
-        return false;
-    }
-    while i < n {
-        let (p, r) = (*parent_ptr.add(i), *removed_ptr.add(i));
-        if !(p.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
-            return false;
-        }
-        dst_ptr.add(i).write(p - r);
-        i += 1;
-    }
-    true
+    subtract_guarded_tile_avx2::<false>(
+        parent_ptr,
+        removed_ptr,
+        std::ptr::null(),
+        dst_ptr,
+        n,
+        &mut lanes,
+        &mut tail,
+    )
 }
 
 /// Incremental additive deflate writing into a recycled or in-place [`AggTarget`].
@@ -2276,232 +1820,114 @@ pub(super) fn subtract_unclamped_and_eval_into(
     clamp_buf: &mut Vec<f64>,
 ) -> std::result::Result<(Vec<f64>, f64), Vec<f64>> {
     let n = removed_sem.len();
-    assert_eq!(
-        n,
-        y_true.len(),
-        "subtract_unclamped_and_eval requires matching target length ({} != {})",
-        n,
-        y_true.len()
-    );
+    assert_eq!(n, y_true.len());
     let supports_tiled = metric.supports_tiled_eval();
     let mut acc = TiledFitnessAcc::new(metric);
-
-    let (ok, next_agg) = match target {
-        AggTarget::InPlace(mut agg) => {
-            assert_eq!(
-                agg.len(),
-                n,
-                "subtract_unclamped_and_eval requires equal slice lengths ({} != {})",
-                agg.len(),
-                n
-            );
-            #[cfg(target_arch = "x86_64")]
-            if has_avx2_fma() {
-                // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; derive both pointers
-                // from a single `as_mut_ptr()` to satisfy Stacked/Tree Borrows aliasing rules.
-                let agg_ptr = agg.as_mut_ptr();
-                let ok = unsafe {
-                    subtract_guarded_and_eval_avx2(
-                        agg_ptr as *const f64,
-                        removed_sem.as_ptr(),
-                        y_true,
-                        agg_ptr,
-                        n,
-                        supports_tiled.then_some(&mut acc),
-                    )
-                };
-                (ok, agg)
-            } else {
-                let mut ok = true;
-                for chunk_start in (0..n).step_by(TILE) {
-                    let end = (chunk_start + TILE).min(n);
-                    let mut tile_ok = true;
-                    for (p, &r) in agg[chunk_start..end]
-                        .iter_mut()
-                        .zip(&removed_sem[chunk_start..end])
-                    {
-                        let pv = *p;
-                        if !(pv.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
-                            tile_ok = false;
-                        }
-                        *p = pv - r;
-                    }
-                    if !tile_ok {
-                        ok = false;
-                        break;
-                    }
-                    if supports_tiled {
-                        acc.push_clamped_tile(&y_true[chunk_start..end], &agg[chunk_start..end]);
-                    }
-                }
-                (ok, agg)
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let mut ok = true;
-                for chunk_start in (0..n).step_by(TILE) {
-                    let end = (chunk_start + TILE).min(n);
-                    let mut tile_ok = true;
-                    for (p, &r) in agg[chunk_start..end]
-                        .iter_mut()
-                        .zip(&removed_sem[chunk_start..end])
-                    {
-                        let pv = *p;
-                        if !(pv.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
-                            tile_ok = false;
-                        }
-                        *p = pv - r;
-                    }
-                    if !tile_ok {
-                        ok = false;
-                        break;
-                    }
-                    if supports_tiled {
-                        acc.push_clamped_tile(&y_true[chunk_start..end], &agg[chunk_start..end]);
-                    }
-                }
-                (ok, agg)
-            }
+    let (parent_opt, mut next_agg) = match target {
+        AggTarget::InPlace(agg) => {
+            assert_eq!(agg.len(), n);
+            (None, agg)
         }
-        AggTarget::OutOfPlace {
-            parent: parent_agg,
-            out: mut out_agg,
-        } => {
-            assert_eq!(
-                parent_agg.len(),
-                n,
-                "subtract_unclamped_and_eval requires equal slice lengths ({} != {})",
-                parent_agg.len(),
-                n
-            );
-            out_agg.clear();
-            out_agg.reserve(n);
-            #[cfg(target_arch = "x86_64")]
-            if has_avx2_fma() {
-                // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; `set_len(n)` is only
-                // called when `ok == true` (all `n` elements were written).
-                let ok = unsafe {
-                    let ok = subtract_guarded_and_eval_avx2(
-                        parent_agg.as_ptr(),
-                        removed_sem.as_ptr(),
-                        y_true,
-                        out_agg.as_mut_ptr(),
-                        n,
-                        supports_tiled.then_some(&mut acc),
-                    );
-                    if ok {
-                        out_agg.set_len(n);
-                    }
-                    ok
-                };
-                (ok, out_agg)
-            } else {
-                let mut ok = true;
-                for chunk_start in (0..n).step_by(TILE) {
-                    let end = (chunk_start + TILE).min(n);
-                    let mut tile_ok = true;
-                    out_agg.extend(
-                        parent_agg[chunk_start..end]
-                            .iter()
-                            .zip(&removed_sem[chunk_start..end])
-                            .map(|(&p, &r)| {
-                                if !(p.abs() <= FAST_DEFLATE_MAX_ABS
-                                    && r.abs() <= FAST_DEFLATE_MAX_ABS)
-                                {
-                                    tile_ok = false;
-                                }
-                                p - r
-                            }),
-                    );
-                    if !tile_ok {
-                        ok = false;
-                        break;
-                    }
-                    if supports_tiled {
-                        acc.push_clamped_tile(
-                            &y_true[chunk_start..end],
-                            &out_agg[chunk_start..end],
-                        );
-                    }
-                }
-                (ok, out_agg)
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let mut ok = true;
-                for chunk_start in (0..n).step_by(TILE) {
-                    let end = (chunk_start + TILE).min(n);
-                    let mut tile_ok = true;
-                    out_agg.extend(
-                        parent_agg[chunk_start..end]
-                            .iter()
-                            .zip(&removed_sem[chunk_start..end])
-                            .map(|(&p, &r)| {
-                                if !(p.abs() <= FAST_DEFLATE_MAX_ABS
-                                    && r.abs() <= FAST_DEFLATE_MAX_ABS)
-                                {
-                                    tile_ok = false;
-                                }
-                                p - r
-                            }),
-                    );
-                    if !tile_ok {
-                        ok = false;
-                        break;
-                    }
-                    if supports_tiled {
-                        acc.push_clamped_tile(
-                            &y_true[chunk_start..end],
-                            &out_agg[chunk_start..end],
-                        );
-                    }
-                }
-                (ok, out_agg)
-            }
+        AggTarget::OutOfPlace { parent, mut out } => {
+            assert_eq!(parent.len(), n);
+            out.clear();
+            out.reserve(n);
+            (Some(parent), out)
         }
     };
+
+    let ok = dispatch_avx2!(
+        avx2: {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; when in-place, both
+            // pointers derive from a single `as_mut_ptr()` for valid Stacked/Tree Borrows provenance.
+            let dst_ptr = next_agg.as_mut_ptr();
+            let parent_ptr = match parent_opt {
+                Some(p) => p.as_ptr(),
+                None => dst_ptr as *const f64,
+            };
+            unsafe {
+                let ok = subtract_guarded_and_eval_avx2(
+                    parent_ptr,
+                    removed_sem.as_ptr(),
+                    y_true,
+                    dst_ptr,
+                    n,
+                    supports_tiled.then_some(&mut acc),
+                );
+                if ok && parent_opt.is_some() {
+                    next_agg.set_len(n);
+                }
+                ok
+            }
+        },
+        scalar: {
+            let mut ok = true;
+            for chunk_start in (0..n).step_by(TILE) {
+                let end = (chunk_start + TILE).min(n);
+                let mut tile_ok = true;
+                let mut step = |p: f64, r: f64| -> f64 {
+                    if !(p.abs() <= FAST_DEFLATE_MAX_ABS && r.abs() <= FAST_DEFLATE_MAX_ABS) {
+                        tile_ok = false;
+                    }
+                    p - r
+                };
+                if let Some(parent_agg) = parent_opt {
+                    next_agg.extend(
+                        parent_agg[chunk_start..end]
+                            .iter()
+                            .zip(&removed_sem[chunk_start..end])
+                            .map(|(&p, &r)| step(p, r)),
+                    );
+                } else {
+                    for (p, &r) in next_agg[chunk_start..end]
+                        .iter_mut()
+                        .zip(&removed_sem[chunk_start..end])
+                    {
+                        *p = step(*p, r);
+                    }
+                }
+                if !tile_ok {
+                    ok = false;
+                    break;
+                }
+                if supports_tiled {
+                    acc.push_clamped_tile(&y_true[chunk_start..end], &next_agg[chunk_start..end]);
+                }
+            }
+            ok
+        },
+    );
 
     if !ok {
         return Err(next_agg);
     }
-    let score = if supports_tiled {
-        acc.finish(n).unwrap_or_else(|| {
-            clamp_into(&next_agg, clamp_buf);
-            metric.evaluate(y_true, clamp_buf)
-        })
-    } else {
-        clamp_into(&next_agg, clamp_buf);
-        metric.evaluate(y_true, clamp_buf)
-    };
-    Ok((next_agg, score))
-}
-
-/// Performs one incremental additive deflate step `parent_agg[i] - removed_sem[i]` and evaluates
-/// `metric` on the clamped predictions in L1-hot `TILE = 256` chunks.
-///
-/// Returns `None` if any element of `parent_agg` or `removed_sem` is non-finite or has
-/// `abs() > FAST_DEFLATE_MAX_ABS`, or if any difference is non-finite, signaling the caller to
-/// fall back to [`aggregate_unclamped_and_eval`].
-#[cfg(test)]
-pub(super) fn subtract_unclamped_and_eval(
-    parent_agg: &[f64],
-    removed_sem: &[f64],
-    y_true: &[f64],
-    metric: &PreparedMetric<'_>,
-    clamp_buf: &mut Vec<f64>,
-) -> Option<(Vec<f64>, f64)> {
-    let out = Vec::with_capacity(parent_agg.len());
-    subtract_unclamped_and_eval_into(
-        AggTarget::OutOfPlace {
-            parent: parent_agg,
-            out,
-        },
-        removed_sem,
+    let score = finish_tiled_or_eval(
+        supports_tiled.then_some(acc),
+        n,
+        &next_agg,
         y_true,
         metric,
         clamp_buf,
-    )
-    .ok()
+    );
+    Ok((next_agg, score))
+}
+
+macro_rules! aggregate_fold_loop {
+    ($n:expr, $first:expr, $rest:expr, $operator:expr, $y_true:expr, $acc:expr, $next_agg:expr,
+     accum: $accum:ident, push: |$a:ident, $yt:ident, $tile:ident| $push:expr) => {{
+        for chunk_start in (0..$n).step_by(TILE) {
+            let end = (chunk_start + TILE).min($n);
+            $next_agg.extend_from_slice(&$first[chunk_start..end]);
+            let $tile = &mut $next_agg[chunk_start..end];
+            for block in $rest {
+                $accum($tile, &block[chunk_start..end], $operator);
+            }
+            if let Some(ref mut $a) = $acc {
+                let $yt = &$y_true[chunk_start..end];
+                $push;
+            }
+        }
+    }};
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2511,21 +1937,15 @@ unsafe fn aggregate_unclamped_and_eval_avx2(
     rest: &[Arc<Vec<f64>>],
     operator: SlimOperator,
     y_true: &[f64],
-    acc: &mut TiledFitnessAcc,
+    mut acc: Option<&mut TiledFitnessAcc>,
     next_agg: &mut Vec<f64>,
 ) {
     let n = first.len();
-    next_agg.clear();
-    next_agg.reserve(n);
-    for chunk_start in (0..n).step_by(TILE) {
-        let end = (chunk_start + TILE).min(n);
-        next_agg.extend_from_slice(&first[chunk_start..end]);
-        let tile = &mut next_agg[chunk_start..end];
-        for block in rest {
-            accumulate_slice_in_place_avx2(tile, &block[chunk_start..end], operator);
-        }
-        acc.push_tile_avx2::<true>(&y_true[chunk_start..end], tile);
-    }
+    aggregate_fold_loop!(
+        n, first, rest, operator, y_true, acc, next_agg,
+        accum: accumulate_slice_in_place_avx2,
+        push: |a, _yt, tile| a.push_tile_avx2::<true>(_yt, tile)
+    );
 }
 
 /// Exact left-fold writing into a caller-supplied recycled `next_agg` buffer.
@@ -2543,96 +1963,63 @@ pub(super) fn aggregate_unclamped_and_eval_into(
     };
     let n = first.len();
     for block in rest {
-        assert_eq!(
-            block.len(),
-            n,
-            "aggregate_unclamped_and_eval requires equal block lengths ({} != {})",
-            block.len(),
-            n
-        );
+        assert_eq!(block.len(), n);
     }
-    assert_eq!(
-        y_true.len(),
-        n,
-        "aggregate_unclamped_and_eval requires matching target length ({} != {})",
-        y_true.len(),
-        n
-    );
+    assert_eq!(y_true.len(), n);
 
     next_agg.clear();
     next_agg.reserve(n);
 
-    if metric.supports_tiled_eval() {
-        let mut acc = TiledFitnessAcc::new(metric);
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-            unsafe {
-                aggregate_unclamped_and_eval_avx2(
-                    first,
-                    rest,
-                    operator,
-                    y_true,
-                    &mut acc,
-                    &mut next_agg,
-                );
-            }
-            let score = acc.finish(n).unwrap_or_else(|| {
-                clamp_into(&next_agg, clamp_buf);
-                metric.evaluate(y_true, clamp_buf)
-            });
-            return (next_agg, score);
-        }
-        for chunk_start in (0..n).step_by(TILE) {
-            let end = (chunk_start + TILE).min(n);
-            next_agg.extend_from_slice(&first[chunk_start..end]);
-            let tile = &mut next_agg[chunk_start..end];
-            for block in rest {
-                accumulate_slice_in_place_inner(tile, &block[chunk_start..end], operator);
-            }
-            acc.push_clamped_tile(&y_true[chunk_start..end], tile);
-        }
-        let score = acc.finish(n).unwrap_or_else(|| {
-            clamp_into(&next_agg, clamp_buf);
-            metric.evaluate(y_true, clamp_buf)
-        });
-        return (next_agg, score);
-    }
-
-    clamp_buf.clear();
-    clamp_buf.reserve(n);
-    for chunk_start in (0..n).step_by(TILE) {
-        let end = (chunk_start + TILE).min(n);
-        next_agg.extend_from_slice(&first[chunk_start..end]);
-        let tile = &mut next_agg[chunk_start..end];
-        for block in rest {
-            accumulate_slice_in_place(tile, &block[chunk_start..end], operator);
-        }
-        clamp_buf.extend(tile.iter().map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX)));
-    }
-    let score = metric.evaluate(y_true, clamp_buf);
+    let mut acc = metric
+        .supports_tiled_eval()
+        .then(|| TiledFitnessAcc::new(metric));
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; all block lengths equal `n`.
+        avx2: unsafe {
+            aggregate_unclamped_and_eval_avx2(
+                first,
+                rest,
+                operator,
+                y_true,
+                acc.as_mut(),
+                &mut next_agg,
+            );
+        },
+        scalar: aggregate_fold_loop!(
+            n, first, rest, operator, y_true, acc, next_agg,
+            accum: accumulate_slice_in_place_inner,
+            push: |a, _yt, tile| a.push_clamped_tile(_yt, tile)
+        ),
+    );
+    let score = finish_tiled_or_eval(acc, n, &next_agg, y_true, metric, clamp_buf);
     (next_agg, score)
 }
 
-/// Reduces `Arc`-backed per-block semantic vectors with an exact unclamped left-fold directly
-/// into `next_agg` in L1-hot `TILE = 256` chunks while simultaneously evaluating `metric`.
-#[cfg(test)]
-pub(super) fn aggregate_unclamped_and_eval(
-    blocks: &[Arc<Vec<f64>>],
-    operator: SlimOperator,
-    y_true: &[f64],
-    metric: &PreparedMetric<'_>,
-    clamp_buf: &mut Vec<f64>,
-) -> (Vec<f64>, f64) {
-    let n = blocks.first().map_or(0, |b| b.len());
-    aggregate_unclamped_and_eval_into(
-        blocks,
-        operator,
-        y_true,
-        metric,
-        Vec::with_capacity(n),
-        clamp_buf,
-    )
+macro_rules! dual_fold_loop {
+    ($n:expr, $first:expr, $blocks:expr, $c0:expr, $c1:expr, $operator:expr, $y_true:expr,
+     $accs:expr, $out0:expr, $out1:expr,
+     accum: $accum:ident, push: |$a0:ident, $a1:ident, $yt:ident, $t0:ident, $t1:ident| $push:expr) => {{
+        for chunk_start in (0..$n).step_by(TILE) {
+            let end = (chunk_start + TILE).min($n);
+            $out0.extend_from_slice(&$first[chunk_start..end]);
+            $out1.extend_from_slice(&$first[chunk_start..end]);
+            let $t0 = &mut $out0[chunk_start..end];
+            let $t1 = &mut $out1[chunk_start..end];
+            for (b, sem) in $blocks.iter().enumerate().skip(1) {
+                let s = &sem[chunk_start..end];
+                if b != $c0 {
+                    $accum($t0, s, $operator);
+                }
+                if b != $c1 {
+                    $accum($t1, s, $operator);
+                }
+            }
+            if let Some((ref mut $a0, ref mut $a1)) = $accs {
+                let $yt = &$y_true[chunk_start..end];
+                $push;
+            }
+        }
+    }};
 }
 
 /// Single-pass L1-tiled dual left-fold for `InformedDeflate` with two distinct removal indices
@@ -2651,20 +2038,24 @@ pub(super) fn dual_aggregate_without_and_eval(
     mut out1: Vec<f64>,
     clamp_buf: &mut Vec<f64>,
 ) -> ((Vec<f64>, f64), (Vec<f64>, f64)) {
+    assert!(!blocks.is_empty());
     let n = blocks[0].len();
+    for block in blocks.iter().skip(1) {
+        assert_eq!(block.len(), n);
+    }
+    assert_eq!(y_true.len(), n);
     out0.clear();
     out0.reserve(n);
     out1.clear();
     out1.reserve(n);
     let supports_tiled = metric.supports_tiled_eval();
-    let mut acc0 = TiledFitnessAcc::new(metric);
-    let mut acc1 = TiledFitnessAcc::new(metric);
+    let mut accs =
+        supports_tiled.then(|| (TiledFitnessAcc::new(metric), TiledFitnessAcc::new(metric)));
     let first = &blocks[0];
 
-    #[cfg(target_arch = "x86_64")]
-    let done_avx2 = if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
+    dispatch_avx2!(
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; all block lengths and y_true equal `n`.
+        avx2: unsafe {
             dual_aggregate_without_avx2(
                 first,
                 blocks,
@@ -2672,59 +2063,27 @@ pub(super) fn dual_aggregate_without_and_eval(
                 c1,
                 operator,
                 y_true,
-                supports_tiled.then_some((&mut acc0, &mut acc1)),
+                accs.as_mut().map(|(a0, a1)| (a0, a1)),
                 &mut out0,
                 &mut out1,
             );
-        }
-        true
-    } else {
-        false
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let done_avx2 = false;
-
-    if !done_avx2 {
-        for chunk_start in (0..n).step_by(TILE) {
-            let end = (chunk_start + TILE).min(n);
-            out0.extend_from_slice(&first[chunk_start..end]);
-            out1.extend_from_slice(&first[chunk_start..end]);
-            let t0 = &mut out0[chunk_start..end];
-            let t1 = &mut out1[chunk_start..end];
-            for (b, sem) in blocks.iter().enumerate().skip(1) {
-                let s = &sem[chunk_start..end];
-                if b != c0 {
-                    accumulate_slice_in_place_inner(t0, s, operator);
-                }
-                if b != c1 {
-                    accumulate_slice_in_place_inner(t1, s, operator);
-                }
+        },
+        scalar: dual_fold_loop!(
+            n, first, blocks, c0, c1, operator, y_true, accs, out0, out1,
+            accum: accumulate_slice_in_place_inner,
+            push: |a0, a1, _yt, t0, t1| {
+                a0.push_clamped_tile(_yt, t0);
+                a1.push_clamped_tile(_yt, t1);
             }
-            if supports_tiled {
-                acc0.push_clamped_tile(&y_true[chunk_start..end], t0);
-                acc1.push_clamped_tile(&y_true[chunk_start..end], t1);
-            }
-        }
-    }
+        ),
+    );
 
-    let s0 = if supports_tiled {
-        acc0.finish(n).unwrap_or_else(|| {
-            clamp_into(&out0, clamp_buf);
-            metric.evaluate(y_true, clamp_buf)
-        })
-    } else {
-        clamp_into(&out0, clamp_buf);
-        metric.evaluate(y_true, clamp_buf)
+    let (acc0, acc1) = match accs {
+        Some((a0, a1)) => (Some(a0), Some(a1)),
+        None => (None, None),
     };
-    let s1 = if supports_tiled {
-        acc1.finish(n).unwrap_or_else(|| {
-            clamp_into(&out1, clamp_buf);
-            metric.evaluate(y_true, clamp_buf)
-        })
-    } else {
-        clamp_into(&out1, clamp_buf);
-        metric.evaluate(y_true, clamp_buf)
-    };
+    let s0 = finish_tiled_or_eval(acc0, n, &out0, y_true, metric, clamp_buf);
+    let s1 = finish_tiled_or_eval(acc1, n, &out1, y_true, metric, clamp_buf);
     ((out0, s0), (out1, s1))
 }
 
@@ -2743,26 +2102,14 @@ unsafe fn dual_aggregate_without_avx2(
     out1: &mut Vec<f64>,
 ) {
     let n = first.len();
-    for chunk_start in (0..n).step_by(TILE) {
-        let end = (chunk_start + TILE).min(n);
-        out0.extend_from_slice(&first[chunk_start..end]);
-        out1.extend_from_slice(&first[chunk_start..end]);
-        let t0 = &mut out0[chunk_start..end];
-        let t1 = &mut out1[chunk_start..end];
-        for (b, sem) in blocks.iter().enumerate().skip(1) {
-            let s = &sem[chunk_start..end];
-            if b != c0 {
-                accumulate_slice_in_place_avx2(t0, s, operator);
-            }
-            if b != c1 {
-                accumulate_slice_in_place_avx2(t1, s, operator);
-            }
+    dual_fold_loop!(
+        n, first, blocks, c0, c1, operator, y_true, accs, out0, out1,
+        accum: accumulate_slice_in_place_avx2,
+        push: |a0, a1, _yt, t0, t1| {
+            a0.push_tile_avx2::<true>(_yt, t0);
+            a1.push_tile_avx2::<true>(_yt, t1);
         }
-        if let Some((ref mut a0, ref mut a1)) = accs {
-            a0.push_tile_avx2::<true>(&y_true[chunk_start..end], t0);
-            a1.push_tile_avx2::<true>(&y_true[chunk_start..end], t1);
-        }
-    }
+    );
 }
 
 /// Pre-compiled representation of one SLIM block for L1-tiled multi-block `predict()`.
@@ -2782,6 +2129,53 @@ enum CompiledPredictBlock {
     },
 }
 
+fn compile_single_block(
+    block: &SlimBlock,
+    n_cols: usize,
+    scratch: &mut EvalScratch,
+) -> Result<(CompiledPredictBlock, usize)> {
+    match block {
+        SlimBlock::Base(expr) => {
+            let c = scratch.compile_append(expr, n_cols, false)?;
+            Ok((CompiledPredictBlock::Base(c), c.stack_slots()))
+        }
+        SlimBlock::TwoTreeDelta {
+            tree1, tree2, ms, ..
+        } => {
+            let c1 = scratch.compile_append(tree1, n_cols, true)?;
+            let same = ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2);
+            let c2 = if same {
+                c1
+            } else {
+                scratch.compile_append(tree2, n_cols, true)?
+            };
+            let slots = c1.stack_slots().max(c2.stack_slots() + 1);
+            Ok((
+                CompiledPredictBlock::TwoTree {
+                    c1,
+                    c2,
+                    same,
+                    ms: *ms,
+                },
+                slots,
+            ))
+        }
+        SlimBlock::OneTreeDelta {
+            tree, ms, sigmoid, ..
+        } => {
+            let c1 = scratch.compile_append(tree, n_cols, *sigmoid)?;
+            Ok((
+                CompiledPredictBlock::OneTree {
+                    c1,
+                    ms: *ms,
+                    sigmoid: *sigmoid,
+                },
+                c1.stack_slots(),
+            ))
+        }
+    }
+}
+
 fn compile_predict_blocks(
     blocks: &[Arc<SlimBlock>],
     n_cols: usize,
@@ -2791,44 +2185,35 @@ fn compile_predict_blocks(
     let mut compiled = Vec::with_capacity(blocks.len());
     let mut max_slots = 2usize;
     for block in blocks {
-        match block.as_ref() {
-            SlimBlock::Base(expr) => {
-                let c = scratch.compile_append(expr, n_cols, false)?;
-                max_slots = max_slots.max(c.stack_slots());
-                compiled.push(CompiledPredictBlock::Base(c));
-            }
-            SlimBlock::TwoTreeDelta {
-                tree1, tree2, ms, ..
-            } => {
-                let c1 = scratch.compile_append(tree1, n_cols, true)?;
-                let same = ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2);
-                let c2 = if same {
-                    c1
-                } else {
-                    scratch.compile_append(tree2, n_cols, true)?
-                };
-                max_slots = max_slots.max(c1.stack_slots()).max(c2.stack_slots() + 1);
-                compiled.push(CompiledPredictBlock::TwoTree {
-                    c1,
-                    c2,
-                    same,
-                    ms: *ms,
-                });
-            }
-            SlimBlock::OneTreeDelta {
-                tree, ms, sigmoid, ..
-            } => {
-                let c1 = scratch.compile_append(tree, n_cols, *sigmoid)?;
-                max_slots = max_slots.max(c1.stack_slots());
-                compiled.push(CompiledPredictBlock::OneTree {
-                    c1,
-                    ms: *ms,
-                    sigmoid: *sigmoid,
-                });
-            }
-        }
+        let (cb, slots) = compile_single_block(block, n_cols, scratch)?;
+        max_slots = max_slots.max(slots);
+        compiled.push(cb);
     }
     Ok((compiled, max_slots))
+}
+
+macro_rules! eval_predict_tile_acc {
+    ($compiled:expr, $operator:expr, $ops:expr, $x:expr, $start:expr, $len:expr, $acc:expr, $stack:expr,
+     readonly: $ro:ident, two: $two:ident, one: $one:ident, accum: $accum:ident) => {{
+        match $compiled[0] {
+            CompiledPredictBlock::Base(c) => {
+                $acc.copy_from_slice($ro(c, $ops, $x, $start, $len, $stack));
+            }
+            _ => unreachable!("block 0 must be Base"),
+        }
+        for &blk in &$compiled[1..] {
+            let delta = match blk {
+                CompiledPredictBlock::TwoTree { c1, c2, same, ms } => {
+                    $two(c1, c2, same, ms, $operator, $ops, $x, $start, $len, $stack)
+                }
+                CompiledPredictBlock::OneTree { c1, ms, sigmoid } => {
+                    $one(c1, ms, $operator, sigmoid, $ops, $x, $start, $len, $stack)
+                }
+                CompiledPredictBlock::Base(c) => $ro(c, $ops, $x, $start, $len, $stack),
+            };
+            $accum($acc, delta, $operator);
+        }
+    }};
 }
 
 fn eval_predict_range_scalar(
@@ -2846,31 +2231,13 @@ fn eval_predict_range_scalar(
         let len = (dst.len() - offset).min(TILE);
         let start = row_start + offset;
         let acc = &mut acc_tile.0[..len];
-        match compiled[0] {
-            CompiledPredictBlock::Base(c) => {
-                let base = eval_compiled_slice_readonly(c, ops, x, start, len, stack);
-                acc.copy_from_slice(base);
-            }
-            _ => unreachable!("block 0 must be Base"),
-        }
-        for &blk in &compiled[1..] {
-            let delta = match blk {
-                CompiledPredictBlock::TwoTree { c1, c2, same, ms } => {
-                    eval_two_tree_delta_tile_scalar(
-                        c1, c2, same, ms, operator, ops, x, start, len, stack,
-                    )
-                }
-                CompiledPredictBlock::OneTree { c1, ms, sigmoid } => {
-                    eval_one_tree_delta_tile_scalar(
-                        c1, ms, operator, sigmoid, ops, x, start, len, stack,
-                    )
-                }
-                CompiledPredictBlock::Base(c) => {
-                    eval_compiled_slice_readonly(c, ops, x, start, len, stack)
-                }
-            };
-            accumulate_slice_in_place_inner(acc, delta, operator);
-        }
+        eval_predict_tile_acc!(
+            compiled, operator, ops, x, start, len, acc, stack,
+            readonly: eval_compiled_slice_readonly,
+            two: eval_two_tree_delta_tile_scalar,
+            one: eval_one_tree_delta_tile_scalar,
+            accum: accumulate_slice_in_place_inner
+        );
         for i in 0..len {
             dst[offset + i] = acc[i].clamp(CLAMP_MIN, CLAMP_MAX);
         }
@@ -2900,29 +2267,13 @@ unsafe fn eval_predict_range_avx2(
         let len = (dst.len() - offset).min(TILE);
         let start = row_start + offset;
         let acc = &mut acc_tile.0[..len];
-        match compiled[0] {
-            CompiledPredictBlock::Base(c) => {
-                let base = eval_compiled_slice_readonly_avx2(c, ops, x, start, len, stack);
-                acc.copy_from_slice(base);
-            }
-            _ => unreachable!("block 0 must be Base"),
-        }
-        for &blk in &compiled[1..] {
-            let delta = match blk {
-                CompiledPredictBlock::TwoTree { c1, c2, same, ms } => {
-                    eval_two_tree_delta_tile_avx2(
-                        c1, c2, same, ms, operator, ops, x, start, len, stack,
-                    )
-                }
-                CompiledPredictBlock::OneTree { c1, ms, sigmoid } => eval_one_tree_delta_tile_avx2(
-                    c1, ms, operator, sigmoid, ops, x, start, len, stack,
-                ),
-                CompiledPredictBlock::Base(c) => {
-                    eval_compiled_slice_readonly_avx2(c, ops, x, start, len, stack)
-                }
-            };
-            accumulate_slice_in_place_avx2(acc, delta, operator);
-        }
+        eval_predict_tile_acc!(
+            compiled, operator, ops, x, start, len, acc, stack,
+            readonly: eval_compiled_slice_readonly_avx2,
+            two: eval_two_tree_delta_tile_avx2,
+            one: eval_one_tree_delta_tile_avx2,
+            accum: accumulate_slice_in_place_avx2
+        );
         let ap = acc.as_ptr();
         let dp = dst.as_mut_ptr().add(offset);
         let mut i = 0usize;
@@ -2962,7 +2313,6 @@ pub(super) fn predict_blocks_tiled(
         if n >= PARALLEL_PREDICT_MIN_ROWS {
             scratch.ensure_tile_stack_pub(max_slots);
             let (ops, _) = scratch.ops_and_stack();
-            let use_avx2 = has_avx2_fma();
             tp.install(|| {
                 out.par_chunks_mut(PARALLEL_PREDICT_CHUNK)
                     .enumerate()
@@ -2970,31 +2320,16 @@ pub(super) fn predict_blocks_tiled(
                         || vec![AlignedTile([0.0; TILE]); max_slots],
                         |local_stack, (chunk_idx, chunk)| {
                             let row_start = chunk_idx * PARALLEL_PREDICT_CHUNK;
-                            #[cfg(target_arch = "x86_64")]
-                            if use_avx2 {
+                            dispatch_avx2!(
                                 // SAFETY: Runtime feature check confirmed AVX2+FMA.
-                                unsafe {
+                                avx2: unsafe {
                                     eval_predict_range_avx2(
-                                        &compiled,
-                                        operator,
-                                        ops,
-                                        x,
-                                        row_start,
-                                        chunk,
-                                        local_stack,
+                                        &compiled, operator, ops, x, row_start, chunk, local_stack,
                                     );
-                                }
-                                return;
-                            }
-                            let _ = use_avx2;
-                            eval_predict_range_scalar(
-                                &compiled,
-                                operator,
-                                ops,
-                                x,
-                                row_start,
-                                chunk,
-                                local_stack,
+                                },
+                                scalar: eval_predict_range_scalar(
+                                    &compiled, operator, ops, x, row_start, chunk, local_stack,
+                                ),
                             );
                         },
                     );
@@ -3005,15 +2340,11 @@ pub(super) fn predict_blocks_tiled(
 
     scratch.ensure_tile_stack_pub(max_slots);
     let (ops, stack) = scratch.ops_and_stack();
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
+    dispatch_avx2!(
         // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            eval_predict_range_avx2(&compiled, operator, ops, x, 0, &mut out, stack);
-        }
-        return Ok(out);
-    }
-    eval_predict_range_scalar(&compiled, operator, ops, x, 0, &mut out, stack);
+        avx2: unsafe { eval_predict_range_avx2(&compiled, operator, ops, x, 0, &mut out, stack) },
+        scalar: eval_predict_range_scalar(&compiled, operator, ops, x, 0, &mut out, stack),
+    );
     Ok(out)
 }
 
@@ -3032,6 +2363,129 @@ mod tests {
     use crate::fitness::{evaluate_fitness, rmse};
     use crate::functions::sigmoid;
     use crate::types::{FitnessKind, FitnessMetric, FunctionOp};
+
+    #[must_use]
+    fn two_trees_delta(
+        t1_raw: &[f64],
+        t2_raw: &[f64],
+        ms: f64,
+        operator: SlimOperator,
+    ) -> Vec<f64> {
+        assert_eq!(
+            t1_raw.len(),
+            t2_raw.len(),
+            "two_trees_delta requires equal slice lengths ({} != {})",
+            t1_raw.len(),
+            t2_raw.len()
+        );
+        let n = t1_raw.len();
+        let mut out = Vec::with_capacity(n);
+        let mut s1_tile = [0.0_f64; TILE];
+        let mut s2_tile = [0.0_f64; TILE];
+        for start in (0..n).step_by(TILE) {
+            let len = (n - start).min(TILE);
+            let end = start + len;
+            let s1 = &mut s1_tile[..len];
+            let s2 = &mut s2_tile[..len];
+            s1.copy_from_slice(&t1_raw[start..end]);
+            s2.copy_from_slice(&t2_raw[start..end]);
+            sigmoid_slice_in_place(s1);
+            sigmoid_slice_in_place(s2);
+            combine_two_sigs_lhs_mut(s1, s2, ms, operator);
+            out.extend_from_slice(s1);
+        }
+        out
+    }
+
+    fn two_trees_delta_from_sigmoid(
+        sig1: &[f64],
+        sig2: &[f64],
+        ms: f64,
+        operator: SlimOperator,
+    ) -> Vec<f64> {
+        assert_eq!(
+            sig1.len(),
+            sig2.len(),
+            "two_trees_delta_from_sigmoid requires equal slice lengths ({} != {})",
+            sig1.len(),
+            sig2.len()
+        );
+        match operator {
+            SlimOperator::Sum => sig1
+                .iter()
+                .zip(sig2.iter())
+                .map(|(&s1, &s2)| ms * (s1 - s2))
+                .collect(),
+            SlimOperator::Mul => sig1
+                .iter()
+                .zip(sig2.iter())
+                .map(|(&s1, &s2)| 1.0 + ms * (s1 - s2))
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    fn one_tree_delta(
+        t1_raw: &[f64],
+        ms: f64,
+        operator: SlimOperator,
+        use_sigmoid: bool,
+    ) -> Vec<f64> {
+        let mut out = t1_raw.to_vec();
+        if use_sigmoid {
+            sigmoid_slice_in_place(&mut out);
+            apply_one_sig_delta_in_place(&mut out, ms, operator);
+        } else {
+            apply_one_abs_delta_in_place(&mut out, ms, operator);
+        }
+        out
+    }
+
+    fn one_tree_delta_from_sigmoid(sig: &[f64], ms: f64, operator: SlimOperator) -> Vec<f64> {
+        match operator {
+            SlimOperator::Sum => sig.iter().map(|&s| ms * (2.0 * s - 1.0)).collect(),
+            SlimOperator::Mul => sig.iter().map(|&s| 1.0 + ms * (2.0 * s - 1.0)).collect(),
+        }
+    }
+
+    fn subtract_unclamped_and_eval(
+        parent_agg: &[f64],
+        removed_sem: &[f64],
+        y_true: &[f64],
+        metric: &PreparedMetric<'_>,
+        clamp_buf: &mut Vec<f64>,
+    ) -> Option<(Vec<f64>, f64)> {
+        let out = Vec::with_capacity(parent_agg.len());
+        subtract_unclamped_and_eval_into(
+            AggTarget::OutOfPlace {
+                parent: parent_agg,
+                out,
+            },
+            removed_sem,
+            y_true,
+            metric,
+            clamp_buf,
+        )
+        .ok()
+    }
+
+    fn aggregate_unclamped_and_eval(
+        blocks: &[Arc<Vec<f64>>],
+        operator: SlimOperator,
+        y_true: &[f64],
+        metric: &PreparedMetric<'_>,
+        clamp_buf: &mut Vec<f64>,
+    ) -> (Vec<f64>, f64) {
+        let n = blocks.first().map_or(0, |b| b.len());
+        aggregate_unclamped_and_eval_into(
+            blocks,
+            operator,
+            y_true,
+            metric,
+            Vec::with_capacity(n),
+            clamp_buf,
+        )
+    }
 
     fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
         ExprNode::Binary {

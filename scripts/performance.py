@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from bench_build import ROOT, EXE, build, digest, git
+from bench_build import EXE, PROFILES, ROOT, build, digest, git
 from performance_tables import tables
 
 
@@ -222,8 +222,6 @@ if __name__ == "__main__":
                 != json.loads((previous / "config.json").read_bytes())["reference"]
             ):
                 raise ValueError("the source, build environment or reference changed")
-            from bench_build import PROFILES
-
             recorded = json.loads((previous / "binaries.json").read_bytes())
             for variant in ["current", "reference", *PROFILES]:
                 name = variant + Path(EXE).suffix

@@ -1,12 +1,12 @@
 //! Controlled GP experiment. Only the subtree draw rule differs between arms.
 use super::{partition, Result, DATA, SEEDS, SPLITS};
+use flora::datasets::load_benchmark;
+use flora::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
+use flora::tree::{create_grow_random_tree, initialize_trees};
+use flora::{rmse, Dataset, ExprNode, GpConfig, TreeSpec};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde_json::json;
-use slim_gsgp::datasets::load_benchmark;
-use slim_gsgp::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
-use slim_gsgp::tree::{create_grow_random_tree, initialize_trees};
-use slim_gsgp::{rmse, Dataset, ExprNode, GpConfig, TreeSpec};
 
 #[derive(Clone, Copy, Debug)]
 enum Rule {
@@ -137,7 +137,7 @@ mod tests {
     fn reference_skips_inner_left_leaf() {
         use ExprNode::Terminal;
         let add = |a, b| ExprNode::Binary {
-            op: slim_gsgp::FunctionOp::Add,
+            op: flora::FunctionOp::Add,
             left: Box::new(a),
             right: Box::new(b),
         };

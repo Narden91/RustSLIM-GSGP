@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +15,7 @@ import tempfile
 import tomllib
 import zipfile
 
-from bench_build import ROOT, digest, git
+from bench_build import ROOT, digest, embedded_datasets, git
 from performance_tables import tables
 from study_tables import summarize
 
@@ -37,10 +36,7 @@ def package(out):
         check=True,
     )
     crate = Path("target/release-check/package") / f"{name}.crate"
-    embedded = re.findall(
-        r'include_str!\("\.\./\.\./(data/[^"]+)"\)',
-        Path("src/datasets/benchmarks.rs").read_text(encoding="utf8"),
-    )
+    embedded = embedded_datasets(Path())
     with tarfile.open(crate) as archive:
         files = {f.name.removeprefix(name + "/") for f in archive if f.isfile()}
         if {f for f in files if f.startswith("data/") and f.endswith(".txt")} != set(embedded):

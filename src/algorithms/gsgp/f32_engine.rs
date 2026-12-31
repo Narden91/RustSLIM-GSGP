@@ -1,47 +1,35 @@
-//! Mixed-precision `f32` Standard GSGP engine (`Precision::F32`).
+//! Mixed-precision `f32` Standard GSGP backend (`Precision::F32`).
 //!
 //! Stores population semantic vectors in `Vec<f32>` (halving semantic memory bandwidth and RSS),
 //! executes all crossover and 1-/2-tree additive/multiplicative mutation kernels in single-pass
 //! 8-wide AVX2+FMA L1-tiled loops (with portable scalar fallbacks), accumulates fitness in `f64`,
 //! and guarantees bit-exact `n_jobs = 1` vs `n_jobs = k` determinism.
 
-use super::config::{settings_summary, GsgpConfig, GsgpMutator, ALGO_NAME};
-use super::engine::GsgpGenerationSnapshot;
+use super::engine::{
+    count_parent_reads, reclaim_arc_buffers, reclaim_dead_parents, select_crossover_target,
+    select_mut_target, CrossoverTargetPlan, GsgpBackend, GsgpPlanCounts, GsgpRunContext,
+    MutTargetPlan, RawOffspringPlan,
+};
 use super::operators::{crossover_size, one_tree_mutation_size, two_tree_mutation_size};
 use super::tree::{GsgpNode, GsgpStructure, GsgpTree};
-use crate::algorithms::common::{
-    active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BufferPool, EarlyStoppingState, FxHasher, GenerationReport,
-    GenerationStats, ReportConfig, RunStats, ScratchPool, LARGE_N_FINE_GRAIN_ROWS,
-};
+use crate::algorithms::common::{BufferPool, ScratchPool, LARGE_N_FINE_GRAIN_ROWS};
 use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
 use crate::fitness::PreparedMetric;
-use crate::logger::{GenerationLogWriter, RunInfo};
-use crate::selection::{get_best_indices, tournament_select_index};
+use crate::selection::tournament_select_index;
 use crate::tree::f32_eval::{
     clamp_f32, eval_expr_into_and_score_f32, eval_expr_into_f32, eval_slice_f32_scalar,
     score_f32_slice, sigmoid_slice_f32_scalar, EvalScratchF32, MatrixF32, SliceF32,
-    TiledFitnessAccF32, CLAMP_MAX_F32, CLAMP_MIN_F32, TILE_F32,
+    TiledFitnessAccF32, TILE_F32,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::tree::f32_eval::{
-    clamp_vec_f32_avx2, eval_slice_f32_avx2, has_avx2_fma, sigmoid_slice_f32_avx2,
+    clamp_vec_f32_avx2, eval_slice_f32_avx2, has_avx2_fma, sigmoid_slice_f32_avx2, CLAMP_MAX_F32,
+    CLAMP_MIN_F32,
 };
-use crate::tree::{
-    create_grow_random_tree_with_options, initialize_trees_with_options, EvalScratch, ExprKey,
-    ExprNode, TreeSpec,
-};
-use crate::types::{Matrix, Result, CLAMP_MAX, CLAMP_MIN};
-use crate::utils::{cached_thread_pool, new_run_id, sample_uniform};
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
-use std::ops::ControlFlow;
+use crate::tree::{EvalScratch, ExprKey, ExprNode};
+use crate::types::{Result, CLAMP_MAX, CLAMP_MIN};
+use rand::Rng;
 use std::sync::Arc;
-use std::time::Instant;
-
-type FxBuildHasher = BuildHasherDefault<FxHasher>;
 
 #[inline(always)]
 fn maybe_clamp_f32<const CLAMP: bool>(v: f32) -> f32 {
@@ -61,6 +49,38 @@ fn mix_crossover_f32_scalar(p1: f32, p2: f32, r: f32) -> f32 {
     } else {
         r * p1 + (1.0_f32 - r) * p2
     }
+}
+
+#[inline(always)]
+fn apply_delta_f32<const CLAMP: bool, const PRODUCT: bool>(pv: f32, delta: f32, ms: f32) -> f32 {
+    let sc_d = ms * delta;
+    let v = if PRODUCT {
+        pv * (1.0_f32 + sc_d)
+    } else {
+        pv + sc_d
+    };
+    maybe_clamp_f32::<CLAMP>(v)
+}
+
+macro_rules! dispatch_clamp_f32 {
+    ($clamp:expr, $f:ident, $($arg:expr),+ $(,)?) => {
+        if $clamp {
+            $f::<true>($($arg),+)
+        } else {
+            $f::<false>($($arg),+)
+        }
+    };
+}
+
+macro_rules! dispatch_clamp_prod_f32 {
+    ($clamp:expr, $product:expr, $f:ident, $($arg:expr),+ $(,)?) => {
+        match ($clamp, $product) {
+            (true, true) => $f::<true, true>($($arg),+),
+            (true, false) => $f::<true, false>($($arg),+),
+            (false, true) => $f::<false, true>($($arg),+),
+            (false, false) => $f::<false, false>($($arg),+),
+        }
+    };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -85,62 +105,40 @@ unsafe fn mix_crossover_vec_f32_avx2(
     _mm256_blendv_ps(_mm256_blendv_ps(blended, p2, eq0), p1, eq1)
 }
 
-#[derive(Clone)]
-struct GsgpIndF32 {
-    structure: Option<GsgpStructure>,
-    train_sem: Arc<Vec<f32>>,
-    test_sem: Option<Arc<Vec<f32>>>,
-    nodes: usize,
-    depth: usize,
-    fitness: f64,
-    test_fitness: Option<f64>,
-}
-
-impl GsgpIndF32 {
-    fn to_gsgp_tree(&self, n_features: usize, clamped: bool, copy_train_sem: bool) -> GsgpTree {
-        let train_semantics = if copy_train_sem {
-            Arc::new(self.train_sem.iter().map(|&v| v as f64).collect())
-        } else {
-            Arc::new(Vec::new())
-        };
-        let test_semantics = self
-            .test_sem
+#[inline]
+fn finish_f32_score(
+    y_opt: Option<(&[f64], &PreparedMetric<'_>)>,
+    acc: Option<TiledFitnessAccF32>,
+    out: &[f32],
+    n: usize,
+    f64_buf: &mut Vec<f64>,
+) -> f64 {
+    match y_opt {
+        Some((y, m)) => acc
             .as_ref()
-            .map(|s| Arc::new(s.iter().map(|&v| v as f64).collect()));
-        GsgpTree {
-            structure: self.structure.clone(),
-            train_semantics,
-            test_semantics,
-            nodes: self.nodes,
-            depth: self.depth,
-            fitness: Some(self.fitness),
-            test_fitness: self.test_fitness,
-            n_features: Some(n_features),
-            clamped,
-        }
-    }
-
-    fn reclaim_buffers(self, pool: &mut BufferPool<f32>) {
-        if let Ok(buf) = Arc::try_unwrap(self.train_sem) {
-            pool.reclaim_train(buf);
-        }
-        if let Some(te) = self.test_sem {
-            if let Ok(buf) = Arc::try_unwrap(te) {
-                pool.reclaim_test(buf);
-            }
-        }
+            .and_then(|a| a.finish_fast(n))
+            .unwrap_or_else(|| score_f32_slice(out, y, m, false, f64_buf)),
+        None => 0.0,
     }
 }
 
-struct WorkerScratchF32 {
-    eval: EvalScratchF32,
-}
-
-impl WorkerScratchF32 {
-    fn new() -> Self {
-        Self {
-            eval: EvalScratchF32::new(),
-        }
+#[inline]
+fn prepare_unary_f32_buf(
+    op_name: &str,
+    n: usize,
+    parent_opt: Option<&[f32]>,
+    out: &mut Vec<f32>,
+    y_opt: Option<(&[f64], &PreparedMetric<'_>)>,
+) {
+    if let Some(p) = parent_opt {
+        assert_eq!(p.len(), n, "{op_name}: parent len mismatch");
+        out.clear();
+        out.reserve(n);
+    } else {
+        assert_eq!(out.len(), n, "{op_name}: in-place out len mismatch");
+    }
+    if let Some((y, _)) = y_opt {
+        assert_eq!(y.len(), n, "{op_name}: y len mismatch");
     }
 }
 
@@ -188,8 +186,10 @@ fn eval_gsgp_crossover_f32<const CLAMP: bool>(
     let (ops, stack) = sc.ops_and_stack();
 
     #[cfg(target_arch = "x86_64")]
-    let used_avx2 = if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; buffers have capacity >= n.
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; lengths were asserted
+        // equal to `n`, `out` has capacity >= `n` (len == `n` if in-place), and all in-place
+        // pointers derive from the single `out.as_mut_ptr()` call inside the kernel.
         unsafe {
             eval_gsgp_crossover_f32_avx2::<CLAMP>(
                 p1_opt,
@@ -203,62 +203,48 @@ fn eval_gsgp_crossover_f32<const CLAMP: bool>(
                 stack,
             );
         }
-        true
-    } else {
-        false
+        return Ok(finish_f32_score(y_opt, acc, out, n, &mut sc.f64_buf));
+    }
+
+    let dp = out.as_mut_ptr();
+    let p1p = match p1_opt {
+        Some(s) => s.as_ptr(),
+        None => dp as *const f32,
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let used_avx2 = false;
-
-    if !used_avx2 {
-        let dp = out.as_mut_ptr();
-        let p1p = match p1_opt {
-            Some(s) => s.as_ptr(),
-            None => dp as *const f32,
-        };
-        let p2p = match p2_opt {
-            Some(s) => s.as_ptr(),
-            None => dp as *const f32,
-        };
-        let mut start = 0usize;
-        while start < n {
-            let len = (n - start).min(TILE_F32);
-            {
-                let _ = eval_slice_f32_scalar(cr, ops, x, start, len, stack, false);
-                if !matches!(cr, SliceF32::Const(_)) {
-                    sigmoid_slice_f32_scalar(&mut stack[0].0[..len]);
-                }
-            }
-            let r_tile = &stack[0].0[..len];
-            // SAFETY: `p1p`, `p2p`, `dp` point to buffers of length/capacity >= n.
-            unsafe {
-                let dst = dp.add(start);
-                for (i, &rv) in r_tile.iter().enumerate() {
-                    let v = mix_crossover_f32_scalar(*p1p.add(start + i), *p2p.add(start + i), rv);
-                    dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
-                }
-                if let (Some((y, _)), Some(ref mut a)) = (tiled_metric, &mut acc) {
-                    let written = std::slice::from_raw_parts(dst, len);
-                    a.push_tile_scalar::<false>(&y[start..start + len], written);
-                }
-            }
-            start += len;
+    let p2p = match p2_opt {
+        Some(s) => s.as_ptr(),
+        None => dp as *const f32,
+    };
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(TILE_F32);
+        let _ = eval_slice_f32_scalar(cr, ops, x, start, len, stack, false);
+        if !matches!(cr, SliceF32::Const(_)) {
+            sigmoid_slice_f32_scalar(&mut stack[0].0[..len]);
         }
-        if !in_place {
-            // SAFETY: All `n` elements were written above.
-            unsafe {
-                out.set_len(n);
+        let r_tile = &stack[0].0[..len];
+        // SAFETY: `p1p`, `p2p`, `dp` point to buffers of length/capacity >= n; in-place
+        // pointers derive from the single `out.as_mut_ptr()` call above.
+        unsafe {
+            let dst = dp.add(start);
+            for (i, &rv) in r_tile.iter().enumerate() {
+                let v = mix_crossover_f32_scalar(*p1p.add(start + i), *p2p.add(start + i), rv);
+                dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
             }
+            if let (Some((y, _)), Some(ref mut a)) = (tiled_metric, &mut acc) {
+                let written = std::slice::from_raw_parts(dst, len);
+                a.push_tile_scalar::<false>(&y[start..start + len], written);
+            }
+        }
+        start += len;
+    }
+    if !in_place {
+        // SAFETY: All `n` elements were written above.
+        unsafe {
+            out.set_len(n);
         }
     }
-
-    if let Some((y, m)) = y_opt {
-        if let Some(score) = acc.as_ref().and_then(|a| a.finish_fast(n)) {
-            return Ok(score);
-        }
-        return Ok(score_f32_slice(out, y, m, false, &mut sc.f64_buf));
-    }
-    Ok(0.0)
+    Ok(finish_f32_score(y_opt, acc, out, n, &mut sc.f64_buf))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -294,11 +280,9 @@ unsafe fn eval_gsgp_crossover_f32_avx2<const CLAMP: bool>(
     let mut start = 0usize;
     while start < n {
         let len = (n - start).min(TILE_F32);
-        {
-            let _ = eval_slice_f32_avx2(cr, ops, x, start, len, stack, false);
-            if !matches!(cr, SliceF32::Const(_)) {
-                sigmoid_slice_f32_avx2(&mut stack[0].0[..len]);
-            }
+        let _ = eval_slice_f32_avx2(cr, ops, x, start, len, stack, false);
+        if !matches!(cr, SliceF32::Const(_)) {
+            sigmoid_slice_f32_avx2(&mut stack[0].0[..len]);
         }
         let rp = stack[0].0.as_ptr();
         let dst = dp.add(start);
@@ -347,18 +331,6 @@ fn eval_gsgp_two_tree_f32<const CLAMP: bool, const PRODUCT: bool>(
     sc: &mut EvalScratchF32,
 ) -> Result<f64> {
     let n = x.n_rows();
-    if let Some(p) = parent_opt {
-        assert_eq!(p.len(), n, "eval_gsgp_two_tree_f32: parent len mismatch");
-    } else {
-        assert_eq!(
-            out.len(),
-            n,
-            "eval_gsgp_two_tree_f32: in-place out len mismatch"
-        );
-    }
-    if let Some((y, _)) = y_opt {
-        assert_eq!(y.len(), n, "eval_gsgp_two_tree_f32: y len mismatch");
-    }
     sc.clear_ops();
     let c1 = sc.compile_append(r1, x.n_cols(), true)?;
     let same = ExprKey::from_ref(r1) == ExprKey::from_ref(r2);
@@ -368,18 +340,16 @@ fn eval_gsgp_two_tree_f32<const CLAMP: bool, const PRODUCT: bool>(
         sc.compile_append(r2, x.n_cols(), true)?
     };
     sc.ensure_stack(c1.stack_slots().max(c2.stack_slots() + 1).max(2));
-    if parent_opt.is_some() {
-        out.clear();
-        out.reserve(n);
-    }
+    prepare_unary_f32_buf("eval_gsgp_two_tree_f32", n, parent_opt, out, y_opt);
 
     let tiled_metric = y_opt.and_then(|(y, m)| m.supports_tiled_eval().then_some((y, m)));
     let mut acc = tiled_metric.map(|(_, m)| TiledFitnessAccF32::new(m));
     let (ops, stack) = sc.ops_and_stack();
 
     #[cfg(target_arch = "x86_64")]
-    let used_avx2 = if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; buffer lengths/capacities
+        // were validated in `prepare_unary_f32_buf`.
         unsafe {
             eval_gsgp_two_tree_f32_avx2::<CLAMP, PRODUCT>(
                 parent_opt,
@@ -395,87 +365,64 @@ fn eval_gsgp_two_tree_f32<const CLAMP: bool, const PRODUCT: bool>(
                 stack,
             );
         }
-        true
-    } else {
-        false
+        return Ok(finish_f32_score(y_opt, acc, out, n, &mut sc.f64_buf));
+    }
+
+    let dp = out.as_mut_ptr();
+    let pp = match parent_opt {
+        Some(p) => p.as_ptr(),
+        None => dp as *const f32,
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let used_avx2 = false;
-
-    if !used_avx2 {
-        let dp = out.as_mut_ptr();
-        let pp = match parent_opt {
-            Some(p) => p.as_ptr(),
-            None => dp as *const f32,
-        };
-        let mut start = 0usize;
-        while start < n {
-            let len = (n - start).min(TILE_F32);
-            {
-                let _ = eval_slice_f32_scalar(c1, ops, x, start, len, stack, false);
-                if !matches!(c1, SliceF32::Const(_)) {
-                    sigmoid_slice_f32_scalar(&mut stack[0].0[..len]);
-                }
-            }
-            if !same {
-                let (_, rest) = stack.split_at_mut(1);
-                let _ = eval_slice_f32_scalar(c2, ops, x, start, len, rest, false);
-                if !matches!(c2, SliceF32::Const(_)) {
-                    sigmoid_slice_f32_scalar(&mut rest[0].0[..len]);
-                }
-            }
-            // SAFETY: Buffers have capacity >= n.
-            unsafe {
-                let dst = dp.add(start);
-                let par = pp.add(start);
-                let s1 = &stack[0].0[..len];
-                if same {
-                    for (i, &v1) in s1.iter().enumerate() {
-                        let diff = if v1.is_finite() { 0.0_f32 } else { f32::NAN };
-                        let sc_d = ms * diff;
-                        let pv = *par.add(i);
-                        let v = if PRODUCT {
-                            pv * (1.0_f32 + sc_d)
-                        } else {
-                            pv + sc_d
-                        };
-                        dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
-                    }
-                } else {
-                    let s2 = &stack[1].0[..len];
-                    for i in 0..len {
-                        let sc_d = ms * (s1[i] - s2[i]);
-                        let pv = *par.add(i);
-                        let v = if PRODUCT {
-                            pv * (1.0_f32 + sc_d)
-                        } else {
-                            pv + sc_d
-                        };
-                        dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
-                    }
-                }
-                if let (Some((y, _)), Some(ref mut a)) = (tiled_metric, &mut acc) {
-                    let written = std::slice::from_raw_parts(dst, len);
-                    a.push_tile_scalar::<false>(&y[start..start + len], written);
-                }
-            }
-            start += len;
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(TILE_F32);
+        let _ = eval_slice_f32_scalar(c1, ops, x, start, len, stack, false);
+        if !matches!(c1, SliceF32::Const(_)) {
+            sigmoid_slice_f32_scalar(&mut stack[0].0[..len]);
         }
-        if parent_opt.is_some() {
-            // SAFETY: All `n` elements were written above.
-            unsafe {
-                out.set_len(n);
+        if !same {
+            let (_, rest) = stack.split_at_mut(1);
+            let _ = eval_slice_f32_scalar(c2, ops, x, start, len, rest, false);
+            if !matches!(c2, SliceF32::Const(_)) {
+                sigmoid_slice_f32_scalar(&mut rest[0].0[..len]);
             }
+        }
+        // SAFETY: Buffers have validated length/capacity >= n; in-place pointer derives
+        // from the single `out.as_mut_ptr()` call above.
+        unsafe {
+            let dst = dp.add(start);
+            let par = pp.add(start);
+            let s1 = &stack[0].0[..len];
+            if same {
+                for (i, &v1) in s1.iter().enumerate() {
+                    let diff = if v1.is_finite() { 0.0_f32 } else { f32::NAN };
+                    dst.add(i)
+                        .write(apply_delta_f32::<CLAMP, PRODUCT>(*par.add(i), diff, ms));
+                }
+            } else {
+                let s2 = &stack[1].0[..len];
+                for i in 0..len {
+                    dst.add(i).write(apply_delta_f32::<CLAMP, PRODUCT>(
+                        *par.add(i),
+                        s1[i] - s2[i],
+                        ms,
+                    ));
+                }
+            }
+            if let (Some((y, _)), Some(ref mut a)) = (tiled_metric, &mut acc) {
+                let written = std::slice::from_raw_parts(dst, len);
+                a.push_tile_scalar::<false>(&y[start..start + len], written);
+            }
+        }
+        start += len;
+    }
+    if parent_opt.is_some() {
+        // SAFETY: All `n` elements were written above.
+        unsafe {
+            out.set_len(n);
         }
     }
-
-    if let Some((y, m)) = y_opt {
-        if let Some(score) = acc.as_ref().and_then(|a| a.finish_fast(n)) {
-            return Ok(score);
-        }
-        return Ok(score_f32_slice(out, y, m, false, &mut sc.f64_buf));
-    }
-    Ok(0.0)
+    Ok(finish_f32_score(y_opt, acc, out, n, &mut sc.f64_buf))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -511,11 +458,9 @@ unsafe fn eval_gsgp_two_tree_f32_avx2<const CLAMP: bool, const PRODUCT: bool>(
     let mut start = 0usize;
     while start < n {
         let len = (n - start).min(TILE_F32);
-        {
-            let _ = eval_slice_f32_avx2(c1, ops, x, start, len, stack, false);
-            if !matches!(c1, SliceF32::Const(_)) {
-                sigmoid_slice_f32_avx2(&mut stack[0].0[..len]);
-            }
+        let _ = eval_slice_f32_avx2(c1, ops, x, start, len, stack, false);
+        if !matches!(c1, SliceF32::Const(_)) {
+            sigmoid_slice_f32_avx2(&mut stack[0].0[..len]);
         }
         let dst = dp.add(start);
         let par = pp.add(start);
@@ -523,22 +468,14 @@ unsafe fn eval_gsgp_two_tree_f32_avx2<const CLAMP: bool, const PRODUCT: bool>(
             let s1 = &stack[0].0[..len];
             for (i, &v1) in s1.iter().enumerate() {
                 let diff = if v1.is_finite() { 0.0_f32 } else { f32::NAN };
-                let sc_d = ms * diff;
-                let pv = *par.add(i);
-                let v = if PRODUCT {
-                    pv * (1.0_f32 + sc_d)
-                } else {
-                    pv + sc_d
-                };
-                dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
+                dst.add(i)
+                    .write(apply_delta_f32::<CLAMP, PRODUCT>(*par.add(i), diff, ms));
             }
         } else {
             let (s0, rest) = stack.split_at_mut(1);
-            {
-                let _ = eval_slice_f32_avx2(c2, ops, x, start, len, rest, false);
-                if !matches!(c2, SliceF32::Const(_)) {
-                    sigmoid_slice_f32_avx2(&mut rest[0].0[..len]);
-                }
+            let _ = eval_slice_f32_avx2(c2, ops, x, start, len, rest, false);
+            if !matches!(c2, SliceF32::Const(_)) {
+                sigmoid_slice_f32_avx2(&mut rest[0].0[..len]);
             }
             let p1 = s0[0].0.as_ptr();
             let p2 = rest[0].0.as_ptr();
@@ -559,14 +496,11 @@ unsafe fn eval_gsgp_two_tree_f32_avx2<const CLAMP: bool, const PRODUCT: bool>(
                 i += 8;
             }
             while i < len {
-                let sc_d = ms * (*p1.add(i) - *p2.add(i));
-                let pv = *par.add(i);
-                let v = if PRODUCT {
-                    pv * (1.0_f32 + sc_d)
-                } else {
-                    pv + sc_d
-                };
-                dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
+                dst.add(i).write(apply_delta_f32::<CLAMP, PRODUCT>(
+                    *par.add(i),
+                    *p1.add(i) - *p2.add(i),
+                    ms,
+                ));
                 i += 1;
             }
         }
@@ -592,33 +526,19 @@ fn eval_gsgp_one_tree_f32<const CLAMP: bool, const PRODUCT: bool>(
     sc: &mut EvalScratchF32,
 ) -> Result<f64> {
     let n = x.n_rows();
-    if let Some(p) = parent_opt {
-        assert_eq!(p.len(), n, "eval_gsgp_one_tree_f32: parent len mismatch");
-    } else {
-        assert_eq!(
-            out.len(),
-            n,
-            "eval_gsgp_one_tree_f32: in-place out len mismatch"
-        );
-    }
-    if let Some((y, _)) = y_opt {
-        assert_eq!(y.len(), n, "eval_gsgp_one_tree_f32: y len mismatch");
-    }
     sc.clear_ops();
     let c1 = sc.compile_append(r1, x.n_cols(), false)?;
     sc.ensure_stack(c1.stack_slots().max(1));
-    if parent_opt.is_some() {
-        out.clear();
-        out.reserve(n);
-    }
+    prepare_unary_f32_buf("eval_gsgp_one_tree_f32", n, parent_opt, out, y_opt);
 
     let tiled_metric = y_opt.and_then(|(y, m)| m.supports_tiled_eval().then_some((y, m)));
     let mut acc = tiled_metric.map(|(_, m)| TiledFitnessAccF32::new(m));
     let (ops, stack) = sc.ops_and_stack();
 
     #[cfg(target_arch = "x86_64")]
-    let used_avx2 = if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; buffer lengths/capacities
+        // were validated in `prepare_unary_f32_buf`.
         unsafe {
             eval_gsgp_one_tree_f32_avx2::<CLAMP, PRODUCT>(
                 parent_opt,
@@ -632,59 +552,42 @@ fn eval_gsgp_one_tree_f32<const CLAMP: bool, const PRODUCT: bool>(
                 stack,
             );
         }
-        true
-    } else {
-        false
+        return Ok(finish_f32_score(y_opt, acc, out, n, &mut sc.f64_buf));
+    }
+
+    let dp = out.as_mut_ptr();
+    let pp = match parent_opt {
+        Some(p) => p.as_ptr(),
+        None => dp as *const f32,
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let used_avx2 = false;
-
-    if !used_avx2 {
-        let dp = out.as_mut_ptr();
-        let pp = match parent_opt {
-            Some(p) => p.as_ptr(),
-            None => dp as *const f32,
-        };
-        let mut start = 0usize;
-        while start < n {
-            let len = (n - start).min(TILE_F32);
-            let s1 = eval_slice_f32_scalar(c1, ops, x, start, len, stack, true);
-            // SAFETY: Buffers have capacity >= n.
-            unsafe {
-                let dst = dp.add(start);
-                let par = pp.add(start);
-                for (i, &r1v) in s1.iter().enumerate() {
-                    let sc_d = ms * (1.0_f32 - 2.0_f32 / (1.0_f32 + r1v.abs()));
-                    let pv = *par.add(i);
-                    let v = if PRODUCT {
-                        pv * (1.0_f32 + sc_d)
-                    } else {
-                        pv + sc_d
-                    };
-                    dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
-                }
-                if let (Some((y, _)), Some(ref mut a)) = (tiled_metric, &mut acc) {
-                    let written = std::slice::from_raw_parts(dst, len);
-                    a.push_tile_scalar::<false>(&y[start..start + len], written);
-                }
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(TILE_F32);
+        let s1 = eval_slice_f32_scalar(c1, ops, x, start, len, stack, true);
+        // SAFETY: Buffers have validated length/capacity >= n; in-place pointer derives
+        // from the single `out.as_mut_ptr()` call above.
+        unsafe {
+            let dst = dp.add(start);
+            let par = pp.add(start);
+            for (i, &r1v) in s1.iter().enumerate() {
+                let delta = 1.0_f32 - 2.0_f32 / (1.0_f32 + r1v.abs());
+                dst.add(i)
+                    .write(apply_delta_f32::<CLAMP, PRODUCT>(*par.add(i), delta, ms));
             }
-            start += len;
-        }
-        if parent_opt.is_some() {
-            // SAFETY: All `n` elements were written above.
-            unsafe {
-                out.set_len(n);
+            if let (Some((y, _)), Some(ref mut a)) = (tiled_metric, &mut acc) {
+                let written = std::slice::from_raw_parts(dst, len);
+                a.push_tile_scalar::<false>(&y[start..start + len], written);
             }
         }
+        start += len;
     }
-
-    if let Some((y, m)) = y_opt {
-        if let Some(score) = acc.as_ref().and_then(|a| a.finish_fast(n)) {
-            return Ok(score);
+    if parent_opt.is_some() {
+        // SAFETY: All `n` elements were written above.
+        unsafe {
+            out.set_len(n);
         }
-        return Ok(score_f32_slice(out, y, m, false, &mut sc.f64_buf));
     }
-    Ok(0.0)
+    Ok(finish_f32_score(y_opt, acc, out, n, &mut sc.f64_buf))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -742,14 +645,9 @@ unsafe fn eval_gsgp_one_tree_f32_avx2<const CLAMP: bool, const PRODUCT: bool>(
             i += 8;
         }
         while i < len {
-            let sc_d = ms * (1.0_f32 - 2.0_f32 / (1.0_f32 + (*p1.add(i)).abs()));
-            let pv = *par.add(i);
-            let v = if PRODUCT {
-                pv * (1.0_f32 + sc_d)
-            } else {
-                pv + sc_d
-            };
-            dst.add(i).write(maybe_clamp_f32::<CLAMP>(v));
+            let delta = 1.0_f32 - 2.0_f32 / (1.0_f32 + (*p1.add(i)).abs());
+            dst.add(i)
+                .write(apply_delta_f32::<CLAMP, PRODUCT>(*par.add(i), delta, ms));
             i += 1;
         }
         if let (Some(y), Some(ref mut a)) = (y_opt, &mut acc) {
@@ -763,567 +661,303 @@ unsafe fn eval_gsgp_one_tree_f32_avx2<const CLAMP: bool, const PRODUCT: bool>(
     }
 }
 
-enum PlanF32 {
-    Crossover {
-        p1: usize,
-        p2: usize,
-        r: ExprNode,
-        r_nodes: usize,
-        r_depth: usize,
-    },
-    MutTwo {
-        p: usize,
-        r1: ExprNode,
-        r1_nodes: usize,
-        r1_depth: usize,
-        r2: ExprNode,
-        r2_nodes: usize,
-        r2_depth: usize,
-        ms: f64,
-        product: bool,
-    },
-    MutOne {
-        p: usize,
-        r1: ExprNode,
-        r1_nodes: usize,
-        r1_depth: usize,
-        ms: f64,
-        product: bool,
-    },
+// ---------------------------------------------------------------------------
+// Precision::F32 GSGP backend state & GsgpBackend implementation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(super) struct GsgpIndF32 {
+    structure: Option<GsgpStructure>,
+    train_sem: Arc<Vec<f32>>,
+    test_sem: Option<Arc<Vec<f32>>>,
+    nodes: usize,
+    depth: usize,
+    fitness: f64,
+    test_fitness: Option<f64>,
 }
 
-enum ExecPlanF32 {
-    Crossover {
-        p1: usize,
-        p2: usize,
-        r: ExprNode,
-        r_nodes: usize,
-        r_depth: usize,
-        out_tr: Vec<f32>,
-        in_place_mode: u8, // 0=out, 1=in_place_p1, 2=in_place_p2
-        out_te: Option<Vec<f32>>,
-    },
-    MutTwo {
-        p: usize,
-        r1: ExprNode,
-        r1_nodes: usize,
-        r1_depth: usize,
-        r2: ExprNode,
-        r2_nodes: usize,
-        r2_depth: usize,
-        ms: f64,
-        product: bool,
-        out_tr: Vec<f32>,
-        in_place: bool,
-        out_te: Option<Vec<f32>>,
-    },
-    MutOne {
-        p: usize,
-        r1: ExprNode,
-        r1_nodes: usize,
-        r1_depth: usize,
-        ms: f64,
-        product: bool,
-        out_tr: Vec<f32>,
-        in_place: bool,
-        out_te: Option<Vec<f32>>,
-    },
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn gsgp_f32_inner<F>(
-    x_train: &Matrix,
-    y_train: &[f64],
-    val_pair: Option<(&Matrix, &[f64])>,
-    x_test: Option<&Matrix>,
-    y_test: Option<&[f64]>,
-    config: &GsgpConfig,
-    record_test: bool,
-    collect_stats: bool,
-    mut observer: F,
-) -> Result<(GsgpTree, RunStats)>
-where
-    F: FnMut(GsgpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
-{
-    let n_train = x_train.n_rows();
-    let n_features = x_train.n_cols();
-    let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
-    let eager_test = test_pair.is_some() && !config.reconstruct;
-    let eager_x_test_f32 = eager_test
-        .then(|| test_pair.map(|(xt, _)| MatrixF32::from_f64(xt)))
-        .flatten();
-    let n_test_eager = eager_x_test_f32.as_ref().map_or(0, MatrixF32::n_rows);
-
-    let x_train_f32 = MatrixF32::from_f64(x_train);
-    let train_metric = PreparedMetric::prepare(&config.fitness_function, y_train);
-    let test_metric =
-        test_pair.map(|(_, yt)| PreparedMetric::prepare(&config.fitness_function, yt));
-    let val_metric = val_pair.map(|(_, yv)| PreparedMetric::prepare(&config.fitness_function, yv));
-
-    let pool = cached_thread_pool(config.n_jobs)?;
-    let pool_ref = pool.as_deref();
-    let log_path = active_log_path(config.log_path.as_deref(), config.log_level);
-    let needs_per_gen_test =
-        test_pair.is_some() && (config.verbose || log_path.is_some() || record_test);
-    let collect_test_preds = test_pair.is_some() && record_test;
-    let effective_n_elites = effective_elites(config.elitism, config.n_elites);
-    let run_info = RunInfo {
-        algo: ALGO_NAME.to_string(),
-        run_id: new_run_id(config.seed),
-        dataset_name: config.dataset_name.clone(),
-    };
-    let mut log_writer = match log_path {
-        Some(path) => GenerationLogWriter::open(path, config.log_level)?,
-        None => None,
-    };
-    let mut es_state = EarlyStoppingState::new(
-        &config.early_stopping,
-        config.minimization,
-        val_pair.is_some(),
-    );
-
-    let spec = TreeSpec {
-        functions: &config.tree_functions,
-        n_features,
-        constants: &config.tree_constants,
-        prob_const: config.prob_const,
-    };
-    let grow_opts = config.grow_options();
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut scratch_pool = ScratchPool::<WorkerScratchF32>::new();
-    let n_off_max = config.pop_size.saturating_sub(effective_n_elites);
-    let mut buf_pool = BufferPool::<f32>::new(
-        n_train,
-        n_test_eager,
-        n_off_max.saturating_add(16),
-        if n_test_eager > 0 {
-            n_off_max.saturating_add(16)
+impl GsgpIndF32 {
+    fn to_gsgp_tree(&self, n_features: usize, clamped: bool, copy_train_sem: bool) -> GsgpTree {
+        let train_semantics = if copy_train_sem {
+            Arc::new(self.train_sem.iter().map(|&v| f64::from(v)).collect())
         } else {
-            0
-        },
-    );
-    let max_len = (n_train >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
-    let clamped = config.clamp_semantics;
-    let reconstruct = config.reconstruct;
-
-    // Gen 0
-    let g0_start = Instant::now();
-    let base_trees = initialize_trees_with_options(
-        config.initializer,
-        config.pop_size,
-        config.init_depth,
-        &spec,
-        grow_opts,
-        &mut rng,
-    );
-    let mut unique_indices: Vec<usize> = Vec::with_capacity(base_trees.len());
-    let mut tree_to_uid: Vec<usize> = Vec::with_capacity(base_trees.len());
-    {
-        let mut seen: HashMap<&ExprKey, usize, FxBuildHasher> =
-            HashMap::with_capacity_and_hasher(base_trees.len(), FxBuildHasher::default());
-        for (idx, expr) in base_trees.iter().enumerate() {
-            let key = ExprKey::from_ref(expr);
-            let uid = if let Some(&u) = seen.get(key) {
-                u
-            } else {
-                let u = unique_indices.len();
-                seen.insert(key, u);
-                unique_indices.push(idx);
-                u
-            };
-            tree_to_uid.push(uid);
+            Arc::new(Vec::new())
+        };
+        let test_semantics = self
+            .test_sem
+            .as_ref()
+            .map(|s| Arc::new(s.iter().map(|&v| f64::from(v)).collect()));
+        GsgpTree {
+            structure: self.structure.clone(),
+            train_semantics,
+            test_semantics,
+            nodes: self.nodes,
+            depth: self.depth,
+            fitness: Some(self.fitness),
+            test_fitness: self.test_fitness,
+            n_features: Some(n_features),
+            clamped,
         }
     }
-    let n_unique_g0 = unique_indices.len();
-    let unique_refs: Vec<&ExprNode> = unique_indices.iter().map(|&i| &base_trees[i]).collect();
-    let eval_xt_f32 = eager_x_test_f32.as_ref();
-    type G0Res = (Arc<Vec<f32>>, Option<Arc<Vec<f32>>>, f64, usize, usize);
-    let evaluated_g0: Vec<G0Res> = scratch_pool.try_map_with_max_len(
-        unique_refs,
-        pool_ref,
-        max_len,
-        WorkerScratchF32::new,
-        |sc, expr| {
-            let mut tr = Vec::with_capacity(n_train);
-            let fit = eval_expr_into_and_score_f32(
-                expr,
-                &x_train_f32,
-                y_train,
-                &train_metric,
-                false,
-                &mut sc.eval,
-                &mut tr,
-            )?;
-            let te = match eval_xt_f32 {
-                Some(xt) => {
-                    let mut v = Vec::with_capacity(xt.n_rows());
-                    eval_expr_into_f32(expr, xt, false, &mut sc.eval, &mut v)?;
-                    Some(Arc::new(v))
-                }
-                None => None,
-            };
-            let (depth, nodes) = expr.depth_and_node_count();
-            Ok((Arc::new(tr), te, fit, nodes, depth))
-        },
-    )?;
+}
 
-    let mut population: Vec<GsgpIndF32> = Vec::with_capacity(base_trees.len());
-    let mut fits: Vec<f64> = Vec::with_capacity(base_trees.len());
-    for (expr, uid) in base_trees.into_iter().zip(tree_to_uid) {
-        let (ref tr, ref te, fit, nodes, depth) = evaluated_g0[uid];
-        population.push(GsgpIndF32 {
-            structure: reconstruct.then(|| Arc::new(GsgpNode::Base(expr))),
-            train_sem: Arc::clone(tr),
-            test_sem: te.clone(),
-            nodes,
-            depth,
-            fitness: fit,
-            test_fitness: None,
-        });
-        fits.push(fit);
-    }
-    let g0_elapsed = g0_start.elapsed().as_secs_f64();
+enum TrainTargetF32 {
+    Crossover(CrossoverTargetPlan<f32>),
+    Mut(MutTargetPlan<f32>),
+}
 
-    let mut test_scratch = EvalScratch::new();
-    let mut val_scratch = EvalScratch::new();
-    let mut last_test_preds: Vec<f64> = Vec::new();
-    let mut best_val_elite: Option<GsgpTree> = None;
-    let mut run_stats = RunStats::default();
-    let empty_stats = GenerationStats::default();
+pub(super) struct F32GsgpBackend {
+    x_train_f32: MatrixF32,
+    eager_x_test_f32: Option<MatrixF32>,
+    scratch_pool: ScratchPool<EvalScratchF32>,
+    buf_pool: BufferPool<f32>,
+    test_scratch: EvalScratch,
+    val_scratch: EvalScratch,
+    last_test_preds: Vec<f64>,
+}
 
-    let eval_elite_test = |ind: &mut GsgpIndF32,
-                           tree_out: &mut GsgpTree,
-                           test_scratch: &mut EvalScratch,
-                           preds_out: &mut Vec<f64>|
-     -> Result<()> {
-        if let (Some((xt, yt)), Some(tm)) = (test_pair, test_metric.as_ref()) {
-            if reconstruct {
-                let preds = tree_out.predict_with_pool(xt, test_scratch, pool_ref)?;
-                let tf = tm.evaluate(yt, &preds);
-                ind.test_fitness = Some(tf);
-                tree_out.test_fitness = Some(tf);
-                if collect_test_preds {
-                    *preds_out = preds;
-                }
-            } else if let Some(ref te) = ind.test_sem {
-                let mut f64_buf: Vec<f64> = te.iter().map(|&v| v as f64).collect();
-                let tf = tm.evaluate(yt, &f64_buf);
-                ind.test_fitness = Some(tf);
-                tree_out.test_fitness = Some(tf);
-                if collect_test_preds {
-                    std::mem::swap(preds_out, &mut f64_buf);
-                }
-            }
+impl F32GsgpBackend {
+    pub(super) fn new(ctx: &GsgpRunContext<'_>) -> Self {
+        let eager_x_test_f32 = ctx.eager_x_test().map(MatrixF32::from_f64);
+        let n_test_eager = eager_x_test_f32.as_ref().map_or(0, MatrixF32::n_rows);
+        let buf_cap = ctx.offspring_buffer_cap();
+        Self {
+            x_train_f32: MatrixF32::from_f64(ctx.x_train),
+            eager_x_test_f32,
+            scratch_pool: ScratchPool::new(),
+            buf_pool: BufferPool::new(
+                ctx.x_train.n_rows(),
+                n_test_eager,
+                buf_cap,
+                if n_test_eager > 0 { buf_cap } else { 0 },
+            ),
+            test_scratch: EvalScratch::new(),
+            val_scratch: EvalScratch::new(),
+            last_test_preds: Vec::new(),
         }
-        Ok(())
-    };
+    }
+}
 
-    let (mut elite_indices, mut best_idx) =
-        get_best_indices(&fits, effective_n_elites, config.minimization);
-    let mut elite_tree = population[best_idx].to_gsgp_tree(n_features, clamped, false);
-    if needs_per_gen_test {
-        eval_elite_test(
-            &mut population[best_idx],
-            &mut elite_tree,
-            &mut test_scratch,
-            &mut last_test_preds,
-        )?;
+impl GsgpBackend for F32GsgpBackend {
+    type Individual = GsgpIndF32;
+
+    fn select_crossover_parents<R: Rng>(
+        fits: &[f64],
+        tournament_size: usize,
+        minimization: bool,
+        rng: &mut R,
+    ) -> (usize, usize) {
+        let p1 = tournament_select_index(fits, tournament_size, minimization, rng);
+        let p2 = tournament_select_index(fits, tournament_size, minimization, rng);
+        (p1, p2)
     }
 
-    let should_stop_g0 = if let (Some((xv, yv)), Some(vm)) = (val_pair, val_metric.as_ref()) {
-        let preds = elite_tree.predict_with_pool(xv, &mut val_scratch, pool_ref)?;
-        let vf = vm.evaluate(yv, &preds);
-        let (_, stop) = es_state.record_generation(0, vf);
-        best_val_elite = Some(elite_tree.clone());
-        stop
-    } else {
-        es_state.record_generation(0, fits[best_idx]).1
-    };
+    fn init_population(
+        &mut self,
+        ctx: &GsgpRunContext<'_>,
+        base_trees: Vec<ExprNode>,
+        unique_indices: Vec<usize>,
+        tree_to_unique: Vec<usize>,
+    ) -> Result<(Vec<Self::Individual>, Vec<f64>)> {
+        let n_train = ctx.x_train.n_rows();
+        let reconstruct = ctx.config.reconstruct;
+        let max_len = (n_train >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
+        let unique_refs: Vec<&ExprNode> = unique_indices.iter().map(|&i| &base_trees[i]).collect();
+        let x_train_f32 = &self.x_train_f32;
+        let eval_xt_f32 = self.eager_x_test_f32.as_ref();
 
-    let pop_nodes_g0 = population
-        .iter()
-        .fold(0usize, |a, i| a.saturating_add(i.nodes));
-    if log_path.is_some() || config.verbose {
-        let rep_cfg = ReportConfig {
-            log_path,
-            log_level: config.log_level,
-            verbose: config.verbose,
-            seed: config.seed,
-            run_info: &run_info,
-        };
-        let rep_elite = best_val_elite.as_ref().unwrap_or(&elite_tree);
-        report_generation(
-            &rep_cfg,
-            log_writer.as_mut(),
-            GenerationReport {
-                generation: 0,
-                timing: g0_elapsed,
-                elite_fit: rep_elite.fitness.unwrap_or(f64::NAN),
-                elite_test_fit: rep_elite.test_fitness,
-                elite_nodes: rep_elite.nodes,
-                pop_nodes: pop_nodes_g0,
-            },
-            &fits,
-            |_| {
-                let vecs: Vec<Vec<f64>> = population
-                    .iter()
-                    .map(|i| i.train_sem.iter().map(|&v| v as f64).collect())
-                    .collect();
-                let slices: Vec<&[f64]> = vecs.iter().map(Vec::as_slice).collect();
-                gsgp_pop_div_from_vectors_clamped_with_pool(&slices, CLAMP_MIN, CLAMP_MAX, pool_ref)
-            },
-            || population.iter().map(|i| i.nodes).collect(),
-        )?;
-    }
-    let rep_elite_g0 = best_val_elite.as_ref().unwrap_or(&elite_tree);
-    let stats_g0 = collect_stats.then(|| {
-        let s = GenerationStats {
-            generation: 0,
-            nominal_slots: config.pop_size,
-            generated_candidates: config.pop_size,
-            evaluations: n_unique_g0,
-            sample_cases: n_unique_g0.saturating_mul(n_train),
-            cache_hits: 0,
-            duplicate_candidates: config.pop_size.saturating_sub(n_unique_g0),
-            copies: 0,
-            retries: 0,
-            fallbacks: 0,
-            unique_graph_nodes: if reconstruct {
-                rep_elite_g0.dag_node_count()
-            } else {
-                0
-            },
-            expanded_nodes: rep_elite_g0.nodes,
-            pop_nodes: pop_nodes_g0,
-            cache_entries: 0,
-            cache_bytes: 0,
-            cache_saturated: false,
-            elapsed_secs: g0_elapsed,
-        };
-        run_stats.generations.push(s.clone());
-        s
-    });
-    let mut flow = observer(
-        GsgpGenerationSnapshot {
-            generation: 0,
-            elite: rep_elite_g0,
-            elite_test_fitness: rep_elite_g0.test_fitness,
-            elite_test_predictions: (collect_test_preds && !last_test_preds.is_empty())
-                .then_some(last_test_preds.as_slice()),
-            pop_nodes: pop_nodes_g0,
-            pop_size: population.len(),
-            elapsed_secs: g0_elapsed,
-        },
-        stats_g0.as_ref().unwrap_or(&empty_stats),
-    );
-
-    if !should_stop_g0 && flow.is_continue() {
-        for generation in 1..=config.n_iter {
-            let gen_start = Instant::now();
-            let elites_to_keep: Vec<GsgpIndF32> = if config.elitism {
-                elite_indices
-                    .iter()
-                    .map(|&idx| population[idx].clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let n_elites_kept = elites_to_keep.len();
-            let n_off = config.pop_size.saturating_sub(n_elites_kept);
-
-            // Phase 1: deterministic sequential RNG planning.
-            let mut plans = Vec::with_capacity(n_off);
-            let mut read_count = vec![0usize; population.len()];
-            for _ in 0..n_off {
-                if rng.gen::<f64>() < config.p_xo {
-                    let p1 = tournament_select_index(
-                        &fits,
-                        config.tournament_size,
-                        config.minimization,
-                        &mut rng,
-                    );
-                    let p2 = tournament_select_index(
-                        &fits,
-                        config.tournament_size,
-                        config.minimization,
-                        &mut rng,
-                    );
-                    let r = create_grow_random_tree_with_options(
-                        config.init_depth,
-                        &spec,
-                        true,
-                        grow_opts,
-                        &mut rng,
-                    );
-                    let (r_depth, r_nodes) = r.depth_and_node_count();
-                    read_count[p1] += 1;
-                    read_count[p2] += 1;
-                    plans.push(PlanF32::Crossover {
-                        p1,
-                        p2,
-                        r,
-                        r_nodes,
-                        r_depth,
-                    });
-                } else {
-                    let p = tournament_select_index(
-                        &fits,
-                        config.tournament_size,
-                        config.minimization,
-                        &mut rng,
-                    );
-                    let ms = sample_uniform(config.ms_lower, config.ms_upper, &mut rng);
-                    read_count[p] += 1;
-                    match config.mutator {
-                        GsgpMutator::StandardTwoTrees | GsgpMutator::ProductTwoTrees => {
-                            let r1 = create_grow_random_tree_with_options(
-                                config.init_depth,
-                                &spec,
-                                true,
-                                grow_opts,
-                                &mut rng,
-                            );
-                            let r2 = create_grow_random_tree_with_options(
-                                config.init_depth,
-                                &spec,
-                                true,
-                                grow_opts,
-                                &mut rng,
-                            );
-                            let (r1_depth, r1_nodes) = r1.depth_and_node_count();
-                            let (r2_depth, r2_nodes) = r2.depth_and_node_count();
-                            plans.push(PlanF32::MutTwo {
-                                p,
-                                r1,
-                                r1_nodes,
-                                r1_depth,
-                                r2,
-                                r2_nodes,
-                                r2_depth,
-                                ms,
-                                product: matches!(config.mutator, GsgpMutator::ProductTwoTrees),
-                            });
-                        }
-                        GsgpMutator::StandardOneTree | GsgpMutator::ProductOneTree => {
-                            let r1 = create_grow_random_tree_with_options(
-                                config.init_depth,
-                                &spec,
-                                true,
-                                grow_opts,
-                                &mut rng,
-                            );
-                            let (r1_depth, r1_nodes) = r1.depth_and_node_count();
-                            plans.push(PlanF32::MutOne {
-                                p,
-                                r1,
-                                r1_nodes,
-                                r1_depth,
-                                ms,
-                                product: matches!(config.mutator, GsgpMutator::ProductOneTree),
-                            });
-                        }
+        type G0Res = (Arc<Vec<f32>>, Option<Arc<Vec<f32>>>, f64, usize, usize);
+        let evaluated_g0: Vec<G0Res> = self.scratch_pool.try_map_with_max_len(
+            unique_refs,
+            ctx.pool,
+            max_len,
+            EvalScratchF32::new,
+            |sc, expr| {
+                let mut tr = Vec::with_capacity(n_train);
+                let fit = eval_expr_into_and_score_f32(
+                    expr,
+                    x_train_f32,
+                    ctx.y_train,
+                    &ctx.train_metric,
+                    false,
+                    sc,
+                    &mut tr,
+                )?;
+                let te = match eval_xt_f32 {
+                    Some(xt) => {
+                        let mut v = Vec::with_capacity(xt.n_rows());
+                        eval_expr_into_f32(expr, xt, false, sc, &mut v)?;
+                        Some(Arc::new(v))
                     }
-                }
-            }
+                    None => None,
+                };
+                let (depth, nodes) = expr.depth_and_node_count();
+                Ok((Arc::new(tr), te, fit, nodes, depth))
+            },
+        )?;
 
-            // Reclaim dead parents (read_count == 0) before Phase 2 buffer allocation.
-            for (idx, &rc) in read_count.iter().enumerate() {
-                if rc == 0 {
-                    let dead = std::mem::replace(
-                        &mut population[idx],
-                        GsgpIndF32 {
-                            structure: None,
-                            train_sem: Arc::new(Vec::new()),
-                            test_sem: None,
-                            nodes: 0,
-                            depth: 0,
-                            fitness: 0.0,
-                            test_fitness: None,
-                        },
-                    );
-                    dead.reclaim_buffers(&mut buf_pool);
-                }
-            }
+        let mut population = Vec::with_capacity(base_trees.len());
+        let mut fits = Vec::with_capacity(base_trees.len());
+        for (expr, uid) in base_trees.into_iter().zip(tree_to_unique) {
+            let (ref tr, ref te, fit, nodes, depth) = evaluated_g0[uid];
+            population.push(GsgpIndF32 {
+                structure: reconstruct.then(|| Arc::new(GsgpNode::Base(expr))),
+                train_sem: Arc::clone(tr),
+                test_sem: te.clone(),
+                nodes,
+                depth,
+                fitness: fit,
+                test_fitness: None,
+            });
+            fits.push(fit);
+        }
+        Ok((population, fits))
+    }
 
-            // Materialize ExecPlanF32 with single-consumer in-place handoff.
-            let exec_plans: Vec<ExecPlanF32> = plans
-                .into_iter()
-                .map(|plan| match plan {
-                    PlanF32::Crossover {
-                        p1,
-                        p2,
-                        r,
-                        r_nodes,
-                        r_depth,
-                    } => {
-                        let (out_tr, mode) = if p1 != p2 && read_count[p1] == 1 {
-                            let prev = std::mem::replace(
-                                &mut population[p1].train_sem,
-                                Arc::new(Vec::new()),
-                            );
-                            match Arc::try_unwrap(prev) {
-                                Ok(b) => (b, 1u8),
-                                Err(sh) => {
-                                    population[p1].train_sem = sh;
-                                    (buf_pool.take_train(), 0u8)
-                                }
-                            }
-                        } else if p1 != p2 && read_count[p2] == 1 {
-                            let prev = std::mem::replace(
-                                &mut population[p2].train_sem,
-                                Arc::new(Vec::new()),
-                            );
-                            match Arc::try_unwrap(prev) {
-                                Ok(b) => (b, 2u8),
-                                Err(sh) => {
-                                    population[p2].train_sem = sh;
-                                    (buf_pool.take_train(), 0u8)
-                                }
-                            }
-                        } else {
-                            (buf_pool.take_train(), 0u8)
-                        };
-                        let out_te = eager_test.then(|| buf_pool.take_test());
-                        ExecPlanF32::Crossover {
-                            p1,
-                            p2,
+    fn breed_generation(
+        &mut self,
+        ctx: &GsgpRunContext<'_>,
+        mut population: Vec<Self::Individual>,
+        elites: Vec<Self::Individual>,
+        plans: Vec<RawOffspringPlan>,
+    ) -> Result<(Vec<Self::Individual>, Vec<f64>, GsgpPlanCounts)> {
+        if plans.is_empty() {
+            for old in population {
+                reclaim_arc_buffers(old.train_sem, old.test_sem, &mut self.buf_pool);
+            }
+            let fits = elites.iter().map(|i| i.fitness).collect();
+            return Ok((elites, fits, GsgpPlanCounts::default()));
+        }
+
+        let n_off = plans.len();
+        let read_count = count_parent_reads(&plans, population.len());
+
+        // Reclaim dead parents (read_count == 0) before Phase 2 buffer allocation.
+        reclaim_dead_parents(&mut population, &read_count, &mut self.buf_pool, |ind| {
+            (&mut ind.train_sem, &mut ind.test_sem)
+        });
+
+        let eager_test = ctx.eager_test;
+        let exec_plans: Vec<(RawOffspringPlan, TrainTargetF32, Option<Vec<f32>>)> = plans
+            .into_iter()
+            .map(|plan| {
+                let target = match &plan {
+                    RawOffspringPlan::Crossover { p1_idx, p2_idx, .. } => {
+                        TrainTargetF32::Crossover(select_crossover_target(
+                            &mut population,
+                            &read_count,
+                            *p1_idx,
+                            *p2_idx,
+                            &mut self.buf_pool,
+                            |ind| &mut ind.train_sem,
+                        ))
+                    }
+                    RawOffspringPlan::MutationTwoTrees { parent_idx, .. }
+                    | RawOffspringPlan::MutationOneTree { parent_idx, .. } => {
+                        TrainTargetF32::Mut(select_mut_target(
+                            &mut population,
+                            &read_count,
+                            *parent_idx,
+                            &mut self.buf_pool,
+                            |ind| &mut ind.train_sem,
+                        ))
+                    }
+                };
+                let out_te = eager_test.then(|| self.buf_pool.take_test());
+                (plan, target, out_te)
+            })
+            .collect();
+
+        // Phase 2: parallel fused L1-tiled f32 offspring evaluation.
+        let clamped = ctx.config.clamp_semantics;
+        let reconstruct = ctx.config.reconstruct;
+        let max_len = (ctx.x_train.n_rows() >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
+        let parents_ref = population.as_slice();
+        let x_train_f32 = &self.x_train_f32;
+        let eval_xt_f32 = self.eager_x_test_f32.as_ref();
+        let train_y = Some((ctx.y_train, &ctx.train_metric));
+
+        let built = self.scratch_pool.try_map_with_max_len(
+            exec_plans,
+            ctx.pool,
+            max_len,
+            EvalScratchF32::new,
+            |sc, (plan, target, mut out_te)| {
+                let (structure, out_tr, test_sem, (nodes, depth), fitness) = match (plan, target) {
+                    (
+                        RawOffspringPlan::Crossover {
+                            p1_idx,
+                            p2_idx,
                             r,
                             r_nodes,
                             r_depth,
-                            out_tr,
-                            in_place_mode: mode,
-                            out_te,
-                        }
-                    }
-                    PlanF32::MutTwo {
-                        p,
-                        r1,
-                        r1_nodes,
-                        r1_depth,
-                        r2,
-                        r2_nodes,
-                        r2_depth,
-                        ms,
-                        product,
-                    } => {
-                        let (out_tr, in_place) = if read_count[p] == 1 {
-                            let prev = std::mem::replace(
-                                &mut population[p].train_sem,
-                                Arc::new(Vec::new()),
-                            );
-                            match Arc::try_unwrap(prev) {
-                                Ok(b) => (b, true),
-                                Err(sh) => {
-                                    population[p].train_sem = sh;
-                                    (buf_pool.take_train(), false)
-                                }
+                        },
+                        TrainTargetF32::Crossover(train_target),
+                    ) => {
+                        let par1 = &parents_ref[p1_idx];
+                        let par2 = &parents_ref[p2_idx];
+                        let (p1_opt, p2_opt, mut out_tr) = match train_target {
+                            CrossoverTargetPlan::OutOfPlace(buf) => (
+                                Some(par1.train_sem.as_slice()),
+                                Some(par2.train_sem.as_slice()),
+                                buf,
+                            ),
+                            CrossoverTargetPlan::InPlaceP1(buf) => {
+                                (None, Some(par2.train_sem.as_slice()), buf)
                             }
-                        } else {
-                            (buf_pool.take_train(), false)
+                            CrossoverTargetPlan::InPlaceP2(buf) => {
+                                (Some(par1.train_sem.as_slice()), None, buf)
+                            }
+                            CrossoverTargetPlan::InPlaceSelf(buf) => (None, None, buf),
                         };
-                        let out_te = eager_test.then(|| buf_pool.take_test());
-                        ExecPlanF32::MutTwo {
-                            p,
+                        let fit = dispatch_clamp_f32!(
+                            clamped,
+                            eval_gsgp_crossover_f32,
+                            p1_opt,
+                            p2_opt,
+                            &mut out_tr,
+                            &r,
+                            x_train_f32,
+                            train_y,
+                            sc,
+                        )?;
+                        let test_sem = match (
+                            eval_xt_f32,
+                            par1.test_sem.as_deref(),
+                            par2.test_sem.as_deref(),
+                            out_te.as_mut(),
+                        ) {
+                            (Some(xt), Some(t1), Some(t2), Some(buf)) => {
+                                dispatch_clamp_f32!(
+                                    clamped,
+                                    eval_gsgp_crossover_f32,
+                                    Some(t1),
+                                    Some(t2),
+                                    buf,
+                                    &r,
+                                    xt,
+                                    None,
+                                    sc,
+                                )?;
+                                out_te.map(Arc::new)
+                            }
+                            _ => None,
+                        };
+                        let size = crossover_size(
+                            par1.nodes, par1.depth, par2.nodes, par2.depth, r_nodes, r_depth,
+                        );
+                        let structure = reconstruct.then(|| {
+                            Arc::new(GsgpNode::Crossover {
+                                parent1: Arc::clone(par1.structure.as_ref().expect("dag")),
+                                parent2: Arc::clone(par2.structure.as_ref().expect("dag")),
+                                random_tree: r,
+                            })
+                        });
+                        (structure, out_tr, test_sem, size, fit)
+                    }
+                    (
+                        RawOffspringPlan::MutationTwoTrees {
+                            parent_idx,
                             r1,
                             r1_nodes,
                             r1_depth,
@@ -1332,553 +966,263 @@ where
                             r2_depth,
                             ms,
                             product,
-                            out_tr,
-                            in_place,
-                            out_te,
-                        }
-                    }
-                    PlanF32::MutOne {
-                        p,
-                        r1,
-                        r1_nodes,
-                        r1_depth,
-                        ms,
-                        product,
-                    } => {
-                        let (out_tr, in_place) = if read_count[p] == 1 {
-                            let prev = std::mem::replace(
-                                &mut population[p].train_sem,
-                                Arc::new(Vec::new()),
-                            );
-                            match Arc::try_unwrap(prev) {
-                                Ok(b) => (b, true),
-                                Err(sh) => {
-                                    population[p].train_sem = sh;
-                                    (buf_pool.take_train(), false)
-                                }
-                            }
-                        } else {
-                            (buf_pool.take_train(), false)
+                        },
+                        TrainTargetF32::Mut(train_target),
+                    ) => {
+                        let par = &parents_ref[parent_idx];
+                        let (p_opt, mut out_tr) = match train_target {
+                            MutTargetPlan::OutOfPlace(buf) => (Some(par.train_sem.as_slice()), buf),
+                            MutTargetPlan::InPlace(buf) => (None, buf),
                         };
-                        let out_te = eager_test.then(|| buf_pool.take_test());
-                        ExecPlanF32::MutOne {
-                            p,
-                            r1,
-                            r1_nodes,
-                            r1_depth,
-                            ms,
-                            product,
-                            out_tr,
-                            in_place,
-                            out_te,
-                        }
-                    }
-                })
-                .collect();
-
-            // Phase 2: parallel fused L1-tiled f32 offspring evaluation.
-            let parents_ref = population.as_slice();
-            let built = scratch_pool.try_map_with_max_len(
-                exec_plans,
-                pool_ref,
-                max_len,
-                WorkerScratchF32::new,
-                |sc, plan| match plan {
-                    ExecPlanF32::Crossover {
-                        p1,
-                        p2,
-                        r,
-                        r_nodes,
-                        r_depth,
-                        mut out_tr,
-                        in_place_mode,
-                        mut out_te,
-                    } => {
-                        let par1 = &parents_ref[p1];
-                        let par2 = &parents_ref[p2];
-                        let p1_opt = (in_place_mode != 1).then_some(par1.train_sem.as_slice());
-                        let p2_opt = (in_place_mode != 2).then_some(par2.train_sem.as_slice());
-                        let fit = if clamped {
-                            eval_gsgp_crossover_f32::<true>(
-                                p1_opt,
-                                p2_opt,
-                                &mut out_tr,
-                                &r,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?
-                        } else {
-                            eval_gsgp_crossover_f32::<false>(
-                                p1_opt,
-                                p2_opt,
-                                &mut out_tr,
-                                &r,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?
-                        };
-                        let test_sem = match (
-                            eval_xt_f32,
-                            par1.test_sem.as_deref(),
-                            par2.test_sem.as_deref(),
-                            out_te.as_mut(),
-                        ) {
-                            (Some(xt), Some(t1), Some(t2), Some(buf)) => {
-                                if clamped {
-                                    eval_gsgp_crossover_f32::<true>(
-                                        Some(t1),
-                                        Some(t2),
-                                        buf,
-                                        &r,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?;
-                                } else {
-                                    eval_gsgp_crossover_f32::<false>(
-                                        Some(t1),
-                                        Some(t2),
-                                        buf,
-                                        &r,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?;
-                                }
-                                out_te.map(Arc::new)
-                            }
-                            _ => None,
-                        };
-                        let (nodes, depth) = crossover_size(
-                            par1.nodes, par1.depth, par2.nodes, par2.depth, r_nodes, r_depth,
-                        );
-                        let structure = if reconstruct {
-                            Some(Arc::new(GsgpNode::Crossover {
-                                parent1: Arc::clone(par1.structure.as_ref().expect("dag")),
-                                parent2: Arc::clone(par2.structure.as_ref().expect("dag")),
-                                random_tree: r,
-                            }))
-                        } else {
-                            None
-                        };
-                        Ok(GsgpIndF32 {
-                            structure,
-                            train_sem: Arc::new(out_tr),
-                            test_sem,
-                            nodes,
-                            depth,
-                            fitness: fit,
-                            test_fitness: None,
-                        })
-                    }
-                    ExecPlanF32::MutTwo {
-                        p,
-                        r1,
-                        r1_nodes,
-                        r1_depth,
-                        r2,
-                        r2_nodes,
-                        r2_depth,
-                        ms,
-                        product,
-                        mut out_tr,
-                        in_place,
-                        mut out_te,
-                    } => {
-                        let par = &parents_ref[p];
-                        let p_opt = (!in_place).then_some(par.train_sem.as_slice());
                         let ms32 = ms as f32;
-                        let fit = match (clamped, product) {
-                            (true, true) => eval_gsgp_two_tree_f32::<true, true>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                &r2,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                            (true, false) => eval_gsgp_two_tree_f32::<true, false>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                &r2,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                            (false, true) => eval_gsgp_two_tree_f32::<false, true>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                &r2,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                            (false, false) => eval_gsgp_two_tree_f32::<false, false>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                &r2,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                        };
+                        let fit = dispatch_clamp_prod_f32!(
+                            clamped,
+                            product,
+                            eval_gsgp_two_tree_f32,
+                            p_opt,
+                            &mut out_tr,
+                            &r1,
+                            &r2,
+                            ms32,
+                            x_train_f32,
+                            train_y,
+                            sc,
+                        )?;
                         let test_sem = match (eval_xt_f32, par.test_sem.as_deref(), out_te.as_mut())
                         {
                             (Some(xt), Some(pt), Some(buf)) => {
-                                match (clamped, product) {
-                                    (true, true) => eval_gsgp_two_tree_f32::<true, true>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        &r2,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                    (true, false) => eval_gsgp_two_tree_f32::<true, false>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        &r2,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                    (false, true) => eval_gsgp_two_tree_f32::<false, true>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        &r2,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                    (false, false) => eval_gsgp_two_tree_f32::<false, false>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        &r2,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                };
+                                dispatch_clamp_prod_f32!(
+                                    clamped,
+                                    product,
+                                    eval_gsgp_two_tree_f32,
+                                    Some(pt),
+                                    buf,
+                                    &r1,
+                                    &r2,
+                                    ms32,
+                                    xt,
+                                    None,
+                                    sc,
+                                )?;
                                 out_te.map(Arc::new)
                             }
                             _ => None,
                         };
-                        let (nodes, depth) = two_tree_mutation_size(
+                        let size = two_tree_mutation_size(
                             par.nodes, par.depth, r1_nodes, r1_depth, r2_nodes, r2_depth, product,
                         );
-                        let structure = if reconstruct {
-                            Some(Arc::new(GsgpNode::MutationTwoTrees {
+                        let structure = reconstruct.then(|| {
+                            Arc::new(GsgpNode::MutationTwoTrees {
                                 parent: Arc::clone(par.structure.as_ref().expect("dag")),
                                 r1,
                                 r2,
                                 ms,
                                 product,
-                            }))
-                        } else {
-                            None
-                        };
-                        Ok(GsgpIndF32 {
-                            structure,
-                            train_sem: Arc::new(out_tr),
-                            test_sem,
-                            nodes,
-                            depth,
-                            fitness: fit,
-                            test_fitness: None,
-                        })
+                            })
+                        });
+                        (structure, out_tr, test_sem, size, fit)
                     }
-                    ExecPlanF32::MutOne {
-                        p,
-                        r1,
-                        r1_nodes,
-                        r1_depth,
-                        ms,
-                        product,
-                        mut out_tr,
-                        in_place,
-                        mut out_te,
-                    } => {
-                        let par = &parents_ref[p];
-                        let p_opt = (!in_place).then_some(par.train_sem.as_slice());
-                        let ms32 = ms as f32;
-                        let fit = match (clamped, product) {
-                            (true, true) => eval_gsgp_one_tree_f32::<true, true>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                            (true, false) => eval_gsgp_one_tree_f32::<true, false>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                            (false, true) => eval_gsgp_one_tree_f32::<false, true>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
-                            (false, false) => eval_gsgp_one_tree_f32::<false, false>(
-                                p_opt,
-                                &mut out_tr,
-                                &r1,
-                                ms32,
-                                &x_train_f32,
-                                Some((y_train, &train_metric)),
-                                &mut sc.eval,
-                            )?,
+                    (
+                        RawOffspringPlan::MutationOneTree {
+                            parent_idx,
+                            r1,
+                            r1_nodes,
+                            r1_depth,
+                            ms,
+                            product,
+                        },
+                        TrainTargetF32::Mut(train_target),
+                    ) => {
+                        let par = &parents_ref[parent_idx];
+                        let (p_opt, mut out_tr) = match train_target {
+                            MutTargetPlan::OutOfPlace(buf) => (Some(par.train_sem.as_slice()), buf),
+                            MutTargetPlan::InPlace(buf) => (None, buf),
                         };
+                        let ms32 = ms as f32;
+                        let fit = dispatch_clamp_prod_f32!(
+                            clamped,
+                            product,
+                            eval_gsgp_one_tree_f32,
+                            p_opt,
+                            &mut out_tr,
+                            &r1,
+                            ms32,
+                            x_train_f32,
+                            train_y,
+                            sc,
+                        )?;
                         let test_sem = match (eval_xt_f32, par.test_sem.as_deref(), out_te.as_mut())
                         {
                             (Some(xt), Some(pt), Some(buf)) => {
-                                match (clamped, product) {
-                                    (true, true) => eval_gsgp_one_tree_f32::<true, true>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                    (true, false) => eval_gsgp_one_tree_f32::<true, false>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                    (false, true) => eval_gsgp_one_tree_f32::<false, true>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                    (false, false) => eval_gsgp_one_tree_f32::<false, false>(
-                                        Some(pt),
-                                        buf,
-                                        &r1,
-                                        ms32,
-                                        xt,
-                                        None,
-                                        &mut sc.eval,
-                                    )?,
-                                };
+                                dispatch_clamp_prod_f32!(
+                                    clamped,
+                                    product,
+                                    eval_gsgp_one_tree_f32,
+                                    Some(pt),
+                                    buf,
+                                    &r1,
+                                    ms32,
+                                    xt,
+                                    None,
+                                    sc,
+                                )?;
                                 out_te.map(Arc::new)
                             }
                             _ => None,
                         };
-                        let (nodes, depth) = one_tree_mutation_size(
+                        let size = one_tree_mutation_size(
                             par.nodes, par.depth, r1_nodes, r1_depth, product,
                         );
-                        let structure = if reconstruct {
-                            Some(Arc::new(GsgpNode::MutationOneTree {
+                        let structure = reconstruct.then(|| {
+                            Arc::new(GsgpNode::MutationOneTree {
                                 parent: Arc::clone(par.structure.as_ref().expect("dag")),
                                 r1,
                                 ms,
                                 product,
-                            }))
-                        } else {
-                            None
-                        };
-                        Ok(GsgpIndF32 {
-                            structure,
-                            train_sem: Arc::new(out_tr),
-                            test_sem,
-                            nodes,
-                            depth,
-                            fitness: fit,
-                            test_fitness: None,
-                        })
+                            })
+                        });
+                        (structure, out_tr, test_sem, size, fit)
                     }
-                },
-            )?;
-
-            let mut next_pop = Vec::with_capacity(config.pop_size);
-            next_pop.extend(elites_to_keep);
-            next_pop.extend(built);
-            for old in population {
-                old.reclaim_buffers(&mut buf_pool);
-            }
-            population = next_pop;
-            fits.clear();
-            fits.extend(population.iter().map(|i| i.fitness));
-            let gen_elapsed = gen_start.elapsed().as_secs_f64();
-
-            let (next_elites, next_best) =
-                get_best_indices(&fits, effective_n_elites, config.minimization);
-            elite_indices = next_elites;
-            best_idx = next_best;
-            elite_tree = population[best_idx].to_gsgp_tree(n_features, clamped, false);
-            let should_stop = if let (Some((xv, yv)), Some(vm)) = (val_pair, val_metric.as_ref()) {
-                let preds = elite_tree.predict_with_pool(xv, &mut val_scratch, pool_ref)?;
-                let vf = vm.evaluate(yv, &preds);
-                let (is_new, stop) = es_state.record_generation(generation, vf);
-                if is_new {
-                    if needs_per_gen_test {
-                        eval_elite_test(
-                            &mut population[best_idx],
-                            &mut elite_tree,
-                            &mut test_scratch,
-                            &mut last_test_preds,
-                        )?;
-                    }
-                    best_val_elite = Some(elite_tree.clone());
-                }
-                stop
-            } else {
-                if needs_per_gen_test {
-                    eval_elite_test(
-                        &mut population[best_idx],
-                        &mut elite_tree,
-                        &mut test_scratch,
-                        &mut last_test_preds,
-                    )?;
-                }
-                es_state.record_generation(generation, fits[best_idx]).1
-            };
-
-            let pop_nodes = population
-                .iter()
-                .fold(0usize, |a, i| a.saturating_add(i.nodes));
-            let rep_elite = best_val_elite.as_ref().unwrap_or(&elite_tree);
-            if log_path.is_some() || config.verbose {
-                let rep_cfg = ReportConfig {
-                    log_path,
-                    log_level: config.log_level,
-                    verbose: config.verbose,
-                    seed: config.seed,
-                    run_info: &run_info,
+                    _ => unreachable!("TrainTargetF32 variant matches RawOffspringPlan variant"),
                 };
-                report_generation(
-                    &rep_cfg,
-                    log_writer.as_mut(),
-                    GenerationReport {
-                        generation,
-                        timing: gen_elapsed,
-                        elite_fit: rep_elite.fitness.unwrap_or(f64::NAN),
-                        elite_test_fit: rep_elite.test_fitness,
-                        elite_nodes: rep_elite.nodes,
-                        pop_nodes,
-                    },
-                    &fits,
-                    |_| {
-                        let vecs: Vec<Vec<f64>> = population
-                            .iter()
-                            .map(|i| i.train_sem.iter().map(|&v| v as f64).collect())
-                            .collect();
-                        let slices: Vec<&[f64]> = vecs.iter().map(Vec::as_slice).collect();
-                        gsgp_pop_div_from_vectors_clamped_with_pool(
-                            &slices, CLAMP_MIN, CLAMP_MAX, pool_ref,
-                        )
-                    },
-                    || population.iter().map(|i| i.nodes).collect(),
-                )?;
-            }
-            let stats_g = collect_stats.then(|| {
-                let s = GenerationStats {
-                    generation,
-                    nominal_slots: n_off,
-                    generated_candidates: n_off,
-                    evaluations: n_off,
-                    sample_cases: n_off.saturating_mul(n_train),
-                    cache_hits: 0,
-                    duplicate_candidates: 0,
-                    copies: n_elites_kept,
-                    retries: 0,
-                    fallbacks: 0,
-                    unique_graph_nodes: if reconstruct {
-                        rep_elite.dag_node_count()
-                    } else {
-                        0
-                    },
-                    expanded_nodes: rep_elite.nodes,
-                    pop_nodes,
-                    cache_entries: 0,
-                    cache_bytes: 0,
-                    cache_saturated: false,
-                    elapsed_secs: gen_elapsed,
-                };
-                run_stats.generations.push(s.clone());
-                s
-            });
-            flow = observer(
-                GsgpGenerationSnapshot {
-                    generation,
-                    elite: rep_elite,
-                    elite_test_fitness: rep_elite.test_fitness,
-                    elite_test_predictions: (collect_test_preds && !last_test_preds.is_empty())
-                        .then_some(last_test_preds.as_slice()),
-                    pop_nodes,
-                    pop_size: population.len(),
-                    elapsed_secs: gen_elapsed,
-                },
-                stats_g.as_ref().unwrap_or(&empty_stats),
-            );
-            if should_stop || flow.is_break() {
-                break;
+                Ok(GsgpIndF32 {
+                    structure,
+                    train_sem: Arc::new(out_tr),
+                    test_sem,
+                    nodes,
+                    depth,
+                    fitness,
+                    test_fitness: None,
+                })
+            },
+        )?;
+
+        let mut next_pop = Vec::with_capacity(ctx.config.pop_size);
+        next_pop.extend(elites);
+        next_pop.extend(built);
+        for old in population {
+            reclaim_arc_buffers(old.train_sem, old.test_sem, &mut self.buf_pool);
+        }
+        let next_fits = next_pop.iter().map(|i| i.fitness).collect();
+        Ok((
+            next_pop,
+            next_fits,
+            GsgpPlanCounts {
+                evaluations: n_off,
+                cache_hits: 0,
+                duplicate_candidates: 0,
+            },
+        ))
+    }
+
+    fn eval_validation_candidate(
+        &mut self,
+        ctx: &GsgpRunContext<'_>,
+        population: &[Self::Individual],
+        best_idx: usize,
+    ) -> Result<(f64, GsgpTree)> {
+        let (xv, yv) = ctx.val_pair.expect("validation pair present");
+        let vm = ctx.val_metric.as_ref().expect("validation metric present");
+        let cand = population[best_idx].to_gsgp_tree(
+            ctx.x_train.n_cols(),
+            ctx.config.clamp_semantics,
+            false,
+        );
+        let preds = cand.predict_with_pool(xv, &mut self.val_scratch, ctx.pool)?;
+        let vf = vm.evaluate(yv, &preds);
+        Ok((vf, cand))
+    }
+
+    fn snapshot_elite(
+        &self,
+        ctx: &GsgpRunContext<'_>,
+        population: &[Self::Individual],
+        best_idx: usize,
+    ) -> GsgpTree {
+        population[best_idx].to_gsgp_tree(ctx.x_train.n_cols(), ctx.config.clamp_semantics, false)
+    }
+
+    fn eval_per_gen_elite_test(
+        &mut self,
+        ctx: &GsgpRunContext<'_>,
+        ind: &mut Self::Individual,
+        elite_tree: &mut GsgpTree,
+    ) -> Result<()> {
+        if let (Some((xt, yt)), Some(tm)) = (ctx.test_pair, ctx.test_metric.as_ref()) {
+            if ctx.config.reconstruct {
+                let preds = elite_tree.predict_with_pool(xt, &mut self.test_scratch, ctx.pool)?;
+                let tf = tm.evaluate(yt, &preds);
+                ind.test_fitness = Some(tf);
+                elite_tree.test_fitness = Some(tf);
+                if ctx.record_test {
+                    self.last_test_preds = preds;
+                }
+            } else if let Some(ref te) = ind.test_sem {
+                let mut f64_buf: Vec<f64> = te.iter().map(|&v| f64::from(v)).collect();
+                let tf = tm.evaluate(yt, &f64_buf);
+                ind.test_fitness = Some(tf);
+                elite_tree.test_fitness = Some(tf);
+                if ctx.record_test {
+                    std::mem::swap(&mut self.last_test_preds, &mut f64_buf);
+                }
             }
         }
+        Ok(())
     }
 
-    let mut final_elite = match best_val_elite {
-        Some(e) => e,
-        None => population[best_idx].to_gsgp_tree(n_features, clamped, true),
-    };
-    if !needs_per_gen_test && test_pair.is_some() {
-        if let (Some((xt, yt)), Some(tm)) = (test_pair, test_metric.as_ref()) {
-            if reconstruct {
-                let preds = final_elite.predict_with_pool(xt, &mut test_scratch, pool_ref)?;
-                final_elite.test_fitness = Some(tm.evaluate(yt, &preds));
-            } else if let Some(ref te) = final_elite.test_semantics {
-                final_elite.test_fitness = Some(tm.evaluate(yt, te));
+    fn finalize_elite(
+        &mut self,
+        ctx: &GsgpRunContext<'_>,
+        best_val_elite: Option<GsgpTree>,
+        _elite_opt: Option<GsgpTree>,
+        population: &[Self::Individual],
+        best_idx: usize,
+    ) -> Result<GsgpTree> {
+        let mut final_elite = match best_val_elite {
+            Some(e) => e,
+            None => population[best_idx].to_gsgp_tree(
+                ctx.x_train.n_cols(),
+                ctx.config.clamp_semantics,
+                true,
+            ),
+        };
+        if !ctx.needs_per_gen_test {
+            if let (Some((xt, yt)), Some(tm)) = (ctx.test_pair, ctx.test_metric.as_ref()) {
+                if ctx.config.reconstruct {
+                    let preds =
+                        final_elite.predict_with_pool(xt, &mut self.test_scratch, ctx.pool)?;
+                    final_elite.test_fitness = Some(tm.evaluate(yt, &preds));
+                } else if let Some(ref te) = final_elite.test_semantics {
+                    final_elite.test_fitness = Some(tm.evaluate(yt, te));
+                }
             }
         }
+        Ok(final_elite)
     }
 
-    if let Some(mut writer) = log_writer {
-        writer.flush()?;
+    fn elite_test_predictions<'a>(
+        &'a self,
+        ctx: &GsgpRunContext<'_>,
+        _reported_elite: &'a GsgpTree,
+    ) -> Option<&'a [f64]> {
+        (ctx.record_test && ctx.test_pair.is_some() && !self.last_test_preds.is_empty())
+            .then_some(self.last_test_preds.as_slice())
     }
-    write_settings_if_logged(
-        config.log_path.as_deref(),
-        config.log_level,
-        &run_info.run_id,
-        &settings_summary(config, effective_n_elites, test_pair.is_some()),
-    )?;
-    es_state.apply_to_run_stats(&mut run_stats);
-    Ok((final_elite, run_stats))
+
+    fn individual_nodes(ind: &Self::Individual) -> usize {
+        ind.nodes
+    }
+
+    fn semantic_diversity(&self, ctx: &GsgpRunContext<'_>, population: &[Self::Individual]) -> f64 {
+        let vecs: Vec<Vec<f64>> = population
+            .iter()
+            .map(|i| i.train_sem.iter().map(|&v| f64::from(v)).collect())
+            .collect();
+        let slices: Vec<&[f64]> = vecs.iter().map(Vec::as_slice).collect();
+        gsgp_pop_div_from_vectors_clamped_with_pool(&slices, CLAMP_MIN, CLAMP_MAX, ctx.pool)
+    }
+
+    fn cache_stats(&self, _ctx: &GsgpRunContext<'_>) -> (usize, usize, bool) {
+        (0, 0, false)
+    }
 }

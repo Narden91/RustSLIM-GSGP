@@ -25,7 +25,7 @@ const GP_BATCH_MIN_ROWS: usize = 4_096;
 /// Target batch size on sequential GP runs (keeps 32 `TiledFitnessAcc`s + ops inside L1d).
 const GP_SEQ_BATCH_SIZE: usize = 32;
 
-/// Per-generation evaluation breakdown returned by [`GpPopulation::evaluate_cached`].
+/// Per-generation evaluation breakdown returned by [`GpPopulation::evaluate_cached_with_f32`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct GpEvalCounts {
     pub(super) evaluations: usize,
@@ -172,19 +172,6 @@ impl GpPopulation {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn evaluate_cached(
-        &mut self,
-        metric: &PreparedMetric<'_>,
-        x: &Matrix,
-        y: &[f64],
-        pool: Option<&rayon::ThreadPool>,
-        cache: &mut BoundedExprCache<f64>,
-        scratch_pool: &mut ScratchPool<GpEvalScratch>,
-    ) -> Result<GpEvalCounts> {
-        self.evaluate_cached_with_f32(metric, x, None, y, pool, cache, scratch_pool)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn evaluate_cached_with_f32(
         &mut self,
@@ -317,6 +304,44 @@ impl GpPopulation {
     }
 }
 
+/// Sorts `indices` in Longest-Processing-Time-First order (`node_count` desc, `idx` asc)
+/// and greedily bin-packs them into load-balanced non-empty batches.
+fn lpt_pack_batches(
+    individuals: &[GpIndividual],
+    mut indices: Vec<usize>,
+    pool: Option<&rayon::ThreadPool>,
+) -> Vec<Vec<usize>> {
+    let m = indices.len();
+    indices.sort_unstable_by(|&a, &b| {
+        individuals[b]
+            .node_count
+            .cmp(&individuals[a].node_count)
+            .then_with(|| a.cmp(&b))
+    });
+    let num_batches = match pool {
+        None => m.div_ceil(GP_SEQ_BATCH_SIZE).max(1),
+        Some(tp) => (3 * tp.current_num_threads()).min(m).max(1),
+    };
+    let mut batches: Vec<Vec<usize>> = (0..num_batches)
+        .map(|_| Vec::with_capacity(m.div_ceil(num_batches)))
+        .collect();
+    let mut batch_loads = vec![0usize; num_batches];
+    for idx in indices {
+        let mut best_b = 0usize;
+        let mut best_load = batch_loads[0];
+        for (b, &load) in batch_loads.iter().enumerate().skip(1) {
+            if load < best_load {
+                best_load = load;
+                best_b = b;
+            }
+        }
+        batches[best_b].push(idx);
+        batch_loads[best_b] = batch_loads[best_b].saturating_add(individuals[idx].node_count);
+    }
+    batches.retain(|b| !b.is_empty());
+    batches
+}
+
 /// Evaluates `indices` against `(x, y)` using LPT-balanced multi-tree X-tile batching on large `N`
 /// (with `.with_max_len(1)` work-stealing across hybrid cores) and direct evaluation on small `N`.
 #[allow(clippy::too_many_arguments)]
@@ -339,33 +364,7 @@ fn evaluate_indices_tiled(
         for &idx in &indices {
             individuals[idx].check_n_features(x)?;
         }
-        indices.sort_unstable_by(|&a, &b| {
-            individuals[b]
-                .node_count
-                .cmp(&individuals[a].node_count)
-                .then_with(|| a.cmp(&b))
-        });
-        let num_batches = match pool {
-            None => m.div_ceil(GP_SEQ_BATCH_SIZE).max(1),
-            Some(tp) => (3 * tp.current_num_threads()).min(m).max(1),
-        };
-        let mut batches: Vec<Vec<usize>> = (0..num_batches)
-            .map(|_| Vec::with_capacity(m.div_ceil(num_batches)))
-            .collect();
-        let mut batch_loads = vec![0usize; num_batches];
-        for idx in indices {
-            let mut best_b = 0usize;
-            let mut best_load = batch_loads[0];
-            for (b, &load) in batch_loads.iter().enumerate().skip(1) {
-                if load < best_load {
-                    best_load = load;
-                    best_b = b;
-                }
-            }
-            batches[best_b].push(idx);
-            batch_loads[best_b] = batch_loads[best_b].saturating_add(individuals[idx].node_count);
-        }
-        batches.retain(|b| !b.is_empty());
+        let batches = lpt_pack_batches(individuals, indices, pool);
         let batch_results = scratch_pool.try_map_with_max_len(
             batches,
             pool,
@@ -402,37 +401,7 @@ fn evaluate_indices_tiled(
         for &idx in &indices {
             individuals[idx].check_n_features(x)?;
         }
-
-        // LPT sort by node_count desc, idx asc, then greedy bin-pack into balanced batches.
-        indices.sort_unstable_by(|&a, &b| {
-            individuals[b]
-                .node_count
-                .cmp(&individuals[a].node_count)
-                .then_with(|| a.cmp(&b))
-        });
-
-        let num_batches = match pool {
-            None => m.div_ceil(GP_SEQ_BATCH_SIZE).max(1),
-            Some(tp) => (3 * tp.current_num_threads()).min(m).max(1),
-        };
-        let mut batches: Vec<Vec<usize>> = (0..num_batches)
-            .map(|_| Vec::with_capacity(m.div_ceil(num_batches)))
-            .collect();
-        let mut batch_loads = vec![0usize; num_batches];
-        for idx in indices {
-            let mut best_b = 0usize;
-            let mut best_load = batch_loads[0];
-            for (b, &load) in batch_loads.iter().enumerate().skip(1) {
-                if load < best_load {
-                    best_load = load;
-                    best_b = b;
-                }
-            }
-            batches[best_b].push(idx);
-            batch_loads[best_b] = batch_loads[best_b].saturating_add(individuals[idx].node_count);
-        }
-        batches.retain(|b| !b.is_empty());
-
+        let batches = lpt_pack_batches(individuals, indices, pool);
         let batch_results = scratch_pool.try_map_with_max_len(
             batches,
             pool,
@@ -516,6 +485,18 @@ mod tests {
     use crate::types::{FitnessKind, FunctionOp};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    fn evaluate_cached(
+        pop: &mut GpPopulation,
+        metric: &PreparedMetric<'_>,
+        x: &Matrix,
+        y: &[f64],
+        pool: Option<&rayon::ThreadPool>,
+        cache: &mut BoundedExprCache<f64>,
+        scratch_pool: &mut ScratchPool<GpEvalScratch>,
+    ) -> Result<GpEvalCounts> {
+        pop.evaluate_cached_with_f32(metric, x, None, y, pool, cache, scratch_pool)
+    }
 
     #[test]
     fn population_sequential_and_parallel_eval_match() {
@@ -635,19 +616,26 @@ mod tests {
 
         let mut cached_1t = GpPopulation::new(gen0_inds.clone());
         let mut cached_4t = GpPopulation::new(gen0_inds);
-        cached_1t
-            .evaluate_cached(&prepared_1t, &x, &y, None, &mut cache_1t, &mut scratch_1t)
-            .unwrap();
-        cached_4t
-            .evaluate_cached(
-                &prepared_4t,
-                &x,
-                &y,
-                pool4.as_deref(),
-                &mut cache_4t,
-                &mut scratch_4t,
-            )
-            .unwrap();
+        evaluate_cached(
+            &mut cached_1t,
+            &prepared_1t,
+            &x,
+            &y,
+            None,
+            &mut cache_1t,
+            &mut scratch_1t,
+        )
+        .unwrap();
+        evaluate_cached(
+            &mut cached_4t,
+            &prepared_4t,
+            &x,
+            &y,
+            pool4.as_deref(),
+            &mut cache_4t,
+            &mut scratch_4t,
+        )
+        .unwrap();
 
         // Small duplicates (`e_add`) deduplicate once; bloated trees (> GP_CACHE_MAX_NODES) skip hashing -> 5 evals.
         assert_eq!(eval_calls_1t.load(Ordering::Relaxed), 5);
@@ -667,26 +655,26 @@ mod tests {
         let mut disabled_cache = BoundedExprCache::<f64>::new(0, 0);
         let mut disabled_1t = GpPopulation::new(dup_pair.clone());
         let mut disabled_4t = GpPopulation::new(dup_pair);
-        disabled_1t
-            .evaluate_cached(
-                &prepared_1t,
-                &x,
-                &y,
-                None,
-                &mut disabled_cache,
-                &mut scratch_1t,
-            )
-            .unwrap();
-        disabled_4t
-            .evaluate_cached(
-                &prepared_4t,
-                &x,
-                &y,
-                pool4.as_deref(),
-                &mut disabled_cache,
-                &mut scratch_4t,
-            )
-            .unwrap();
+        evaluate_cached(
+            &mut disabled_1t,
+            &prepared_1t,
+            &x,
+            &y,
+            None,
+            &mut disabled_cache,
+            &mut scratch_1t,
+        )
+        .unwrap();
+        evaluate_cached(
+            &mut disabled_4t,
+            &prepared_4t,
+            &x,
+            &y,
+            pool4.as_deref(),
+            &mut disabled_cache,
+            &mut scratch_4t,
+        )
+        .unwrap();
         assert_eq!(
             eval_calls_1t.load(Ordering::Relaxed) - calls_before_disabled_1t,
             2
@@ -738,19 +726,26 @@ mod tests {
 
         let mut gen1_cached_1t = GpPopulation::new(gen1_inds.clone());
         let mut gen1_cached_4t = GpPopulation::new(gen1_inds);
-        gen1_cached_1t
-            .evaluate_cached(&prepared_1t, &x, &y, None, &mut cache_1t, &mut scratch_1t)
-            .unwrap();
-        gen1_cached_4t
-            .evaluate_cached(
-                &prepared_4t,
-                &x,
-                &y,
-                pool4.as_deref(),
-                &mut cache_4t,
-                &mut scratch_4t,
-            )
-            .unwrap();
+        evaluate_cached(
+            &mut gen1_cached_1t,
+            &prepared_1t,
+            &x,
+            &y,
+            None,
+            &mut cache_1t,
+            &mut scratch_1t,
+        )
+        .unwrap();
+        evaluate_cached(
+            &mut gen1_cached_4t,
+            &prepared_4t,
+            &x,
+            &y,
+            pool4.as_deref(),
+            &mut cache_4t,
+            &mut scratch_4t,
+        )
+        .unwrap();
 
         // Only `e_new` and the uncached `e_bloated` should have been evaluated in Gen 1.
         assert_eq!(

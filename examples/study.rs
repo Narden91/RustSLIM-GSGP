@@ -5,14 +5,14 @@ mod budgets;
 mod gp_sampling;
 #[path = "study/scalability.rs"]
 mod scalability;
-use rand::{seq::SliceRandom, Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
-use serde_json::json;
-use slim_gsgp::datasets::{load_benchmark, BenchmarkDataset};
-use slim_gsgp::{
+use flora::datasets::{load_benchmark, BenchmarkDataset};
+use flora::{
     gp, gsgp, rmse, slim_with_trajectory, Dataset, ExprNode, FunctionOp, GpConfig, GsgpConfig,
     LocationMode, LogLevel, RunTrajectory, SlimConfig, SlimIndividual, SlimVersion, StnBuilder,
 };
+use rand::{seq::SliceRandom, Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde_json::json;
 use std::time::Instant;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -51,7 +51,7 @@ fn sampling() {
     let mut fallback = 0;
     for _ in 0..10000 {
         // The donor's changed leaf identifies the actual subtree selected by Rust.
-        let (_, child) = slim_gsgp::tree::crossover_trees(&tree, &donor, &mut rng);
+        let (_, child) = flora::tree::crossover_trees(&tree, &donor, &mut rng);
         let ExprNode::Binary { left, right, .. } = &child else {
             unreachable!()
         };
@@ -72,7 +72,7 @@ fn sampling() {
         reference[index] += 1;
         // Replay the depth-three crossover acceptance rule with two valid parents.
         if !(0..64).any(|_| {
-            let (a, b) = slim_gsgp::tree::crossover_trees(&tree, &tree, &mut rng);
+            let (a, b) = flora::tree::crossover_trees(&tree, &tree, &mut rng);
             a.depth() <= 3 || b.depth() <= 3
         }) {
             fallback += 1;
@@ -305,9 +305,7 @@ fn main() -> Result<()> {
         for split in 0..if pilot { 1 } else { SPLITS } {
             let split_seed = if pilot { 7000 } else { 8000 + split as u64 };
             let [train, val, test] = partition(&data, split_seed)?;
-            let n = train.y.len() as f64;
-            let mean = train.y.iter().sum::<f64>() / n;
-            let sd = (train.y.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / (n - 1.)).sqrt();
+            let sd = flora::summarize_sample(&train.y)?.std_sample;
             let seeds: Vec<_> = (0..SEEDS).map(|i| split_seed * 100 + i as u64).collect();
             for &seed in &seeds {
                 let errors = baselines(&train, &test, seed)?;

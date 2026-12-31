@@ -1,11 +1,12 @@
 [package]
-name = "slim_gsgp"
-version = "0.6.0"
+name = "flora-gp"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
 readme = "README.md"
-documentation = "https://docs.rs/slim_gsgp"
+repository = "https://github.com/Narden91/flora-gp"
+documentation = "https://docs.rs/flora-gp"
 description = "FLORA: A fast, low-memory Rust library for genetic programming and search analysis (GP, GSGP, and SLIM-GSGP)"
 keywords = ["genetic-programming", "gsgp", "slim-gsgp", "evolutionary", "symbolic-regression"]
 categories = ["algorithms", "science", "mathematics"]
@@ -50,6 +51,10 @@ exclude = [
     "**/__pycache__/",
     "*.csv",
 ]
+
+# The package name `flora` is taken on crates.io, so the import name is set here.
+[lib]
+name = "flora"
 
 [features]
 default = ["datasets"]

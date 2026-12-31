@@ -103,7 +103,7 @@ fn expr_exact_eq(a: &ExprNode, b: &ExprNode) -> bool {
 
 /// Returns `true` when two SLIM blocks are structurally equal with identical canonical
 /// IEEE-754 bit patterns (`-0.0` normalized to `+0.0`).
-pub(crate) fn block_exact_eq(a: &SlimBlock, b: &SlimBlock) -> bool {
+fn block_exact_eq(a: &SlimBlock, b: &SlimBlock) -> bool {
     match (a, b) {
         (SlimBlock::Base(e1), SlimBlock::Base(e2)) => expr_exact_eq(e1, e2),
         (
@@ -154,7 +154,7 @@ fn arc_block_eq(a: &Arc<SlimBlock>, b: &Arc<SlimBlock>) -> bool {
 }
 
 /// Returns `true` when two ordered SLIM block chains match element-for-element.
-pub(crate) fn blocks_exact_eq(a: &[Arc<SlimBlock>], b: &[Arc<SlimBlock>]) -> bool {
+pub(super) fn blocks_exact_eq(a: &[Arc<SlimBlock>], b: &[Arc<SlimBlock>]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
@@ -432,7 +432,7 @@ fn encode_structural(version: SlimVersion, event: &TrajectoryEvent) -> (String, 
 }
 
 /// Encodes a trajectory event into `(canonical_key, display_label)` under `mode`.
-pub(crate) fn encode_location(
+pub(super) fn encode_location(
     mode: LocationMode,
     version: SlimVersion,
     event: &TrajectoryEvent,

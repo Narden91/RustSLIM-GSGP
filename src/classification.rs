@@ -20,191 +20,7 @@ use std::path::Path;
 // 1. Pure-Rust FIPS 180-4 SHA-256 & Deterministic Seed Derivation
 // ---------------------------------------------------------------------------
 
-const SHA256_INIT: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-const SHA256_K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-#[inline]
-fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    for i in 16..64 {
-        let w15 = w[i - 15];
-        let w2 = w[i - 2];
-        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(SHA256_K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
-}
-
-/// Computes the FIPS 180-4 SHA-256 digest of `data` as a 32-byte array.
-#[must_use]
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut state = SHA256_INIT;
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        sha256_compress(&mut state, &block);
-    }
-
-    let rem = chunks.remainder();
-    let mut block = [0u8; 64];
-    block[..rem.len()].copy_from_slice(rem);
-    block[rem.len()] = 0x80;
-
-    if rem.len() >= 56 {
-        sha256_compress(&mut state, &block);
-        block = [0u8; 64];
-    }
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut state, &block);
-
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-/// Computes the FIPS 180-4 SHA-256 digest of `data` as a 64-character lowercase hexadecimal string.
-#[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = sha256_bytes(data);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Derives a deterministic 31-bit seed from `canonical_json` using SHA-256.
-///
-/// Computes `h = sha256_bytes(canonical_json.as_bytes())` and extracts the most-significant
-/// 31 bits of the first four big-endian digest bytes:
-/// `u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]) >> 1)`.
-/// The returned value is always in `0..=(2^31 - 1)` (`0..=2_147_483_647`).
-#[must_use]
-pub fn derive_model_seed_31bit(canonical_json: &str) -> u64 {
-    let h = sha256_bytes(canonical_json.as_bytes());
-    u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]) >> 1)
-}
+pub use crate::hash::{derive_model_seed_31bit, sha256_bytes, sha256_hex};
 
 // ---------------------------------------------------------------------------
 // 2. Binary Classification Metrics & Diagnostics
@@ -240,7 +56,7 @@ fn validate_binary_targets(
     Ok((n_neg, n_pos))
 }
 
-fn validate_scores_match(
+fn validate_scores_layout(
     y_true: &[f64],
     scores: &[f64],
     require_both_classes: bool,
@@ -252,13 +68,19 @@ fn validate_scores_match(
             scores.len()
         )));
     }
-    let counts = validate_binary_targets("y_true", y_true, require_both_classes)?;
-    for (idx, &s) in scores.iter().enumerate() {
-        if !s.is_finite() {
-            return Err(SlimError::InvalidInput(format!(
-                "scores must contain only finite numbers, found {s} at index {idx}"
-            )));
-        }
+    validate_binary_targets("y_true", y_true, require_both_classes)
+}
+
+fn validate_scores_match(
+    y_true: &[f64],
+    scores: &[f64],
+    require_both_classes: bool,
+) -> Result<(usize, usize)> {
+    let counts = validate_scores_layout(y_true, scores, require_both_classes)?;
+    if let Some((idx, &s)) = scores.iter().enumerate().find(|(_, s)| !s.is_finite()) {
+        return Err(SlimError::InvalidInput(format!(
+            "scores must contain only finite numbers, found {s} at index {idx}"
+        )));
     }
     Ok(counts)
 }
@@ -536,16 +358,7 @@ pub fn average_precision_score(y_true: &[f64], scores: &[f64]) -> Result<f64> {
 /// or mismatched in length, `y_true` contains values outside `{0.0, 1.0}`, or `raw_scores`
 /// contains non-finite values.
 pub fn ordinary_sigmoid_rmse_scores(y_true: &[f64], raw_scores: &[f64], sigma: f64) -> Result<f64> {
-    validate_sigma(sigma)?;
-    let _ = validate_scores_match(y_true, raw_scores, false)?;
-
-    let mut sum_sq = 0.0_f64;
-    for (&y, &s) in y_true.iter().zip(raw_scores.iter()) {
-        let p = sigmoid(sigma * s);
-        let d = p - y;
-        sum_sq += d * d;
-    }
-    Ok((sum_sq / (y_true.len() as f64)).sqrt())
+    brier_score_scores(y_true, raw_scores, sigma).map(f64::sqrt)
 }
 
 /// Computes class-balanced sigmoid RMSE `sqrt(0.5 * (MSE_1 + MSE_0))` at scale `sigma`.
@@ -790,112 +603,129 @@ pub struct ClassificationDiagnostics {
     pub sigmoid_saturation_share: f64,
 }
 
-fn build_binary_metrics_and_diagnostics(
+#[derive(Debug, Clone, Copy)]
+enum DecisionRule {
+    ZeroScore,
+    Prob { sigma: f64, threshold: f64 },
+}
+
+impl DecisionRule {
+    #[inline]
+    fn predicts_positive(self, score: f64) -> bool {
+        match self {
+            Self::ZeroScore => score > 0.0,
+            Self::Prob { sigma, threshold } => sigmoid(sigma * score) > threshold,
+        }
+    }
+
+    fn check_into(self, failures: &mut Vec<String>) -> bool {
+        match self {
+            Self::ZeroScore => true,
+            Self::Prob { sigma, threshold } => {
+                let prev = failures.len();
+                if let Err(err) = validate_sigma(sigma) {
+                    failures.push(err.to_string());
+                }
+                if let Err(err) = validate_threshold(threshold) {
+                    failures.push(err.to_string());
+                }
+                failures.len() == prev
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DecisionRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::ZeroScore => f.write_str("(score > 0.0)"),
+            Self::Prob { sigma, threshold } => {
+                write!(f, "(sigmoid({sigma} * score) > {threshold})")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NonFinitePolicy {
+    Reject,
+    YieldNan,
+}
+
+fn evaluate_binary_classification_inner(
     y_true: &[f64],
     raw_scores: &[f64],
     sigma: f64,
-    confusion: ConfusionMatrix,
-    saturated: usize,
+    rule: DecisionRule,
+    policy: NonFinitePolicy,
 ) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    let sensitivity = confusion.sensitivity();
-    let specificity = confusion.specificity();
-    let precision = confusion.precision();
-    let accuracy = confusion.accuracy();
-    let balanced_accuracy = confusion.balanced_accuracy();
-    let f1 = confusion.f1();
-    let macro_f1 = confusion.macro_f1();
-    let mcc = confusion.mcc();
+    validate_sigma(sigma)?;
+    if let DecisionRule::Prob { threshold, .. } = rule {
+        validate_threshold(threshold)?;
+    }
+    let all_finite = match policy {
+        NonFinitePolicy::Reject => {
+            let _ = validate_scores_match(y_true, raw_scores, true)?;
+            true
+        }
+        NonFinitePolicy::YieldNan => {
+            let _ = validate_scores_layout(y_true, raw_scores, true)?;
+            raw_scores.iter().all(|s| s.is_finite())
+        }
+    };
 
-    let roc_auc = roc_auc_score(y_true, raw_scores)?;
-    let average_precision = average_precision_score(y_true, raw_scores)?;
-    let ordinary_rmse = ordinary_sigmoid_rmse_scores(y_true, raw_scores, sigma)?;
-    let balanced_rmse = balanced_sigmoid_rmse_scores(y_true, raw_scores, sigma)?;
-    let log_loss = log_loss_scores(y_true, raw_scores, sigma)?;
-    let brier_score = brier_score_scores(y_true, raw_scores, sigma)?;
+    let (mut tp, mut tn, mut fp, mut fn_, mut saturated) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
+        match (y == 1.0, rule.predicts_positive(score)) {
+            (true, true) => tp += 1,
+            (false, false) => tn += 1,
+            (false, true) => fp += 1,
+            (true, false) => fn_ += 1,
+        }
+        if all_finite && (sigma * score).abs() > 10.0 {
+            saturated += 1;
+        }
+    }
+
+    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
+    let [roc_auc, average_precision, ordinary_rmse, balanced_rmse, log_loss, brier_score, sigmoid_saturation_share] =
+        if all_finite {
+            [
+                roc_auc_score(y_true, raw_scores)?,
+                average_precision_score(y_true, raw_scores)?,
+                ordinary_sigmoid_rmse_scores(y_true, raw_scores, sigma)?,
+                balanced_sigmoid_rmse_scores(y_true, raw_scores, sigma)?,
+                log_loss_scores(y_true, raw_scores, sigma)?,
+                brier_score_scores(y_true, raw_scores, sigma)?,
+                (saturated as f64) / (raw_scores.len() as f64),
+            ]
+        } else {
+            [f64::NAN; 7]
+        };
 
     let metrics = BinaryMetrics {
-        balanced_accuracy,
-        accuracy,
+        balanced_accuracy: confusion.balanced_accuracy(),
+        accuracy: confusion.accuracy(),
         roc_auc,
         average_precision,
-        f1,
-        macro_f1,
-        mcc,
-        sensitivity,
-        specificity,
-        precision,
+        f1: confusion.f1(),
+        macro_f1: confusion.macro_f1(),
+        mcc: confusion.mcc(),
+        sensitivity: confusion.sensitivity(),
+        specificity: confusion.specificity(),
+        precision: confusion.precision(),
         confusion,
         ordinary_rmse,
         balanced_rmse,
         log_loss,
         brier_score,
     };
-
     let diagnostics = ClassificationDiagnostics {
         single_class: predicts_one_class(&confusion),
-        sigmoid_saturation_share: (saturated as f64) / (raw_scores.len() as f64),
+        sigmoid_saturation_share,
     };
 
     Ok((metrics, diagnostics))
-}
-
-fn evaluate_binary_classification_finite(
-    y_true: &[f64],
-    raw_scores: &[f64],
-    sigma: f64,
-) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    let mut tp = 0usize;
-    let mut tn = 0usize;
-    let mut fp = 0usize;
-    let mut fn_ = 0usize;
-    let mut saturated = 0usize;
-
-    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
-        let pred_pos = score > 0.0;
-        let true_pos = y == 1.0;
-        match (true_pos, pred_pos) {
-            (true, true) => tp += 1,
-            (false, false) => tn += 1,
-            (false, true) => fp += 1,
-            (true, false) => fn_ += 1,
-        }
-        if (sigma * score).abs() > 10.0 {
-            saturated += 1;
-        }
-    }
-
-    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
-    build_binary_metrics_and_diagnostics(y_true, raw_scores, sigma, confusion, saturated)
-}
-
-fn evaluate_binary_classification_at_threshold_finite(
-    y_true: &[f64],
-    raw_scores: &[f64],
-    sigma: f64,
-    threshold: f64,
-) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    let mut tp = 0usize;
-    let mut tn = 0usize;
-    let mut fp = 0usize;
-    let mut fn_ = 0usize;
-    let mut saturated = 0usize;
-
-    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
-        let pred_pos = sigmoid(sigma * score) > threshold;
-        let true_pos = y == 1.0;
-        match (true_pos, pred_pos) {
-            (true, true) => tp += 1,
-            (false, false) => tn += 1,
-            (false, true) => fp += 1,
-            (true, false) => fn_ += 1,
-        }
-        if (sigma * score).abs() > 10.0 {
-            saturated += 1;
-        }
-    }
-
-    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
-    build_binary_metrics_and_diagnostics(y_true, raw_scores, sigma, confusion, saturated)
 }
 
 /// Evaluates all binary classification metrics and diagnostics using strict
@@ -912,94 +742,30 @@ pub fn evaluate_binary_classification_at_threshold(
     sigma: f64,
     threshold: f64,
 ) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    validate_sigma(sigma)?;
-    let _ = validate_scores_match(y_true, raw_scores, true)?;
-    validate_threshold(threshold)?;
-    evaluate_binary_classification_at_threshold_finite(y_true, raw_scores, sigma, threshold)
+    evaluate_binary_classification_inner(
+        y_true,
+        raw_scores,
+        sigma,
+        DecisionRule::Prob { sigma, threshold },
+        NonFinitePolicy::Reject,
+    )
 }
 
-/// Evaluates binary classification metrics and diagnostics using strict
-/// `sigmoid(sigma * score) > threshold` classification, tolerating non-finite `raw_scores`
-/// so callers can persist artifacts and route the run through
-/// [`validate_run_metrics_at_threshold`] / [`validate_full_run_metrics_at_threshold`] as
-/// `INVALID_METRICS`.
-///
-/// When all elements of `raw_scores` are finite, returns the exact same result as
-/// [`evaluate_binary_classification_at_threshold`]. When any element of `raw_scores` is
-/// `NaN` or `±Inf`, computes thresholded confusion-matrix metrics under
-/// `sigmoid(sigma * score) > threshold` and sets non-finite-sensitive fields (`roc_auc`,
-/// `average_precision`, `ordinary_rmse`, `balanced_rmse`, `log_loss`, `brier_score`, and
-/// `sigmoid_saturation_share`) to `f64::NAN`.
-///
-/// # Errors
-///
-/// Returns [`SlimError::InvalidInput`] if `sigma` is non-finite or `<= 0.0`, `threshold` is
-/// non-finite or outside `[0.0, 1.0]`, `y_true` and `raw_scores` differ in length, or
-/// `y_true` is not a non-empty two-class `{0.0, 1.0}` slice.
-pub fn evaluate_binary_classification_at_threshold_allow_nonfinite(
+/// Like [`evaluate_binary_classification_at_threshold`], but tolerates non-finite `raw_scores`
+/// by computing thresholded confusion metrics and filling score-sensitive metrics with `NaN`.
+pub(crate) fn evaluate_binary_classification_at_threshold_allow_nonfinite(
     y_true: &[f64],
     raw_scores: &[f64],
     sigma: f64,
     threshold: f64,
 ) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    validate_sigma(sigma)?;
-    validate_threshold(threshold)?;
-    if y_true.len() != raw_scores.len() {
-        return Err(SlimError::InvalidInput(format!(
-            "length mismatch: y_true has {} elements, scores has {} elements",
-            y_true.len(),
-            raw_scores.len()
-        )));
-    }
-    let _ = validate_binary_targets("y_true", y_true, true)?;
-
-    if raw_scores.iter().all(|s| s.is_finite()) {
-        return evaluate_binary_classification_at_threshold_finite(
-            y_true, raw_scores, sigma, threshold,
-        );
-    }
-
-    let mut tp = 0usize;
-    let mut tn = 0usize;
-    let mut fp = 0usize;
-    let mut fn_ = 0usize;
-
-    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
-        let pred_pos = sigmoid(sigma * score) > threshold;
-        let true_pos = y == 1.0;
-        match (true_pos, pred_pos) {
-            (true, true) => tp += 1,
-            (false, false) => tn += 1,
-            (false, true) => fp += 1,
-            (true, false) => fn_ += 1,
-        }
-    }
-
-    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
-    let metrics = BinaryMetrics {
-        balanced_accuracy: confusion.balanced_accuracy(),
-        accuracy: confusion.accuracy(),
-        roc_auc: f64::NAN,
-        average_precision: f64::NAN,
-        f1: confusion.f1(),
-        macro_f1: confusion.macro_f1(),
-        mcc: confusion.mcc(),
-        sensitivity: confusion.sensitivity(),
-        specificity: confusion.specificity(),
-        precision: confusion.precision(),
-        confusion,
-        ordinary_rmse: f64::NAN,
-        balanced_rmse: f64::NAN,
-        log_loss: f64::NAN,
-        brier_score: f64::NAN,
-    };
-
-    let diagnostics = ClassificationDiagnostics {
-        single_class: predicts_one_class(&confusion),
-        sigmoid_saturation_share: f64::NAN,
-    };
-
-    Ok((metrics, diagnostics))
+    evaluate_binary_classification_inner(
+        y_true,
+        raw_scores,
+        sigma,
+        DecisionRule::Prob { sigma, threshold },
+        NonFinitePolicy::YieldNan,
+    )
 }
 
 /// Evaluates all binary classification metrics and diagnostics from raw scores at scale `sigma`.
@@ -1013,9 +779,13 @@ pub fn evaluate_binary_classification(
     raw_scores: &[f64],
     sigma: f64,
 ) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    validate_sigma(sigma)?;
-    let _ = validate_scores_match(y_true, raw_scores, true)?;
-    evaluate_binary_classification_finite(y_true, raw_scores, sigma)
+    evaluate_binary_classification_inner(
+        y_true,
+        raw_scores,
+        sigma,
+        DecisionRule::ZeroScore,
+        NonFinitePolicy::Reject,
+    )
 }
 
 /// Evaluates binary classification metrics and diagnostics, tolerating non-finite `raw_scores`
@@ -1037,70 +807,13 @@ pub fn evaluate_binary_classification_allow_nonfinite(
     raw_scores: &[f64],
     sigma: f64,
 ) -> Result<(BinaryMetrics, ClassificationDiagnostics)> {
-    validate_sigma(sigma)?;
-    if y_true.len() != raw_scores.len() {
-        return Err(SlimError::InvalidInput(format!(
-            "length mismatch: y_true has {} elements, scores has {} elements",
-            y_true.len(),
-            raw_scores.len()
-        )));
-    }
-    let _ = validate_binary_targets("y_true", y_true, true)?;
-
-    if raw_scores.iter().all(|s| s.is_finite()) {
-        return evaluate_binary_classification_finite(y_true, raw_scores, sigma);
-    }
-
-    let mut tp = 0usize;
-    let mut tn = 0usize;
-    let mut fp = 0usize;
-    let mut fn_ = 0usize;
-
-    for (&y, &score) in y_true.iter().zip(raw_scores.iter()) {
-        let pred_pos = score > 0.0;
-        let true_pos = y == 1.0;
-        match (true_pos, pred_pos) {
-            (true, true) => tp += 1,
-            (false, false) => tn += 1,
-            (false, true) => fp += 1,
-            (true, false) => fn_ += 1,
-        }
-    }
-
-    let confusion = ConfusionMatrix { tp, tn, fp, fn_ };
-    let sensitivity = confusion.sensitivity();
-    let specificity = confusion.specificity();
-    let precision = confusion.precision();
-    let accuracy = confusion.accuracy();
-    let balanced_accuracy = confusion.balanced_accuracy();
-    let f1 = confusion.f1();
-    let macro_f1 = confusion.macro_f1();
-    let mcc = confusion.mcc();
-
-    let metrics = BinaryMetrics {
-        balanced_accuracy,
-        accuracy,
-        roc_auc: f64::NAN,
-        average_precision: f64::NAN,
-        f1,
-        macro_f1,
-        mcc,
-        sensitivity,
-        specificity,
-        precision,
-        confusion,
-        ordinary_rmse: f64::NAN,
-        balanced_rmse: f64::NAN,
-        log_loss: f64::NAN,
-        brier_score: f64::NAN,
-    };
-
-    let diagnostics = ClassificationDiagnostics {
-        single_class: predicts_one_class(&confusion),
-        sigmoid_saturation_share: f64::NAN,
-    };
-
-    Ok((metrics, diagnostics))
+    evaluate_binary_classification_inner(
+        y_true,
+        raw_scores,
+        sigma,
+        DecisionRule::ZeroScore,
+        NonFinitePolicy::YieldNan,
+    )
 }
 
 /// Scalar regression evaluation metrics computed over continuous predictions and targets.
@@ -1209,57 +922,127 @@ pub struct RunValidationReport {
     pub failures: Vec<String>,
 }
 
-fn check_metrics_finite(prefix: &str, m: &BinaryMetrics, failures: &mut Vec<String>) {
-    let metric_fields = [
-        ("balanced_accuracy", m.balanced_accuracy),
-        ("accuracy", m.accuracy),
-        ("roc_auc", m.roc_auc),
-        ("average_precision", m.average_precision),
-        ("f1", m.f1),
-        ("macro_f1", m.macro_f1),
-        ("mcc", m.mcc),
-        ("sensitivity", m.sensitivity),
-        ("specificity", m.specificity),
-        ("precision", m.precision),
-        ("ordinary_rmse", m.ordinary_rmse),
-        ("balanced_rmse", m.balanced_rmse),
-        ("log_loss", m.log_loss),
-        ("brier_score", m.brier_score),
-    ];
-    for (field, val) in metric_fields {
+impl RunValidationReport {
+    fn from_failures(failures: Vec<String>) -> Self {
+        Self {
+            valid: failures.is_empty(),
+            failures,
+        }
+    }
+}
+
+fn count_mismatches<T>(iter: impl Iterator<Item = T>) -> Option<(usize, T)> {
+    let mut count = 0usize;
+    let mut first = None;
+    for item in iter {
+        count += 1;
+        first.get_or_insert(item);
+    }
+    first.map(|f| (count, f))
+}
+
+fn check_named_finite(prefix: &str, fields: &[(&str, f64)], failures: &mut Vec<String>) {
+    for &(field, val) in fields {
         if !val.is_finite() {
             failures.push(format!("{prefix} '{field}' is non-finite ({val})"));
         }
     }
 }
 
+fn check_binary_metrics_finite(prefix: &str, m: &BinaryMetrics, failures: &mut Vec<String>) {
+    check_named_finite(
+        prefix,
+        &[
+            ("balanced_accuracy", m.balanced_accuracy),
+            ("accuracy", m.accuracy),
+            ("roc_auc", m.roc_auc),
+            ("average_precision", m.average_precision),
+            ("f1", m.f1),
+            ("macro_f1", m.macro_f1),
+            ("mcc", m.mcc),
+            ("sensitivity", m.sensitivity),
+            ("specificity", m.specificity),
+            ("precision", m.precision),
+            ("ordinary_rmse", m.ordinary_rmse),
+            ("balanced_rmse", m.balanced_rmse),
+            ("log_loss", m.log_loss),
+            ("brier_score", m.brier_score),
+        ],
+        failures,
+    );
+}
+
+fn check_regression_metrics_finite(
+    prefix: &str,
+    m: &RegressionMetrics,
+    failures: &mut Vec<String>,
+) {
+    check_named_finite(
+        prefix,
+        &[
+            ("rmse", m.rmse),
+            ("mse", m.mse),
+            ("mae", m.mae),
+            ("mae_int", m.mae_int),
+            ("r2", m.r2),
+        ],
+        failures,
+    );
+}
+
 fn check_scores_finite(name: &str, scores: &[f64], failures: &mut Vec<String>) {
-    let mut non_finite_scores = 0usize;
-    let mut first_non_finite_idx = None;
-    for (idx, &s) in scores.iter().enumerate() {
-        if !s.is_finite() {
-            non_finite_scores += 1;
-            if first_non_finite_idx.is_none() {
-                first_non_finite_idx = Some(idx);
-            }
-        }
-    }
-    if let Some(first_idx) = first_non_finite_idx {
+    if let Some((count, first_idx)) = count_mismatches(
+        scores
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &s)| (!s.is_finite()).then_some(idx)),
+    ) {
         failures.push(format!(
-            "{name} contains {non_finite_scores} non-finite value(s) (first at index {first_idx})"
+            "{name} contains {count} non-finite value(s) (first at index {first_idx})"
         ));
     }
 }
 
-fn validate_run_metrics_inner(
+fn check_generation_bounds(
+    last_generation: Option<usize>,
+    expected_generations: Option<usize>,
+    early_stopped: bool,
+    failures: &mut Vec<String>,
+) {
+    if let Some(exp) = expected_generations {
+        if early_stopped {
+            if !last_generation.is_some_and(|lg| lg <= exp) {
+                failures.push(format!(
+                    "last_generation ({last_generation:?}) must be <= expected_generations ({exp}) for early-stopped run"
+                ));
+            }
+        } else if last_generation != Some(exp) {
+            failures.push(format!(
+                "last_generation ({last_generation:?}) does not equal expected_generations ({exp})"
+            ));
+        }
+    }
+}
+
+fn check_per_gen_finite(per_gen_finite: Option<bool>, failures: &mut Vec<String>) {
+    if per_gen_finite == Some(false) {
+        failures.push("per_gen log contains non-finite values".into());
+    }
+}
+
+fn validate_binary_run_inner(
     input: &RunValidationInput<'_>,
-    threshold_rule: Option<(f64, f64)>,
+    train_metrics: Option<&BinaryMetrics>,
+    train_scores: Option<&[f64]>,
+    per_gen_finite: Option<bool>,
+    per_gen_row_count: Option<usize>,
+    rule: DecisionRule,
 ) -> RunValidationReport {
     let mut failures = Vec::new();
     let m = input.metrics;
 
     // 1. All metrics and raw scores are finite.
-    check_metrics_finite("metric", m, &mut failures);
+    check_binary_metrics_finite("metric", m, &mut failures);
     check_scores_finite("raw_scores", input.raw_scores, &mut failures);
 
     // 2. confusion.total() == n_test and raw_scores.len() == n_test.
@@ -1283,61 +1066,31 @@ fn validate_run_metrics_inner(
     }
 
     // 4. saved_predictions matches either `score > 0.0` or `sigmoid(sigma * score) > threshold`.
-    let valid_threshold_rule = match threshold_rule {
-        Some((sigma, threshold)) => {
-            let mut ok = true;
-            if let Err(err) = validate_sigma(sigma) {
-                failures.push(err.to_string());
-                ok = false;
-            }
-            if let Err(err) = validate_threshold(threshold) {
-                failures.push(err.to_string());
-                ok = false;
-            }
-            ok
-        }
-        None => true,
-    };
+    let valid_rule = rule.check_into(&mut failures);
     if input.saved_predictions.len() != input.raw_scores.len() {
         failures.push(format!(
             "saved_predictions length ({}) does not match raw_scores length ({})",
             input.saved_predictions.len(),
             input.raw_scores.len()
         ));
-    } else if valid_threshold_rule {
-        let mut mismatch_count = 0usize;
-        let mut first_mismatch = None;
-        let mut saved_pos_count = 0usize;
-        for (idx, (&score, &pred)) in input
-            .raw_scores
-            .iter()
-            .zip(input.saved_predictions.iter())
-            .enumerate()
-        {
-            if pred == 1 {
-                saved_pos_count += 1;
-            }
-            let expected = match threshold_rule {
-                Some((sigma, threshold)) => u8::from(sigmoid(sigma * score) > threshold),
-                None => u8::from(score > 0.0),
-            };
-            if pred != expected {
-                mismatch_count += 1;
-                if first_mismatch.is_none() {
-                    first_mismatch = Some((idx, score, pred, expected));
-                }
-            }
-        }
-        if let Some((idx, score, pred, expected)) = first_mismatch {
-            match threshold_rule {
-                Some((sigma, threshold)) => failures.push(format!(
-                    "saved_predictions differs from (sigmoid({sigma} * score) > {threshold}) at {mismatch_count} index(es) (first at index {idx}: score={score}, saved={pred}, expected={expected})"
-                )),
-                None => failures.push(format!(
-                    "saved_predictions differs from (score > 0.0) at {mismatch_count} index(es) (first at index {idx}: score={score}, saved={pred}, expected={expected})"
-                )),
-            }
+    } else if valid_rule {
+        let mismatch = count_mismatches(
+            input
+                .raw_scores
+                .iter()
+                .zip(input.saved_predictions.iter())
+                .enumerate()
+                .filter_map(|(idx, (&score, &pred))| {
+                    let expected = u8::from(rule.predicts_positive(score));
+                    (pred != expected).then_some((idx, score, pred, expected))
+                }),
+        );
+        if let Some((mismatch_count, (idx, score, pred, expected))) = mismatch {
+            failures.push(format!(
+                "saved_predictions differs from {rule} at {mismatch_count} index(es) (first at index {idx}: score={score}, saved={pred}, expected={expected})"
+            ));
         } else if total == input.n_test && input.raw_scores.len() == input.n_test {
+            let saved_pos_count = input.saved_predictions.iter().filter(|&&p| p == 1).count();
             let conf_pos = m.confusion.tp.saturating_add(m.confusion.fp);
             if conf_pos != saved_pos_count {
                 failures.push(format!(
@@ -1358,28 +1111,39 @@ fn validate_run_metrics_inner(
         }
     }
 
-    // 6. If expected_generations is Some(exp), check last_generation against exp (or <= exp on early stop).
-    if let Some(exp) = input.expected_generations {
-        if input.early_stopped {
-            match input.last_generation {
-                Some(last) if last <= exp => {}
-                _ => failures.push(format!(
-                    "last_generation ({:?}) must be <= expected_generations ({exp}) for early-stopped run",
-                    input.last_generation
-                )),
+    // 6. Generation bounds, optional training metrics/scores, and per-generation log checks.
+    check_generation_bounds(
+        input.last_generation,
+        input.expected_generations,
+        input.early_stopped,
+        &mut failures,
+    );
+    if let Some(tm) = train_metrics {
+        check_binary_metrics_finite("train_metrics", tm, &mut failures);
+    }
+    if let Some(ts) = train_scores {
+        check_scores_finite("train_scores", ts, &mut failures);
+    }
+    check_per_gen_finite(per_gen_finite, &mut failures);
+    if let (Some(row_count), Some(exp)) = (per_gen_row_count, input.expected_generations) {
+        let expected_rows = if input.early_stopped {
+            input
+                .last_generation
+                .filter(|&lg| lg <= exp)
+                .map(|lg| lg.saturating_add(1))
+        } else {
+            Some(exp.saturating_add(1))
+        };
+        if let Some(expected_rows) = expected_rows {
+            if row_count != expected_rows {
+                failures.push(format!(
+                    "per_gen_row_count ({row_count}) does not equal expected rows ({expected_rows})"
+                ));
             }
-        } else if input.last_generation != Some(exp) {
-            failures.push(format!(
-                "last_generation ({:?}) does not equal expected_generations ({exp})",
-                input.last_generation
-            ));
         }
     }
 
-    RunValidationReport {
-        valid: failures.is_empty(),
-        failures,
-    }
+    RunValidationReport::from_failures(failures)
 }
 
 /// Verifies all six Section 9 `INVALID_METRICS` invariants for a completed classification run.
@@ -1394,7 +1158,7 @@ fn validate_run_metrics_inner(
 ///    `early_stopped == false`, or `last_generation <= Some(exp)` when `early_stopped == true`.
 #[must_use]
 pub fn validate_run_metrics(input: &RunValidationInput<'_>) -> RunValidationReport {
-    validate_run_metrics_inner(input, None)
+    validate_binary_run_inner(input, None, None, None, None, DecisionRule::ZeroScore)
 }
 
 /// Verifies all Section 9 `INVALID_METRICS` invariants for a completed classification run
@@ -1405,52 +1169,14 @@ pub fn validate_run_metrics_at_threshold(
     sigma: f64,
     threshold: f64,
 ) -> RunValidationReport {
-    validate_run_metrics_inner(input, Some((sigma, threshold)))
-}
-
-fn validate_full_run_metrics_inner(
-    test_input: &RunValidationInput<'_>,
-    train_metrics: Option<&BinaryMetrics>,
-    train_scores: Option<&[f64]>,
-    per_gen_finite: Option<bool>,
-    per_gen_row_count: Option<usize>,
-    threshold_rule: Option<(f64, f64)>,
-) -> RunValidationReport {
-    let mut report = validate_run_metrics_inner(test_input, threshold_rule);
-
-    if let Some(tm) = train_metrics {
-        check_metrics_finite("train_metrics", tm, &mut report.failures);
-    }
-    if let Some(ts) = train_scores {
-        check_scores_finite("train_scores", ts, &mut report.failures);
-    }
-    if let Some(finite) = per_gen_finite {
-        if !finite {
-            report
-                .failures
-                .push("per_gen log contains non-finite values".into());
-        }
-    }
-    if let (Some(row_count), Some(exp)) = (per_gen_row_count, test_input.expected_generations) {
-        let expected_rows = if test_input.early_stopped {
-            test_input
-                .last_generation
-                .filter(|&lg| lg <= exp)
-                .map(|lg| lg.saturating_add(1))
-        } else {
-            Some(exp.saturating_add(1))
-        };
-        if let Some(expected_rows) = expected_rows {
-            if row_count != expected_rows {
-                report.failures.push(format!(
-                    "per_gen_row_count ({row_count}) does not equal expected rows ({expected_rows})"
-                ));
-            }
-        }
-    }
-
-    report.valid = report.failures.is_empty();
-    report
+    validate_binary_run_inner(
+        input,
+        None,
+        None,
+        None,
+        None,
+        DecisionRule::Prob { sigma, threshold },
+    )
 }
 
 /// Runs [`validate_run_metrics`] on `test_input` and additionally checks optional training
@@ -1470,13 +1196,13 @@ pub fn validate_full_run_metrics(
     per_gen_finite: Option<bool>,
     per_gen_row_count: Option<usize>,
 ) -> RunValidationReport {
-    validate_full_run_metrics_inner(
+    validate_binary_run_inner(
         test_input,
         train_metrics,
         train_scores,
         per_gen_finite,
         per_gen_row_count,
-        None,
+        DecisionRule::ZeroScore,
     )
 }
 
@@ -1493,33 +1219,14 @@ pub fn validate_full_run_metrics_at_threshold(
     sigma: f64,
     threshold: f64,
 ) -> RunValidationReport {
-    validate_full_run_metrics_inner(
+    validate_binary_run_inner(
         test_input,
         train_metrics,
         train_scores,
         per_gen_finite,
         per_gen_row_count,
-        Some((sigma, threshold)),
+        DecisionRule::Prob { sigma, threshold },
     )
-}
-
-fn check_regression_metrics_finite(
-    prefix: &str,
-    m: &RegressionMetrics,
-    failures: &mut Vec<String>,
-) {
-    let metric_fields = [
-        ("rmse", m.rmse),
-        ("mse", m.mse),
-        ("mae", m.mae),
-        ("mae_int", m.mae_int),
-        ("r2", m.r2),
-    ];
-    for (field, val) in metric_fields {
-        if !val.is_finite() {
-            failures.push(format!("{prefix} '{field}' is non-finite ({val})"));
-        }
-    }
 }
 
 /// Verifies validity invariants for a completed regression run.
@@ -1563,7 +1270,6 @@ pub fn validate_regression_run_metrics(
         ));
     }
     check_scores_finite("test_preds", test_preds, &mut failures);
-
     if let Some(tp) = train_preds {
         check_scores_finite("train_preds", tp, &mut failures);
     }
@@ -1575,45 +1281,26 @@ pub fn validate_regression_run_metrics(
                 reloaded.len(),
                 test_preds.len()
             ));
-        } else {
-            let mut mismatch_count = 0usize;
-            let mut first_mismatch = None;
-            for (idx, (&a, &b)) in test_preds.iter().zip(reloaded.iter()).enumerate() {
-                if a.to_bits() != b.to_bits() {
-                    mismatch_count += 1;
-                    if first_mismatch.is_none() {
-                        first_mismatch = Some((idx, a, b));
-                    }
-                }
-            }
-            if let Some((idx, expected, actual)) = first_mismatch {
-                failures.push(format!(
-                    "reloaded_preds differs bit-for-bit from test_preds at {mismatch_count} index(es) (first at index {idx}: test={expected}, reloaded={actual})"
-                ));
-            }
-        }
-    }
-
-    if let Some(exp) = expected_generations {
-        if early_stopped {
-            if !last_generation.is_some_and(|lg| lg <= exp) {
-                failures.push(format!(
-                    "last_generation ({last_generation:?}) must be <= expected_generations ({exp}) for early-stopped run"
-                ));
-            }
-        } else if last_generation != Some(exp) {
+        } else if let Some((mismatch_count, (idx, expected, actual))) = count_mismatches(
+            test_preds
+                .iter()
+                .zip(reloaded.iter())
+                .enumerate()
+                .filter_map(|(idx, (&a, &b))| (a.to_bits() != b.to_bits()).then_some((idx, a, b))),
+        ) {
             failures.push(format!(
-                "last_generation ({last_generation:?}) does not equal expected_generations ({exp})"
+                "reloaded_preds differs bit-for-bit from test_preds at {mismatch_count} index(es) (first at index {idx}: test={expected}, reloaded={actual})"
             ));
         }
     }
 
-    if let Some(finite) = per_gen_finite {
-        if !finite {
-            failures.push("per_gen log contains non-finite values".into());
-        }
-    }
-
+    check_generation_bounds(
+        last_generation,
+        expected_generations,
+        early_stopped,
+        &mut failures,
+    );
+    check_per_gen_finite(per_gen_finite, &mut failures);
     if let Some(exp_rows) = expected_per_gen_rows {
         if per_gen_row_count != Some(exp_rows) {
             failures.push(format!(
@@ -1622,10 +1309,7 @@ pub fn validate_regression_run_metrics(
         }
     }
 
-    RunValidationReport {
-        valid: failures.is_empty(),
-        failures,
-    }
+    RunValidationReport::from_failures(failures)
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,6 +1506,37 @@ impl StratifiedSplit {
     }
 }
 
+fn validate_test_fraction(test_fraction: f64) -> Result<()> {
+    if !test_fraction.is_finite() || test_fraction <= 0.0 || test_fraction >= 1.0 {
+        return Err(SlimError::InvalidInput(format!(
+            "test_fraction must be strictly between 0 and 1, got {test_fraction}"
+        )));
+    }
+    Ok(())
+}
+
+fn finalize_split(
+    dataset: &str,
+    split_seed: u64,
+    n_samples: usize,
+    mut train_indices: Vec<usize>,
+    mut test_indices: Vec<usize>,
+) -> Result<StratifiedSplit> {
+    train_indices.sort_unstable();
+    test_indices.sort_unstable();
+    let split_hash = compute_split_hash(&train_indices, &test_indices)?;
+    let split = StratifiedSplit {
+        dataset: dataset.to_owned(),
+        split_seed,
+        n_samples,
+        train_indices,
+        test_indices,
+        split_hash,
+    };
+    split.verify_split()?;
+    Ok(split)
+}
+
 /// Builds a deterministic stratified train/test split for binary `{0, 1}` targets.
 ///
 /// Shuffles class-0 and class-1 indices independently using `ChaCha8Rng::seed_from_u64(split_seed)`,
@@ -1838,11 +1553,7 @@ pub fn stratified_train_test_split(
     test_fraction: f64,
     split_seed: u64,
 ) -> Result<StratifiedSplit> {
-    if !test_fraction.is_finite() || test_fraction <= 0.0 || test_fraction >= 1.0 {
-        return Err(SlimError::InvalidInput(format!(
-            "test_fraction must be strictly between 0 and 1, got {test_fraction}"
-        )));
-    }
+    validate_test_fraction(test_fraction)?;
     let _ = validate_binary_targets("y", y, true)?;
 
     let mut class0 = Vec::new();
@@ -1877,24 +1588,12 @@ pub fn stratified_train_test_split(
     let mut test_indices = Vec::with_capacity(n_test_0 + n_test_1);
     test_indices.extend_from_slice(&class0[..n_test_0]);
     test_indices.extend_from_slice(&class1[..n_test_1]);
-    test_indices.sort_unstable();
 
     let mut train_indices = Vec::with_capacity(y.len() - test_indices.len());
     train_indices.extend_from_slice(&class0[n_test_0..]);
     train_indices.extend_from_slice(&class1[n_test_1..]);
-    train_indices.sort_unstable();
 
-    let split_hash = compute_split_hash(&train_indices, &test_indices)?;
-    let split = StratifiedSplit {
-        dataset: dataset.to_owned(),
-        split_seed,
-        n_samples: y.len(),
-        train_indices,
-        test_indices,
-        split_hash,
-    };
-    split.verify_split()?;
-    Ok(split)
+    finalize_split(dataset, split_seed, y.len(), train_indices, test_indices)
 }
 
 /// Builds a deterministic unstratified random train/test index split for general datasets.
@@ -1921,11 +1620,7 @@ pub fn random_train_test_split(
             "n_samples must be at least 2, got {n_samples}"
         )));
     }
-    if !test_fraction.is_finite() || test_fraction <= 0.0 || test_fraction >= 1.0 {
-        return Err(SlimError::InvalidInput(format!(
-            "test_fraction must be strictly between 0 and 1, got {test_fraction}"
-        )));
-    }
+    validate_test_fraction(test_fraction)?;
 
     let n_test = (((n_samples as f64) * test_fraction)
         .round()
@@ -1936,33 +1631,107 @@ pub fn random_train_test_split(
     let mut rng = ChaCha8Rng::seed_from_u64(split_seed);
     indices.shuffle(&mut rng);
 
-    let mut test_indices = indices[..n_test].to_vec();
-    test_indices.sort_unstable();
-
-    let mut train_indices = indices[n_test..].to_vec();
-    train_indices.sort_unstable();
-
-    let split_hash = compute_split_hash(&train_indices, &test_indices)?;
-    let split = StratifiedSplit {
-        dataset: dataset.to_owned(),
+    finalize_split(
+        dataset,
         split_seed,
         n_samples,
-        train_indices,
-        test_indices,
-        split_hash,
-    };
-    split.verify_split()?;
-    Ok(split)
+        indices[n_test..].to_vec(),
+        indices[..n_test].to_vec(),
+    )
 }
 
-/// Returns the scale for a fitted column: `1.0` when `sigma` is within the rounding error of
-/// the mean (`n * eps * |mean|`, the constant-feature bound of scikit-learn), else `sigma`.
-fn scale_or_one(sigma: f64, mean: f64, n: f64) -> f64 {
-    if sigma <= n * f64::EPSILON * mean.abs() {
+/// Fits population `(mean, std)` (`ddof = 0`) on a non-empty 1D slice, assigning `std = 1.0`
+/// when all values are identical or within rounding error of the mean (`n * eps * |mean|`, the
+/// constant-feature bound of scikit-learn).
+fn fit_zscore_1d(values: &[f64], label: impl FnOnce() -> String) -> Result<(f64, f64)> {
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err(SlimError::InvalidInput(format!(
+            "{} contains non-finite values",
+            label()
+        )));
+    }
+    let first = values[0];
+    if values.iter().all(|&v| v == first) {
+        return Ok((first, 1.0));
+    }
+    let n_f = values.len() as f64;
+    let raw_mean = values.iter().sum::<f64>() / n_f;
+    let mean = if raw_mean.is_finite() {
+        raw_mean
+    } else {
+        values.iter().map(|&v| v / n_f).sum::<f64>()
+    };
+    let sigma = std_dev(values);
+    if !mean.is_finite() || !sigma.is_finite() {
+        return Err(SlimError::InvalidInput(format!(
+            "failed to compute finite statistics for {}",
+            label()
+        )));
+    }
+    let std = if sigma <= n_f * f64::EPSILON * mean.abs() {
         1.0
     } else {
         sigma
+    };
+    Ok((mean, std))
+}
+
+#[derive(Clone, Copy)]
+enum ZScoreMode {
+    Column(usize),
+    TargetForward,
+    TargetInverse,
+}
+
+/// Validates `(mean, std)` and applies `(v - mean) / std` (or `mean + std * v` for
+/// [`ZScoreMode::TargetInverse`]) across finite elements into `out`.
+fn transform_zscore_1d(
+    values: &[f64],
+    mean: f64,
+    std: f64,
+    mode: ZScoreMode,
+    out: &mut Vec<f64>,
+) -> Result<()> {
+    if !mean.is_finite() || !std.is_finite() || std <= 0.0 {
+        let msg = match mode {
+            ZScoreMode::Column(c) => {
+                format!("invalid StandardScaler parameters at column {c} (mean={mean}, std={std})")
+            }
+            ZScoreMode::TargetForward | ZScoreMode::TargetInverse => {
+                format!("invalid TargetScaler parameters (mean={mean}, std={std})")
+            }
+        };
+        return Err(SlimError::InvalidInput(msg));
     }
+    let (in_label, out_label) = match mode {
+        ZScoreMode::Column(_) => ("input matrix", "standardized output"),
+        ZScoreMode::TargetForward => ("target vector", "standardized target"),
+        ZScoreMode::TargetInverse => ("standardized prediction", "inverse-transformed prediction"),
+    };
+    let fmt_loc = |i| match mode {
+        ZScoreMode::Column(c) => format!("({i}, {c})"),
+        ZScoreMode::TargetForward | ZScoreMode::TargetInverse => format!("index {i}"),
+    };
+    for (i, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(SlimError::InvalidInput(format!(
+                "{in_label} contains non-finite value {v} at {}",
+                fmt_loc(i)
+            )));
+        }
+        let mapped = match mode {
+            ZScoreMode::Column(_) | ZScoreMode::TargetForward => (v - mean) / std,
+            ZScoreMode::TargetInverse => mean + std * v,
+        };
+        if !mapped.is_finite() {
+            return Err(SlimError::InvalidInput(format!(
+                "{out_label} is non-finite ({mapped}) at {}",
+                fmt_loc(i)
+            )));
+        }
+        out.push(mapped);
+    }
+    Ok(())
 }
 
 /// Zero-leakage per-feature z-score standardizer (`(x - mean) / std`, population `ddof = 0`).
@@ -1986,37 +1755,13 @@ impl StandardScaler {
     /// Returns [`SlimError::InvalidInput`] if `x_train` contains any non-finite value.
     pub fn fit(x_train: &Matrix) -> Result<Self> {
         let n_cols = x_train.n_cols();
-        let n_rows_f = x_train.n_rows() as f64;
         let mut means = Vec::with_capacity(n_cols);
         let mut stds = Vec::with_capacity(n_cols);
 
         for c in 0..n_cols {
-            let col = x_train.col(c);
-            if !col.iter().all(|v| v.is_finite()) {
-                return Err(SlimError::InvalidInput(format!(
-                    "x_train column {c} contains non-finite values"
-                )));
-            }
-            let first = col[0];
-            if col.iter().all(|&v| v == first) {
-                means.push(first);
-                stds.push(1.0);
-                continue;
-            }
-            let raw_mean = col.iter().sum::<f64>() / n_rows_f;
-            let mean = if raw_mean.is_finite() {
-                raw_mean
-            } else {
-                col.iter().map(|&v| v / n_rows_f).sum::<f64>()
-            };
-            let sigma = std_dev(col);
-            if !mean.is_finite() || !sigma.is_finite() {
-                return Err(SlimError::InvalidInput(format!(
-                    "failed to compute finite statistics for column {c}"
-                )));
-            }
+            let (mean, sigma) = fit_zscore_1d(x_train.col(c), || format!("x_train column {c}"))?;
             means.push(mean);
-            stds.push(scale_or_one(sigma, mean, n_rows_f));
+            stds.push(sigma);
         }
 
         Ok(Self { means, stds })
@@ -2052,27 +1797,13 @@ impl StandardScaler {
         let mut data = Vec::with_capacity(total);
 
         for c in 0..n_cols {
-            let mean = self.means[c];
-            let sigma = self.stds[c];
-            if !mean.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
-                return Err(SlimError::InvalidInput(format!(
-                    "invalid StandardScaler parameters at column {c} (mean={mean}, std={sigma})"
-                )));
-            }
-            for (r, &v) in x.col(c).iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(SlimError::InvalidInput(format!(
-                        "input matrix contains non-finite value {v} at ({r}, {c})"
-                    )));
-                }
-                let scaled = (v - mean) / sigma;
-                if !scaled.is_finite() {
-                    return Err(SlimError::InvalidInput(format!(
-                        "standardized output is non-finite ({scaled}) at ({r}, {c})"
-                    )));
-                }
-                data.push(scaled);
-            }
+            transform_zscore_1d(
+                x.col(c),
+                self.means[c],
+                self.stds[c],
+                ZScoreMode::Column(c),
+                &mut data,
+            )?;
         }
 
         Matrix::from_col_major(n_rows, n_cols, data)
@@ -2105,45 +1836,8 @@ impl TargetScaler {
                 "TargetScaler::fit requires a non-empty y_train slice".into(),
             ));
         }
-        if !y_train.iter().all(|v| v.is_finite()) {
-            return Err(SlimError::InvalidInput(
-                "y_train contains non-finite values".into(),
-            ));
-        }
-        let first = y_train[0];
-        if y_train.iter().all(|&v| v == first) {
-            return Ok(Self {
-                mean: first,
-                std: 1.0,
-            });
-        }
-        let n_f = y_train.len() as f64;
-        let raw_mean = y_train.iter().sum::<f64>() / n_f;
-        let mean = if raw_mean.is_finite() {
-            raw_mean
-        } else {
-            y_train.iter().map(|&v| v / n_f).sum::<f64>()
-        };
-        let sigma = std_dev(y_train);
-        if !mean.is_finite() || !sigma.is_finite() {
-            return Err(SlimError::InvalidInput(
-                "failed to compute finite statistics for y_train".into(),
-            ));
-        }
-        Ok(Self {
-            mean,
-            std: scale_or_one(sigma, mean, n_f),
-        })
-    }
-
-    fn validate_params(&self) -> Result<()> {
-        if !self.mean.is_finite() || !self.std.is_finite() || self.std <= 0.0 {
-            return Err(SlimError::InvalidInput(format!(
-                "invalid TargetScaler parameters (mean={}, std={})",
-                self.mean, self.std
-            )));
-        }
-        Ok(())
+        let (mean, std) = fit_zscore_1d(y_train, || "y_train".into())?;
+        Ok(Self { mean, std })
     }
 
     /// Standardizes target values `y` via `(v - mean) / std`.
@@ -2153,22 +1847,8 @@ impl TargetScaler {
     /// Returns [`SlimError::InvalidInput`] if scaler parameters are invalid, if `y` has any
     /// non-finite entry, or if any standardized value overflows to non-finite.
     pub fn transform(&self, y: &[f64]) -> Result<Vec<f64>> {
-        self.validate_params()?;
         let mut out = Vec::with_capacity(y.len());
-        for (i, &v) in y.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(SlimError::InvalidInput(format!(
-                    "target vector contains non-finite value {v} at index {i}"
-                )));
-            }
-            let scaled = (v - self.mean) / self.std;
-            if !scaled.is_finite() {
-                return Err(SlimError::InvalidInput(format!(
-                    "standardized target is non-finite ({scaled}) at index {i}"
-                )));
-            }
-            out.push(scaled);
-        }
+        transform_zscore_1d(y, self.mean, self.std, ZScoreMode::TargetForward, &mut out)?;
         Ok(out)
     }
 
@@ -2179,22 +1859,8 @@ impl TargetScaler {
     /// Returns [`SlimError::InvalidInput`] if scaler parameters are invalid or any input/output
     /// value is non-finite.
     pub fn inverse_transform(&self, z: &[f64]) -> Result<Vec<f64>> {
-        self.validate_params()?;
         let mut out = Vec::with_capacity(z.len());
-        for (i, &v) in z.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(SlimError::InvalidInput(format!(
-                    "standardized prediction contains non-finite value {v} at index {i}"
-                )));
-            }
-            let orig = self.mean + self.std * v;
-            if !orig.is_finite() {
-                return Err(SlimError::InvalidInput(format!(
-                    "inverse-transformed prediction is non-finite ({orig}) at index {i}"
-                )));
-            }
-            out.push(orig);
-        }
+        transform_zscore_1d(z, self.mean, self.std, ZScoreMode::TargetInverse, &mut out)?;
         Ok(out)
     }
 

@@ -1,3 +1,5 @@
+//! FLORA: a fast, low-memory library for genetic programming and search analysis.
+//!
 //! Symbolic regression and binary classification with genetic programming (GP), geometric
 //! semantic genetic programming (GSGP), and SLIM-GSGP.
 //!
@@ -8,9 +10,9 @@
 //! Use the same feature order for prediction. This example needs no dataset files.
 //!
 //! ```rust
-//! use slim_gsgp::{slim, Matrix, SlimConfig};
+//! use flora::{slim, Matrix, SlimConfig};
 //!
-//! fn main() -> slim_gsgp::Result<()> {
+//! fn main() -> flora::Result<()> {
 //!     let x = Matrix::from_rows(&[
 //!         vec![1.0, 2.0],
 //!         vec![2.0, 1.0],
@@ -38,7 +40,7 @@
 //! # Explainability and Genotype STN
 //!
 //! ```rust
-//! use slim_gsgp::{
+//! use flora::{
 //!     explain_slim_on_data, format_slim_tree, slim_with_trajectory, FitnessKind, FitnessMetric,
 //!     FormatOptions, LocationMode, Matrix, SlimConfig, StnBuilder,
 //! };
@@ -63,12 +65,12 @@
 //! builder.add_trajectory(&traj)?;
 //! let stn = builder.build()?;
 //! assert!(stn.metrics.n_nodes >= 1);
-//! # Ok::<(), slim_gsgp::SlimError>(())
+//! # Ok::<(), flora::SlimError>(())
 //! ```
 //!
 //! # Statistical Analysis, Calibration, and Search Extensions
 //!
-//! `slim_gsgp` includes zero-dependency descriptive and inferential statistics ([`stats`]:
+//! `flora` includes zero-dependency descriptive and inferential statistics ([`stats`]:
 //! [`summarize_sample`], [`wilcoxon_signed_rank`], [`holm_bonferroni`], and the tie-corrected
 //! Friedman / Iman-Davenport test [`friedman_test`]), binary cross-entropy and Brier objectives
 //! ([`log_loss`], [`balanced_log_loss`], [`log_loss_scores`], [`brier_score_scores`]),
@@ -79,7 +81,7 @@
 //! and GP covariant parsimony with Gaussian constant mutation.
 //!
 //! ```rust
-//! use slim_gsgp::{
+//! use flora::{
 //!     brier_score_scores, friedman_test, log_loss_scores, optimal_threshold_youden,
 //!     summarize_sample, wilcoxon_signed_rank,
 //! };
@@ -101,7 +103,7 @@
 //! assert!(brier_score_scores(&y, &scores, 1.0)?.is_finite());
 //! let thr = optimal_threshold_youden(&y, &scores, 1.0)?;
 //! assert!((0.0..=1.0).contains(&thr));
-//! # Ok::<(), slim_gsgp::SlimError>(())
+//! # Ok::<(), flora::SlimError>(())
 //! ```
 //!
 //! # Config-Driven Runs
@@ -110,7 +112,7 @@
 //! `docs/configuration.md`):
 //!
 //! ```rust,no_run
-//! use slim_gsgp::{run_from_config_file, Result};
+//! use flora::{run_from_config_file, Result};
 //!
 //! fn main() -> Result<()> {
 //!     let output = run_from_config_file("configs/regression_slim.json")?;
@@ -140,10 +142,11 @@ pub mod explain;
 /// Regression and binary classification fitness metrics and residual helpers.
 pub mod fitness;
 pub(crate) mod fs_io;
-/// Protected arithmetic operators, clamping, and logistic activation.
+/// Logistic activation function.
 pub mod functions;
+pub(crate) mod hash;
 /// CSV experiment logging, settings records, and verbose progress reporting.
-pub mod logger;
+pub(crate) mod logger;
 pub mod run_config;
 /// Tournament selection and `NaN`-safe elitist ranking.
 pub mod selection;
@@ -155,13 +158,14 @@ pub mod stn;
 pub mod tree;
 /// Core domain types, matrices, datasets, configuration enums, and errors.
 pub mod types;
-/// Input validation, train/test splitting, sampling, and thread-pool utilities.
+/// Input validation, train/test splitting, and sampling utilities.
 pub mod utils;
 
 pub use algorithms::{
     estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, gp, gsgp, slim,
-    split_train_validation, validate_early_stopping, EarlyStoppingConfig, GenerationStats,
-    MemoryBreakdown, RunStats, StopReason,
+    split_train_validation, validate_early_stopping, EarlyStoppingConfig, GenerationObserver,
+    GenerationSnapshot, GenerationStats, MemoryBreakdown, RunOptions, RunOutcome, RunStats,
+    StopReason,
 };
 
 pub use campaign::{
@@ -189,15 +193,10 @@ pub use fitness::{
     balanced_log_loss, balanced_sigmoid_rmse, evaluate_fitness, log_loss, mae, mae_int, mse,
     r2_score, rmse, sigmoid_rmse, signed_errors,
 };
-pub use gp::{
-    gp, gp_with_observer, gp_with_observer_and_stats, gp_with_stats,
-    gp_with_validation_and_observer_and_stats, GpConfig, GpGenerationSnapshot, GpIndividual,
-    GpPopulation,
-};
+pub use gp::{gp, gp_run, GpConfig, GpGenerationSnapshot, GpIndividual, GpPopulation};
 pub use gsgp::{
-    gsgp, gsgp_with_observer, gsgp_with_observer_and_stats, gsgp_with_stats,
-    gsgp_with_validation_and_observer_and_stats, GsgpConfig, GsgpGenerationSnapshot, GsgpMutator,
-    GsgpNode, GsgpStructure, GsgpTree,
+    gsgp, gsgp_run, GsgpConfig, GsgpGenerationSnapshot, GsgpMutator, GsgpNode, GsgpStructure,
+    GsgpTree,
 };
 pub use run_config::{
     AlgorithmConfig, CampaignConfig, ConfigDocument, ExecutionConfig, ExecutionMode,
@@ -205,9 +204,8 @@ pub use run_config::{
     PreprocessingConfig, RunFilter, SingleRunConfig, SplitStrategy, TaskKind, ThresholdStrategy,
 };
 pub use slim::{
-    slim, slim_with_observer, slim_with_observer_and_stats, slim_with_stats,
-    slim_with_validation_and_observer_and_stats, SlimBlock, SlimConfig, SlimGenerationSnapshot,
-    SlimIndividual, SlimPopulation, SlimStepStrategy,
+    slim, slim_run, SlimBlock, SlimConfig, SlimGenerationSnapshot, SlimIndividual, SlimPopulation,
+    SlimStepStrategy,
 };
 pub use stats::{
     friedman_test, holm_bonferroni, summarize_sample, wilcoxon_signed_rank, FriedmanResult,

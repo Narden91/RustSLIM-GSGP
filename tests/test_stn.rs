@@ -1,48 +1,16 @@
-use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
-use slim_gsgp::stn::{
+mod common;
+
+use common::{assert_close, bin, make_event, synthetic_regression_data, temp_dir};
+use flora::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
+use flora::stn::{
     classify_transition, slim_with_trajectory, EdgeDirection, LocationMode, NodeRole,
-    RunTrajectory, StnBuilder, StnGraph, TrajectoryEvent, TransitionCounts, TransitionKind,
+    RunTrajectory, StnBuilder, StnGraph, TransitionCounts, TransitionKind,
 };
-use slim_gsgp::tree::ExprNode;
-use slim_gsgp::types::{FunctionOp, Matrix, SlimError, SlimOperator, SlimVersion};
+use flora::tree::ExprNode;
+use flora::types::{FunctionOp, Matrix, SlimError, SlimOperator, SlimVersion};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "slim_gsgp_stn_test_{label}_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    dir
-}
-
-fn synthetic_regression_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
-    let make = |offset: usize, n: usize| -> (Matrix, Vec<f64>) {
-        let mut rows = Vec::with_capacity(n);
-        let mut y = Vec::with_capacity(n);
-        for i in 0..n {
-            let t = (offset + i) as f64 * 0.25 - 2.0;
-            let x0 = t;
-            let x1 = t * 0.5 + 1.0;
-            let x2 = (t * 0.7).sin();
-            let x3 = (t * 0.3).cos() + 0.5;
-            rows.push(vec![x0, x1, x2, x3]);
-            y.push(2.0 * x0 - x1 + 0.5 * x2 * x3 + 1.5);
-        }
-        (Matrix::from_rows(&rows).unwrap(), y)
-    };
-    let (x_train, y_train) = make(0, 20);
-    let (x_test, y_test) = make(20, 10);
-    (x_train, y_train, x_test, y_test)
-}
 
 fn fast_config() -> SlimConfig {
     SlimConfig {
@@ -53,14 +21,6 @@ fn fast_config() -> SlimConfig {
         p_inflate: 0.5,
         seed: 42,
         ..SlimConfig::default()
-    }
-}
-
-fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
-    ExprNode::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
     }
 }
 
@@ -75,54 +35,6 @@ fn two_tree_delta(t1: ExprNode, t2: ExprNode, ms: f64, operator: SlimOperator) -
         ms,
         operator,
     })
-}
-
-fn make_event(
-    first_gen: usize,
-    hold_len: usize,
-    blocks: Vec<Arc<SlimBlock>>,
-    train_fitness: f64,
-    test_fitness: Option<f64>,
-    train_semantics: Option<Vec<f64>>,
-) -> TrajectoryEvent {
-    let size = blocks.len();
-    let nodes_count = blocks
-        .iter()
-        .map(|b| b.node_count())
-        .sum::<usize>()
-        .saturating_add(size.saturating_sub(1));
-    let depth = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let d = b.depth();
-            if i == 0 {
-                d.saturating_add(size.saturating_sub(1))
-            } else {
-                d.saturating_add(size.saturating_sub(i))
-            }
-        })
-        .max()
-        .unwrap_or(0);
-    TrajectoryEvent {
-        first_gen,
-        hold_len,
-        blocks,
-        size,
-        nodes_count,
-        depth,
-        train_fitness,
-        test_fitness,
-        train_semantics,
-    }
-}
-
-fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{ctx}: expected {expected}, got {actual} (diff {})",
-        (actual - expected).abs()
-    );
 }
 
 fn assert_individuals_bit_identical(a: &SlimIndividual, b: &SlimIndividual, x: &Matrix) {

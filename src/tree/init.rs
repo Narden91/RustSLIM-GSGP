@@ -294,10 +294,6 @@ fn initialize_rhh_trees_with_options<R: Rng>(
     population
 }
 
-pub(super) fn random_leaf<R: Rng>(spec: &TreeSpec<'_>, rng: &mut R) -> ExprNode {
-    random_leaf_with_options(spec, TreeGrowOptions::default(), rng)
-}
-
 pub(super) fn random_leaf_with_options<R: Rng>(
     spec: &TreeSpec<'_>,
     opts: TreeGrowOptions,

@@ -1,8 +1,8 @@
-use slim_gsgp::stats::{
+use flora::stats::{
     holm_bonferroni, summarize_sample, wilcoxon_signed_rank, GroupMetricSummary,
     PairwiseComparison, SampleSummary, WilcoxonResult,
 };
-use slim_gsgp::types::SlimError;
+use flora::types::SlimError;
 
 fn erfc_ref_approx(x: f64) -> f64 {
     // Independent Abramowitz & Stegun 7.1.26 approximation (max error ~1.5e-7) to cross-check.
@@ -326,7 +326,7 @@ fn stats_structs_roundtrip_json_cleanly() {
 
 #[test]
 fn friedman_test_matches_analytical_and_demsar_references_handles_ties_and_roundtrips() {
-    use slim_gsgp::{friedman_test, FriedmanResult};
+    use flora::{friedman_test, FriedmanResult};
 
     // 1. Textbook untied 4-block x 3-method example (canonical strict ordering per block).
     // Ranks in every block are [1, 2, 3], mean ranks [1, 2, 3], chi2_F = 2 * B = 8.0,

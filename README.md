@@ -1,16 +1,16 @@
 <p align="left">
-  <img src="docs/assets/logo.svg" alt="FLORA logo" width="280">
+  <img src="docs/assets/flora-banner.svg" alt="FLORA: Fast, low-memory genetic programming in Rust" width="420">
 </p>
 
 # FLORA
 
-[![Crate](https://img.shields.io/badge/crate-slim__gsgp%20v0.6.0-orange?logo=rust)](Cargo.toml)
-[![Docs](https://img.shields.io/badge/docs-docs.rs-blue?logo=docs.rs)](https://docs.rs/slim_gsgp)
+[![Crate](https://img.shields.io/badge/crate-flora--gp%20v0.7.0-orange?logo=rust)](Cargo.toml)
+[![Docs](https://img.shields.io/badge/docs-docs.rs-blue?logo=docs.rs)](https://docs.rs/flora-gp)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584?logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 [![Manuscript](https://img.shields.io/badge/manuscript-ACM%20TELO%20%28in%20prep%29-6f42c1)](#citation)
 
-**FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis** (crate `slim_gsgp`, repository `RustSLIM-GSGP`). Includes the JSON experiment runner (`slim_campaign`) for symbolic regression and binary classification with Standard GP, Standard GSGP, and all six SLIM-GSGP variants.
+**FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis** (crate and repository `flora-gp`). Includes the JSON experiment runner (`flora`) for symbolic regression and binary classification with Standard GP, Standard GSGP, and all six SLIM-GSGP variants.
 
 [Installation](#installation) · [Rust API](#fit-a-model-in-rust) · [Command Line](#run-an-experiment) · [Datasets](#datasets) · [Documentation](#documentation) · [Citation](#citation)
 
@@ -20,41 +20,44 @@
 - **Regression, binary classification, and calibration**: Overflow-safe `mse`, `rmse`, `mae`, `mae_int`, `r2`, `sigmoid_rmse`, `balanced_sigmoid_rmse`, `log_loss`, and `balanced_log_loss`, plus `softplus`-stabilized `log_loss_scores`, `brier_score_scores`, maximum-margin Youden threshold tuning (`optimal_threshold_youden`, `preprocessing.threshold_strategy: "youden"`), confusion matrices, stratified splits, feature scaling, minority encoding, and SMOTE oversampling.
 - **Leakage-free preprocessing, early stopping, and pure-Rust statistics**: Zero-leakage feature and regression target standardization (`StandardScaler`, `TargetScaler` / `preprocessing.scale_targets`), internal stratified or uniform validation splits (`EarlyStoppingConfig`) run before SMOTE and scaling across GP, GSGP, and SLIM, paired with zero-dependency `stats` (`summarize_sample` with Student-$t$ 95% CIs, exact/asymptotic `wilcoxon_signed_rank` + rank-biserial effect size, `holm_bonferroni`, and the tie-corrected `friedman_test` with Iman-Davenport $F$ and Nemenyi CD).
 - **Thread-count-invariant reproducibility**: Although GP, GSGP, and SLIM-GSGP are stochastic search methods, separating sequential `ChaCha8Rng` planning from Rayon parallel tiled evaluation (`TILE = 256`) and index-ordered assembly yields bit-for-bit identical runs across thread counts for a fixed seed on a given CPU architecture, with five runtime dependencies and runtime AVX2+FMA sigmoid / SSE4.1 `mae_int` kernels.
+- **Selectable numerical precision (`Precision`)**: Uses `"precision": "f64"` (`Precision::F64`) by default and omits it from serialized JSON to keep run hashes unchanged. Setting `"precision": "f32"` (`Precision::F32`) evaluates expressions and stores semantic vectors in 32-bit `f32` and accumulates fitness reductions in `f64`, which cuts semantic memory about in half on large datasets.
 - **Model inspection and Search Trajectory Networks (STNs)**: Exact IEEE-754-safe expression simplification, infix/LaTeX/DOT/tree formatters, GP and SLIM explainability with algebraic-intron-filtered feature counts (`effective_count`), exact leave-one-block-out (LOO) block ablation, and native Genotype, Phenotype, and Structural STNs.
-- **Reproducible experiment runner**: Validate (with diagnostic warnings), run, slice, resume, and run multi-metric statistical analyses on single experiments or sweeps via `slim_campaign` (`--version`, `analyze --metric`) with SHA-256 dataset and split hashes, generation histories, and reloadable models.
+- **Reproducible experiment runner**: Validate (with diagnostic warnings), run, slice, resume, and run multi-metric statistical analyses on single experiments or sweeps via `flora` (`--version`, `analyze --metric`) with SHA-256 dataset and split hashes, generation histories, and reloadable models.
 
 ## Installation
 
 Requires **Rust 1.80 or later** (Edition 2021).
 
-### Add `slim_gsgp` to a Rust project
+### Add `flora-gp` to a Rust project
+
+The package name is `flora-gp`. In Rust code, import it as `flora`.
 
 From an application beside a local checkout of this repository:
 
 ```sh
 # Includes the default `datasets` feature (16 embedded benchmark datasets)
-cargo add slim_gsgp --path ../RustSLIM-GSGP
+cargo add flora-gp --path ../flora-gp
 
 # Omit embedded datasets when supplying your own data
-cargo add slim_gsgp --path ../RustSLIM-GSGP --no-default-features
+cargo add flora-gp --path ../flora-gp --no-default-features
 ```
 
 Or add the dependency directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
-slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
+flora-gp = { path = "../flora-gp", default-features = false }
 ```
 
-Once `0.6.0` is published on crates.io:
+Once `0.7.0` is published on crates.io:
 
 ```sh
-cargo add slim_gsgp@0.6.0
+cargo add flora-gp@0.7.0
 ```
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `datasets` | Yes | Embeds 16 benchmark datasets under `slim_gsgp::datasets` (15 regression, 1 binary classification). Required by 7 Cargo examples; `examples/grokking.rs` builds without it. |
+| `datasets` | Yes | Embeds 16 benchmark datasets under `flora::datasets` (15 regression, 1 binary classification). Required by 7 Cargo examples; `examples/grokking.rs` builds without it. |
 | `--no-default-features` | No | Omits embedded datasets while keeping all solvers, CSV/TXT loaders, explainability, STN tools, and campaign runner. |
 
 ### Build the CLI executable
@@ -62,10 +65,10 @@ cargo add slim_gsgp@0.6.0
 From the repository root:
 
 ```sh
-cargo build --release --bin slim_campaign
+cargo build --release --bin flora
 ```
 
-Use `./target/release/slim_campaign` on Linux and macOS, or `.\target\release\slim_campaign.exe` on Windows. See [docs/installation.md](docs/installation.md) for full install options.
+Use `./target/release/flora` on Linux and macOS, or `.\target\release\flora.exe` on Windows. See [docs/installation.md](docs/installation.md) for full install options.
 
 ## Fit a model in Rust
 
@@ -74,9 +77,9 @@ Use `./target/release/slim_campaign` on Linux and macOS, or `.\target\release\sl
 Copy this snippet into `src/main.rs` and run `cargo run --release`. It trains without external data files and predicts on a new row. Use a held-out test set to measure generalization error.
 
 ```rust
-use slim_gsgp::{slim, Matrix, SlimConfig};
+use flora::{slim, Matrix, SlimConfig};
 
-fn main() -> slim_gsgp::Result<()> {
+fn main() -> flora::Result<()> {
     let x = Matrix::from_rows(&[
         vec![1.0, 2.0],
         vec![2.0, 1.0],
@@ -106,12 +109,12 @@ Each row requires one target, and prediction inputs must keep the same column or
 Capture the elite trajectory during training, run exact leave-one-block-out ablation, and assemble a Search Trajectory Network in Rust:
 
 ```rust
-use slim_gsgp::{
+use flora::{
     explain_slim_on_data, format_slim_tree, slim_with_trajectory, FitnessKind, FitnessMetric,
     FormatOptions, LocationMode, Matrix, SlimConfig, StnBuilder,
 };
 
-fn main() -> slim_gsgp::Result<()> {
+fn main() -> flora::Result<()> {
     let x = Matrix::from_rows(&[
         vec![1.0, 2.0],
         vec![2.0, 1.0],
@@ -231,7 +234,7 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 
 | Topic | Guide |
 | --- | --- |
-| Release history and v0.6.0 changes | [CHANGELOG.md](CHANGELOG.md) |
+| Release history and v0.7.0 changes | [CHANGELOG.md](CHANGELOG.md) |
 | Install crate, features, and prebuilt binary | [docs/installation.md](docs/installation.md) |
 | Direct Rust solvers, observers, telemetry, and memory estimates | [docs/rust.md](docs/rust.md) |
 | CLI subcommands, overrides, and sweep slicing | [docs/cli.md](docs/cli.md) |
@@ -246,15 +249,15 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 
 ## Citation
 
-If you use `FLORA` (crate `slim_gsgp`) in academic work, cite the software and accompanying manuscript (update the venue and DOI once published):
+If you use FLORA (crate `flora-gp`) in academic work, cite the software and accompanying manuscript (update the venue and DOI once published):
 
 ```bibtex
 @software{nardone2026flora,
   author  = {Nardone, Emanuele},
   title   = {FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis},
   year    = {2026},
-  version = {0.6.0},
-  note    = {Rust crate \texttt{slim\_gsgp}; manuscript in preparation for ACM Trans. Evol. Learn. Optim.}
+  version = {0.7.0},
+  note    = {Rust crate \texttt{flora-gp}; manuscript in preparation for ACM Trans. Evol. Learn. Optim.}
 }
 ```
 

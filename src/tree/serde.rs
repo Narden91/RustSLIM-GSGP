@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 ///
 /// Prevents OOM denial-of-service from hostile JSON payloads while comfortably supporting
 /// arbitrarily deep trees (e.g. depth-5,000+ GP trees use ~10,000 tokens).
-pub(crate) const MAX_EXPR_TOKENS: usize = 4_000_000;
+const MAX_EXPR_TOKENS: usize = 4_000_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum ExprToken {

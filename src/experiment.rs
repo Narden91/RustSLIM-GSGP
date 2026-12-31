@@ -11,7 +11,8 @@
 use crate::algorithms::slim::SlimIndividual;
 use crate::explain::{format_slim_tree, to_slim_dot, FormatOptions, SlimExplanation};
 use crate::fs_io::{
-    load_json, push_csv_escaped, save_json_atomic, write_atomic, write_atomic_with,
+    load_json, push_csv_escaped, push_csv_f64, push_csv_opt_f64, save_json_atomic, write_atomic,
+    write_atomic_with,
 };
 use crate::stats::{summarize_sample, GroupMetricSummary};
 use crate::stn::{classify_transition, RunTrajectory, StnGraph, TransitionKind};
@@ -257,19 +258,14 @@ fn compute_group_stats(
 
     let mut stats = Vec::new();
     for (group, (train_vals, test_vals)) in grouped {
-        if !train_vals.is_empty() {
-            stats.push(GroupMetricSummary {
-                group: group.to_string(),
-                metric: metric_name.to_string(),
-                summary: summarize_sample(&train_vals)?,
-            });
-        }
-        if !test_vals.is_empty() {
-            stats.push(GroupMetricSummary {
-                group: group.to_string(),
-                metric: format!("test_{metric_name}"),
-                summary: summarize_sample(&test_vals)?,
-            });
+        for (vals, prefix) in [(train_vals, ""), (test_vals, "test_")] {
+            if !vals.is_empty() {
+                stats.push(GroupMetricSummary {
+                    group: group.to_string(),
+                    metric: format!("{prefix}{metric_name}"),
+                    summary: summarize_sample(&vals)?,
+                });
+            }
         }
     }
     Ok(stats)
@@ -324,10 +320,14 @@ impl ExperimentDir {
 
         let dir = Self { root: root_path };
         fs::create_dir_all(&dir.root)?;
-        fs::create_dir_all(dir.metrics_dir())?;
-        fs::create_dir_all(dir.models_dir())?;
-        fs::create_dir_all(dir.stn_dir())?;
-        fs::create_dir_all(dir.plots_dir())?;
+        for sub in [
+            dir.metrics_dir(),
+            dir.models_dir(),
+            dir.stn_dir(),
+            dir.plots_dir(),
+        ] {
+            fs::create_dir_all(sub)?;
+        }
         Ok(dir)
     }
 
@@ -452,13 +452,11 @@ impl ExperimentDir {
             "group,run_label,seed,train_fitness,test_fitness,final_size,final_nodes,final_depth,inflate_count,deflate_count,deflate_share\n",
         );
         for row in &summary.runs {
-            push_csv_escaped(&mut csv, &row.group);
-            csv.push(',');
-            push_csv_escaped(&mut csv, &row.run_label);
+            push_csv_group_and_label(&mut csv, &row.group, &row.run_label);
             let _ = write!(csv, ",{},", row.seed);
-            write_csv_f64(&mut csv, row.train_fitness);
+            push_csv_f64(&mut csv, row.train_fitness);
             csv.push(',');
-            write_csv_opt_f64(&mut csv, row.test_fitness);
+            push_csv_opt_f64(&mut csv, row.test_fitness);
             let _ = write!(
                 csv,
                 ",{},{},{},{},{},",
@@ -468,7 +466,7 @@ impl ExperimentDir {
                 row.inflate_count,
                 row.deflate_count,
             );
-            write_csv_f64(&mut csv, row.deflate_share);
+            push_csv_f64(&mut csv, row.deflate_share);
             csv.push('\n');
         }
 
@@ -501,13 +499,11 @@ impl ExperimentDir {
             tree_txt.push_str("\n\n");
             tree_txt.push_str(&exp.format_report(opts.unicode));
         }
-        if !tree_txt.ends_with('\n') {
-            tree_txt.push('\n');
-        }
-
         let mut tree_dot = to_slim_dot(elite, opts, false)?;
-        if !tree_dot.ends_with('\n') {
-            tree_dot.push('\n');
+        for text in [&mut tree_txt, &mut tree_dot] {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
         }
 
         let models = self.models_dir();
@@ -519,22 +515,17 @@ impl ExperimentDir {
         write_atomic(&tree_txt_path, tree_txt.as_bytes())?;
         write_atomic(&tree_dot_path, tree_dot.as_bytes())?;
 
-        let explain_train_json = match train_exp {
-            Some(exp) => {
-                let path = models.join(format!("{name}_explain_train.json"));
-                exp.save_json(&path)?;
-                Some(path)
-            }
-            None => None,
-        };
-        let explain_test_json = match test_exp {
-            Some(exp) => {
-                let path = models.join(format!("{name}_explain_test.json"));
-                exp.save_json(&path)?;
-                Some(path)
-            }
-            None => None,
-        };
+        let save_explain =
+            |exp: Option<&SlimExplanation>, suffix: &str| -> Result<Option<PathBuf>> {
+                exp.map(|e| {
+                    let path = models.join(format!("{name}_explain_{suffix}.json"));
+                    e.save_json(&path)?;
+                    Ok(path)
+                })
+                .transpose()
+            };
+        let explain_train_json = save_explain(train_exp, "train")?;
+        let explain_test_json = save_explain(test_exp, "test")?;
 
         Ok(SavedModelPaths {
             model_json,
@@ -565,23 +556,21 @@ impl ExperimentDir {
             "group,run_label,seed,n_unique_nodes,n_transitions,compression_ratio,reached_best,path_length_to_best,final_train_fitness,final_test_fitness,final_size,final_nodes_count,inflate,deflate,branch_switch,base_change\n",
         );
         for run in &graph.metrics.per_run {
-            push_csv_escaped(&mut csv, &run.group);
-            csv.push(',');
-            push_csv_escaped(&mut csv, &run.run_label);
+            push_csv_group_and_label(&mut csv, &run.group, &run.run_label);
             let _ = write!(
                 csv,
                 ",{},{},{},",
                 run.seed, run.n_unique_nodes, run.n_transitions
             );
-            write_csv_f64(&mut csv, run.compression_ratio);
+            push_csv_f64(&mut csv, run.compression_ratio);
             let _ = write!(csv, ",{},", run.reached_best);
             if let Some(len) = run.path_length_to_best {
                 let _ = write!(csv, "{len}");
             }
             csv.push(',');
-            write_csv_f64(&mut csv, run.final_train_fitness);
+            push_csv_f64(&mut csv, run.final_train_fitness);
             csv.push(',');
-            write_csv_opt_f64(&mut csv, run.final_test_fitness);
+            push_csv_opt_f64(&mut csv, run.final_test_fitness);
             let _ = writeln!(
                 csv,
                 ",{},{},{},{},{},{}",
@@ -669,11 +658,15 @@ fn validate_trajectory(traj: &RunTrajectory) -> Result<()> {
     Ok(())
 }
 
+fn push_csv_group_and_label(buf: &mut String, group: &str, run_label: &str) {
+    push_csv_escaped(buf, group);
+    buf.push(',');
+    push_csv_escaped(buf, run_label);
+}
+
 fn write_trajectory(out: &mut impl std::io::Write, traj: &RunTrajectory) -> Result<()> {
     let mut prefix = String::new();
-    push_csv_escaped(&mut prefix, &traj.group);
-    prefix.push(',');
-    push_csv_escaped(&mut prefix, &traj.run_label);
+    push_csv_group_and_label(&mut prefix, &traj.group, &traj.run_label);
     let mut suffix = String::new();
     let mut generation = 0;
     for (idx, ev) in traj.events.iter().enumerate() {
@@ -684,9 +677,9 @@ fn write_trajectory(out: &mut impl std::io::Write, traj: &RunTrajectory) -> Resu
                 next.first_gen.min(traj.total_generations)
             });
         suffix.clear();
-        write_csv_f64(&mut suffix, ev.train_fitness);
+        push_csv_f64(&mut suffix, ev.train_fitness);
         suffix.push(',');
-        write_csv_opt_f64(&mut suffix, ev.test_fitness);
+        push_csv_opt_f64(&mut suffix, ev.test_fitness);
         let _ = writeln!(suffix, ",{},{},{}", ev.size, ev.nodes_count, ev.depth);
         while generation < end {
             write!(out, "{prefix},{},{generation},{suffix}", traj.seed)?;
@@ -702,20 +695,6 @@ fn validate_artifact_name(name: &str) -> Result<()> {
             "invalid artifact name '{name}': {reason}"
         ))),
         None => Ok(()),
-    }
-}
-
-fn write_csv_f64(out: &mut String, value: f64) {
-    if value == 0.0 {
-        out.push('0');
-    } else {
-        let _ = write!(out, "{value}");
-    }
-}
-
-fn write_csv_opt_f64(out: &mut String, value: Option<f64>) {
-    if let Some(v) = value {
-        write_csv_f64(out, v);
     }
 }
 

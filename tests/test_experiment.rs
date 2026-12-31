@@ -1,50 +1,20 @@
-use serde_json::json;
-use slim_gsgp::experiment::{
+mod common;
+
+use common::{bin, make_event, TempDir};
+use flora::experiment::{
     DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary, EXPERIMENT_SCHEMA_VERSION,
 };
-use slim_gsgp::explain::{explain_slim_on_data, FormatOptions, SlimExplanation};
-use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
-use slim_gsgp::stn::{
-    slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder, StnGraph, TrajectoryEvent,
-};
-use slim_gsgp::tree::ExprNode;
-use slim_gsgp::types::{
+use flora::explain::{explain_slim_on_data, FormatOptions, SlimExplanation};
+use flora::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
+use flora::stn::{slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder, StnGraph};
+use flora::tree::ExprNode;
+use flora::types::{
     FitnessKind, FitnessMetric, FunctionOp, LogLevel, Matrix, SlimError, SlimOperator, SlimVersion,
 };
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "slim_gsgp_experiment_test_{label}_{}_{}",
-            std::process::id(),
-            seq
-        ));
-        let _ = fs::remove_dir_all(&path);
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn synthetic_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
     let make = |offset: usize, n: usize| -> (Matrix, Vec<f64>) {
@@ -78,45 +48,6 @@ fn fast_config(seed: u64) -> SlimConfig {
         verbose: false,
         seed,
         ..SlimConfig::default()
-    }
-}
-
-fn make_event(
-    first_gen: usize,
-    hold_len: usize,
-    blocks: Vec<Arc<SlimBlock>>,
-    train_fitness: f64,
-    test_fitness: Option<f64>,
-) -> TrajectoryEvent {
-    let size = blocks.len();
-    let nodes_count = blocks
-        .iter()
-        .map(|b| b.node_count())
-        .sum::<usize>()
-        .saturating_add(size.saturating_sub(1));
-    let depth = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let d = b.depth();
-            if i == 0 {
-                d.saturating_add(size.saturating_sub(1))
-            } else {
-                d.saturating_add(size.saturating_sub(i))
-            }
-        })
-        .max()
-        .unwrap_or(0);
-    TrajectoryEvent {
-        first_gen,
-        hold_len,
-        blocks,
-        size,
-        nodes_count,
-        depth,
-        train_fitness,
-        test_fitness,
-        train_semantics: None,
     }
 }
 
@@ -203,7 +134,7 @@ fn save_slim_model_writes_all_five_artifacts_and_roundtrips() {
     assert!(paths.model_json.is_file());
     assert!(paths.tree_txt.is_file());
     assert!(paths.tree_dot.is_file());
-    let mut index = slim_gsgp::ArtifactIndex::default();
+    let mut index = flora::ArtifactIndex::default();
     exp.register_model(&mut index, &paths);
     assert_eq!(index.models.len(), 5);
     assert_eq!(index.models[0], exp.relative_path(&paths.model_json));
@@ -248,11 +179,11 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
     let tmp = TempDir::new("bundle");
     let exp = ExperimentDir::create(tmp.path()).unwrap();
 
-    let base = Arc::new(SlimBlock::Base(ExprNode::Binary {
-        op: FunctionOp::Add,
-        left: Box::new(ExprNode::Terminal(0)),
-        right: Box::new(ExprNode::Constant(1.0)),
-    }));
+    let base = Arc::new(SlimBlock::Base(bin(
+        FunctionOp::Add,
+        ExprNode::Terminal(0),
+        ExprNode::Constant(1.0),
+    )));
     let delta1 = Arc::new(SlimBlock::TwoTreeDelta {
         tree1: ExprNode::Terminal(1),
         tree2: ExprNode::Constant(0.5),
@@ -274,15 +205,16 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
         minimization: true,
         total_generations: 6,
         events: vec![
-            make_event(0, 2, vec![Arc::clone(&base)], 10.0, Some(10.5)),
+            make_event(0, 2, vec![Arc::clone(&base)], 10.0, Some(10.5), None),
             make_event(
                 2,
                 3,
                 vec![Arc::clone(&base), Arc::clone(&delta1)],
                 6.0,
                 Some(6.25),
+                None,
             ),
-            make_event(5, 1, vec![Arc::clone(&base)], 5.5, Some(5.75)),
+            make_event(5, 1, vec![Arc::clone(&base)], 5.5, Some(5.75), None),
         ],
     };
     let traj_plain = RunTrajectory {
@@ -293,12 +225,13 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
         minimization: true,
         total_generations: 4,
         events: vec![
-            make_event(0, 1, vec![Arc::clone(&base)], 9.0, None),
+            make_event(0, 1, vec![Arc::clone(&base)], 9.0, None, None),
             make_event(
                 1,
                 2,
                 vec![Arc::clone(&base), Arc::clone(&delta1)],
                 7.0,
+                None,
                 None,
             ),
             make_event(
@@ -306,6 +239,7 @@ fn save_stn_metrics_trajectories_and_manifest_roundtrip_with_csv_escaping() {
                 1,
                 vec![Arc::clone(&base), Arc::clone(&delta2)],
                 4.5,
+                None,
                 None,
             ),
         ],
@@ -562,7 +496,7 @@ fn metrics_summary_rejects_empty_and_direction_mismatch() {
         seed: 1,
         minimization: true,
         total_generations: 1,
-        events: vec![make_event(0, 1, vec![Arc::clone(&base)], 1.0, None)],
+        events: vec![make_event(0, 1, vec![Arc::clone(&base)], 1.0, None, None)],
     };
     let max_traj = RunTrajectory {
         run_label: "r2".to_string(),
@@ -571,7 +505,7 @@ fn metrics_summary_rejects_empty_and_direction_mismatch() {
         seed: 2,
         minimization: false,
         total_generations: 1,
-        events: vec![make_event(0, 1, vec![base], 1.0, None)],
+        events: vec![make_event(0, 1, vec![base], 1.0, None, None)],
     };
 
     assert!(matches!(
@@ -628,7 +562,7 @@ fn metrics_summary_computes_deterministic_group_stats_and_legacy_serde_compat() 
         seed,
         minimization: true,
         total_generations: 1,
-        events: vec![make_event(0, 1, vec![Arc::clone(&base)], train, test)],
+        events: vec![make_event(0, 1, vec![Arc::clone(&base)], train, test, None)],
     };
 
     let trajs = vec![

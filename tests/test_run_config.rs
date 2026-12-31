@@ -1,46 +1,99 @@
-use slim_gsgp::classification::{derive_model_seed_31bit, sha256_hex};
-use slim_gsgp::run_config::{
+mod common;
+
+use common::{empty_grid, TempDir};
+use flora::classification::{derive_model_seed_31bit, sha256_hex};
+use flora::run_config::{
     AlgorithmConfig, CampaignConfig, ConfigDocument, EvolutionaryDefaults, ExecutionConfig,
     ExecutionMode, ExperimentGridSpec, GsgpMutatorKind, ImbalanceTreatment, MethodKind,
     ObjectiveKind, OutputConfig, OutputProfile, PreprocessingConfig, ResolvedOutputConfig, RunKey,
     SingleRunConfig, SplitStrategy, TaskKind, RUN_CONFIG_SCHEMA_VERSION,
 };
-use slim_gsgp::{
+use flora::{
     gp, gsgp, slim, FitnessKind, FitnessMetric, FunctionOp, GsgpMutator, InitializerKind, LogLevel,
     Matrix, SlimError, SlimVersion,
 };
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard {
-    path: PathBuf,
+fn assert_rejects_unknown_field<T: Serialize + DeserializeOwned>(
+    val: &T,
+    key: &str,
+    extra: serde_json::Value,
+) {
+    let mut bad = serde_json::to_value(val).unwrap();
+    bad.as_object_mut().unwrap().insert(key.to_string(), extra);
+    assert!(
+        serde_json::from_value::<T>(bad).is_err(),
+        "expected unknown field `{key}` to be rejected"
+    );
 }
 
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "slim_gsgp_run_config_{label}_{}_{}",
-            std::process::id(),
-            seq
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
+fn assert_invalid_single(base: &SingleRunConfig, cases: &[common::MutCase<SingleRunConfig>]) {
+    for &(label, mutate) in cases {
+        let mut cfg = base.clone();
+        mutate(&mut cfg);
+        assert!(
+            matches!(cfg.validate(), Err(SlimError::InvalidConfig(_))),
+            "expected InvalidConfig for {label}"
+        );
     }
 }
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+fn assert_invalid_campaign(base: &CampaignConfig, cases: &[common::MutCase<CampaignConfig>]) {
+    for &(label, mutate) in cases {
+        let mut cfg = base.clone();
+        mutate(&mut cfg);
+        assert!(
+            matches!(cfg.validate(), Err(SlimError::InvalidConfig(_))),
+            "expected InvalidConfig for {label}"
+        );
+    }
+}
+
+fn assert_hash_changes(
+    base: &SingleRunConfig,
+    base_hash: &str,
+    cases: &[common::MutCase<SingleRunConfig>],
+) {
+    for &(label, mutate) in cases {
+        let mut cfg = base.clone();
+        mutate(&mut cfg);
+        assert_ne!(
+            cfg.execution_params_hash().unwrap(),
+            base_hash,
+            "expected execution_params_hash to change for {label}"
+        );
+    }
+}
+
+fn slim_alg(
+    version: SlimVersion,
+    max_depth: Option<usize>,
+    allow_shallow_max_depth: bool,
+    p_inflate: f64,
+    ms_upper: f64,
+) -> AlgorithmConfig {
+    AlgorithmConfig::Slim {
+        version,
+        max_depth,
+        allow_shallow_max_depth,
+        p_inflate,
+        ms_lower: 0.0,
+        ms_upper,
+        copy_parent: true,
+        reconstruct: true,
+    }
+}
+
+fn gp_alg(max_depth: usize, p_xo: f64) -> AlgorithmConfig {
+    AlgorithmConfig::Gp {
+        max_depth,
+        p_xo,
+        parsimony_coefficient: 0.0,
+        lexicographic_parsimony: false,
     }
 }
 
@@ -384,7 +437,7 @@ fn output_config_profiles_overrides_and_validation() {
 
 #[test]
 fn single_run_templates_minimal_json_tagged_algorithms_and_roundtrip() {
-    let dir = TempDirGuard::new("single_roundtrip");
+    let dir = TempDir::new("single_roundtrip");
 
     // 1. Regression template save/load roundtrip.
     let reg = SingleRunConfig::regression_template(
@@ -499,7 +552,7 @@ fn single_run_templates_minimal_json_tagged_algorithms_and_roundtrip() {
 
 #[test]
 fn deny_unknown_fields_rejects_typos_and_cross_algorithm_fields() {
-    let dir = TempDirGuard::new("unknown_fields");
+    let dir = TempDir::new("unknown_fields");
 
     // Top-level typo in SingleRunConfig.
     let bad_single = r#"{
@@ -521,76 +574,40 @@ fn deny_unknown_fields_rejects_typos_and_cross_algorithm_fields() {
     ));
 
     // Cross-algorithm fields rejected inside tagged AlgorithmConfig.
-    let slim_with_pxo = r#"{
-        "dataset": "housing",
-        "output_dir": "out",
-        "objective": "rmse",
-        "algorithm": { "type": "slim", "p_xo": 0.5 }
-    }"#;
-    assert!(matches!(
-        SingleRunConfig::from_json_str(slim_with_pxo),
-        Err(SlimError::Serialization(_))
-    ));
-
-    let gsgp_with_version = r#"{
-        "dataset": "housing",
-        "output_dir": "out",
-        "objective": "rmse",
-        "algorithm": { "type": "gsgp", "version": "SLIM+SIG2" }
-    }"#;
-    assert!(matches!(
-        SingleRunConfig::from_json_str(gsgp_with_version),
-        Err(SlimError::Serialization(_))
-    ));
-
-    let gp_with_ms_upper = r#"{
-        "dataset": "housing",
-        "output_dir": "out",
-        "objective": "rmse",
-        "algorithm": { "type": "gp", "ms_upper": 1.0 }
-    }"#;
-    assert!(matches!(
-        SingleRunConfig::from_json_str(gp_with_ms_upper),
-        Err(SlimError::Serialization(_))
-    ));
+    for alg_json in [
+        r#"{ "type": "slim", "p_xo": 0.5 }"#,
+        r#"{ "type": "gsgp", "version": "SLIM+SIG2" }"#,
+        r#"{ "type": "gp", "ms_upper": 1.0 }"#,
+    ] {
+        let raw = format!(
+            r#"{{"dataset":"housing","output_dir":"out","objective":"rmse","algorithm":{alg_json}}}"#
+        );
+        assert!(
+            matches!(
+                SingleRunConfig::from_json_str(&raw),
+                Err(SlimError::Serialization(_))
+            ),
+            "expected Serialization error for {alg_json}"
+        );
+    }
 
     // Unknown fields in PreprocessingConfig, OutputConfig, ExecutionConfig, EvolutionaryDefaults,
     // CampaignConfig, ExperimentGridSpec, and RunKey.
-    let mut bad_preproc = serde_json::to_value(PreprocessingConfig::default()).unwrap();
-    bad_preproc
-        .as_object_mut()
-        .unwrap()
-        .insert("extra".to_string(), serde_json::json!(true));
-    assert!(serde_json::from_value::<PreprocessingConfig>(bad_preproc).is_err());
-
-    let mut bad_out = serde_json::to_value(OutputConfig::default()).unwrap();
-    bad_out
-        .as_object_mut()
-        .unwrap()
-        .insert("extra".to_string(), serde_json::json!(1));
-    assert!(serde_json::from_value::<OutputConfig>(bad_out).is_err());
-
-    let mut bad_exec = serde_json::to_value(ExecutionConfig::default()).unwrap();
-    bad_exec
-        .as_object_mut()
-        .unwrap()
-        .insert("workerz".to_string(), serde_json::json!(4));
-    assert!(serde_json::from_value::<ExecutionConfig>(bad_exec).is_err());
-
-    let mut bad_defaults = serde_json::to_value(EvolutionaryDefaults::default()).unwrap();
-    bad_defaults
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown_param".to_string(), serde_json::json!(true));
-    assert!(serde_json::from_value::<EvolutionaryDefaults>(bad_defaults).is_err());
+    assert_rejects_unknown_field(
+        &PreprocessingConfig::default(),
+        "extra",
+        serde_json::json!(true),
+    );
+    assert_rejects_unknown_field(&OutputConfig::default(), "extra", serde_json::json!(1));
+    assert_rejects_unknown_field(&ExecutionConfig::default(), "workerz", serde_json::json!(4));
+    assert_rejects_unknown_field(
+        &EvolutionaryDefaults::default(),
+        "unknown_param",
+        serde_json::json!(true),
+    );
 
     let campaign = CampaignConfig::regression_sweep_template("data", "out");
-    let mut bad_camp = serde_json::to_value(&campaign).unwrap();
-    bad_camp
-        .as_object_mut()
-        .unwrap()
-        .insert("extra_typo_field".to_string(), serde_json::json!(123));
-    assert!(serde_json::from_value::<CampaignConfig>(bad_camp).is_err());
+    assert_rejects_unknown_field(&campaign, "extra_typo_field", serde_json::json!(123));
 
     // Dataset names that differ only by case would share files on Windows and macOS.
     let mut case_dup = campaign.clone();
@@ -598,22 +615,15 @@ fn deny_unknown_fields_rejects_typos_and_cross_algorithm_fields() {
     case_dup.experiments[0].datasets.push(first.to_uppercase());
     assert!(case_dup.validate().is_err());
 
-    let mut bad_exp = serde_json::to_value(&campaign.experiments[0]).unwrap();
-    bad_exp
-        .as_object_mut()
-        .unwrap()
-        .insert("extra_axis".to_string(), serde_json::json!([1]));
-    assert!(serde_json::from_value::<ExperimentGridSpec>(bad_exp).is_err());
-
+    assert_rejects_unknown_field(
+        &campaign.experiments[0],
+        "extra_axis",
+        serde_json::json!([1]),
+    );
     let key = SingleRunConfig::regression_template("housing", "data", "out")
         .to_run_key()
         .unwrap();
-    let mut bad_key = serde_json::to_value(&key).unwrap();
-    bad_key
-        .as_object_mut()
-        .unwrap()
-        .insert("unexpected".to_string(), serde_json::json!(0));
-    assert!(serde_json::from_value::<RunKey>(bad_key).is_err());
+    assert_rejects_unknown_field(&key, "unexpected", serde_json::json!(0));
 }
 
 #[test]
@@ -621,52 +631,51 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
     let reg = SingleRunConfig::regression_template("housing", "data", "out");
     assert!(reg.validate().is_ok());
 
-    // Regression rejects classification objectives, sigma, stratified split, minority encoding, SMOTE.
-    let mut reg_cls_obj = reg.clone();
-    reg_cls_obj.objective = ObjectiveKind::BalancedSigmoidRmse;
-    assert!(matches!(
-        reg_cls_obj.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut reg_sigma = reg.clone();
-    reg_sigma.sigma = Some(1.0);
-    assert!(matches!(
-        reg_sigma.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut reg_strat = reg.clone();
-    reg_strat.split_strategy = Some(SplitStrategy::Stratified);
-    assert!(matches!(
-        reg_strat.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut reg_minor = reg.clone();
-    reg_minor.preprocessing.encode_minority_as_one = true;
-    assert!(matches!(
-        reg_minor.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut reg_smote = reg.clone();
-    reg_smote.preprocessing.imbalance_treatment = ImbalanceTreatment::Smote;
-    assert!(matches!(
-        reg_smote.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    // Regression rejects classification objectives, sigma, stratified split, minority encoding,
+    // SMOTE, strict shallow SLIM, bad GSGP ms bounds, and GP init_depth > max_depth.
+    assert_invalid_single(
+        &reg,
+        &[
+            ("reg cls objective", |c| {
+                c.objective = ObjectiveKind::BalancedSigmoidRmse;
+            }),
+            ("reg sigma", |c| c.sigma = Some(1.0)),
+            ("reg stratified", |c| {
+                c.split_strategy = Some(SplitStrategy::Stratified);
+            }),
+            ("reg encode_minority", |c| {
+                c.preprocessing.encode_minority_as_one = true;
+            }),
+            ("reg smote", |c| {
+                c.preprocessing.imbalance_treatment = ImbalanceTreatment::Smote;
+            }),
+            ("slim strict shallow", |c| {
+                c.algorithm = slim_alg(SlimVersion::PlusSig2, Some(10), false, 0.2, 1.0);
+            }),
+            ("gsgp ms_lower>ms_upper", |c| {
+                c.algorithm = AlgorithmConfig::Gsgp {
+                    ms_lower: 2.0,
+                    ms_upper: 1.0,
+                    p_xo: 0.0,
+                    mutator: GsgpMutatorKind::StandardTwoTrees,
+                    reconstruct: true,
+                    clamp_semantics: true,
+                };
+            }),
+            ("gp init_depth>max_depth", |c| {
+                c.init_depth = 6;
+                c.algorithm = gp_alg(5, 0.8);
+            }),
+        ],
+    );
 
     // Classification rejects regression objectives and invalid sigmas, accepts Random or Stratified + SMOTE.
     let cls = SingleRunConfig::classification_template("cancer", "data", "out");
     assert!(cls.validate().is_ok());
-
-    let mut cls_reg_obj = cls.clone();
-    cls_reg_obj.objective = ObjectiveKind::Rmse;
-    assert!(matches!(
-        cls_reg_obj.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    assert_invalid_single(
+        &cls,
+        &[("cls reg objective", |c| c.objective = ObjectiveKind::Rmse)],
+    );
 
     for bad_sigma in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut cfg = cls.clone();
@@ -677,77 +686,24 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
         );
     }
 
-    let mut cls_random_smote = cls.clone();
+    let mut cls_random_smote = cls;
     cls_random_smote.split_strategy = Some(SplitStrategy::Random);
     cls_random_smote.preprocessing.imbalance_treatment = ImbalanceTreatment::Smote;
     assert!(cls_random_smote.validate().is_ok());
-
     cls_random_smote.preprocessing.smote_k_neighbors = 0;
     assert!(matches!(
         cls_random_smote.validate(),
         Err(SlimError::InvalidConfig(_))
     ));
 
-    // SLIM shallow max_depth gating and invalid p_inflate / ms_bounds.
-    let mut strict_shallow = reg.clone();
-    strict_shallow.algorithm = AlgorithmConfig::Slim {
-        version: SlimVersion::PlusSig2,
-        max_depth: Some(10),
-        allow_shallow_max_depth: false,
-        p_inflate: 0.2,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        copy_parent: true,
-        reconstruct: true,
-    };
-    assert!(matches!(
-        strict_shallow.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
+    // SLIM shallow max_depth allowed when init_depth <= max_depth, rejected when init_depth > max_depth.
     let mut allowed_shallow = reg.clone();
     allowed_shallow.init_depth = 2;
-    allowed_shallow.algorithm = AlgorithmConfig::Slim {
-        version: SlimVersion::PlusSig2,
-        max_depth: Some(2),
-        allow_shallow_max_depth: true,
-        p_inflate: 0.2,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        copy_parent: true,
-        reconstruct: true,
-    };
+    allowed_shallow.algorithm = slim_alg(SlimVersion::PlusSig2, Some(2), true, 0.2, 1.0);
     assert!(allowed_shallow.validate().is_ok());
     allowed_shallow.init_depth = 6;
     assert!(matches!(
         allowed_shallow.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad_gsgp = reg.clone();
-    bad_gsgp.algorithm = AlgorithmConfig::Gsgp {
-        ms_lower: 2.0,
-        ms_upper: 1.0,
-        p_xo: 0.0,
-        mutator: GsgpMutatorKind::StandardTwoTrees,
-        reconstruct: true,
-        clamp_semantics: true,
-    };
-    assert!(matches!(
-        bad_gsgp.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad_gp = reg.clone();
-    bad_gp.init_depth = 6;
-    bad_gp.algorithm = AlgorithmConfig::Gp {
-        max_depth: 5,
-        p_xo: 0.8,
-        parsimony_coefficient: 0.0,
-        lexicographic_parsimony: false,
-    };
-    assert!(matches!(
-        bad_gp.validate(),
         Err(SlimError::InvalidConfig(_))
     ));
 
@@ -773,7 +729,7 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
     }
 
     // Dataset path resolution.
-    let mut no_dir = reg.clone();
+    let mut no_dir = reg;
     no_dir.data_dir = None;
     assert!(matches!(
         no_dir.resolve_dataset_path(None),
@@ -785,7 +741,7 @@ fn validation_enforces_task_objective_split_preprocessing_and_algorithm_invarian
             .unwrap(),
         PathBuf::from("fallback").join("housing.csv")
     );
-    let root = TempDirGuard::new("task_paths");
+    let root = TempDir::new("task_paths");
     for (task, folder) in [
         (TaskKind::Regression, "regression"),
         (TaskKind::BinaryClassification, "classification"),
@@ -975,16 +931,7 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
     reg_slim.pop_size = 10;
     reg_slim.n_iter = 3;
     reg_slim.init_depth = 3;
-    reg_slim.algorithm = AlgorithmConfig::Slim {
-        version: SlimVersion::PlusSig2,
-        max_depth: Some(9),
-        allow_shallow_max_depth: false,
-        p_inflate: 0.3,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        copy_parent: true,
-        reconstruct: true,
-    };
+    reg_slim.algorithm = slim_alg(SlimVersion::PlusSig2, Some(9), false, 0.3, 1.0);
     assert!(reg_slim.to_gsgp_config().is_err());
     assert!(reg_slim.to_gp_config().is_err());
 
@@ -1024,14 +971,9 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
         .all(|v| v.is_finite()));
 
     // 3. Regression GP with MAE.
-    let mut reg_gp = reg_slim.clone();
+    let mut reg_gp = reg_slim;
     reg_gp.objective = ObjectiveKind::Mae;
-    reg_gp.algorithm = AlgorithmConfig::Gp {
-        max_depth: 6,
-        p_xo: 0.75,
-        parsimony_coefficient: 0.0,
-        lexicographic_parsimony: false,
-    };
+    reg_gp.algorithm = gp_alg(6, 0.75);
     assert!(reg_gp.to_slim_config().is_err());
     assert!(reg_gp.to_gsgp_config().is_err());
     let gp_cfg = reg_gp.to_gp_config().unwrap();
@@ -1050,16 +992,7 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
     cls_slim.pop_size = 10;
     cls_slim.n_iter = 3;
     cls_slim.init_depth = 2;
-    cls_slim.algorithm = AlgorithmConfig::Slim {
-        version: SlimVersion::MulSig2,
-        max_depth: Some(2),
-        allow_shallow_max_depth: true,
-        p_inflate: 0.5,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        copy_parent: true,
-        reconstruct: true,
-    };
+    cls_slim.algorithm = slim_alg(SlimVersion::MulSig2, Some(2), true, 0.5, 1.0);
     let cls_slim_cfg = cls_slim.to_slim_config().unwrap();
     assert!(cls_slim_cfg.minimization);
     assert!(cls_slim_cfg.allow_shallow_max_depth);
@@ -1083,12 +1016,7 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
         .all(|v| v.is_finite()));
 
     let mut cls_gp = cls_slim;
-    cls_gp.algorithm = AlgorithmConfig::Gp {
-        max_depth: 5,
-        p_xo: 0.8,
-        parsimony_coefficient: 0.0,
-        lexicographic_parsimony: false,
-    };
+    cls_gp.algorithm = gp_alg(5, 0.8);
     let cls_gp_cfg = cls_gp.to_gp_config().unwrap();
     let cls_gp_elite = gp(&cx_tr, &cy_tr, Some(&cx_te), Some(&cy_te), &cls_gp_cfg).unwrap();
     assert!(cls_gp_elite
@@ -1100,7 +1028,7 @@ fn converters_run_end_to_end_for_regression_r2_and_classification() {
 
 #[test]
 fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
-    let dir = TempDirGuard::new("campaign_expand");
+    let dir = TempDir::new("campaign_expand");
 
     // 1. Both generic templates roundtrip JSON and expand cleanly with exact key parity.
     for camp in [
@@ -1205,26 +1133,14 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
     let mut clamped = CampaignConfig::classification_sweep_template("data", "out");
     clamped.defaults.allow_shallow_max_depth = true;
     clamped.experiments = vec![ExperimentGridSpec {
-        id: "DEPTH_SWEEP".to_string(),
-        description: String::new(),
         datasets: vec!["ds_a".to_string()],
-        method: MethodKind::Slim,
         slim_variants: vec![SlimVersion::PlusSig2],
         objectives: vec![ObjectiveKind::BalancedSigmoidRmse],
-        imbalance_treatments: Vec::new(),
-        sigmas: Vec::new(), // defaults to [1.0] for classification
         max_depths: vec![Some(2), Some(15)],
         init_depths: vec![6],
         clamp_init_depth_to_max: true,
-        p_inflates: Vec::new(),
-        ms_uppers: Vec::new(),
         split_seeds: vec![42],
-        model_seeds: Vec::new(),
-        pop_size_override: None,
-        n_iter_override: None,
-        reconstruct_override: None,
-        preprocessing_override: None,
-        early_stopping_override: None,
+        ..empty_grid("DEPTH_SWEEP", MethodKind::Slim)
     }];
     let (clamped_runs, _) = clamped.expand_runs().unwrap();
     assert_eq!(clamped_runs.len(), 2);
@@ -1238,7 +1154,8 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
 
     // 4. Conflict detection via execution_params_hash catches n_iter, pop_size, reconstruct,
     //    and preprocessing overrides colliding on the same RunKey.
-    let mut base_conflict = CampaignConfig::regression_sweep_template("data", "out");
+    let reg_template = CampaignConfig::regression_sweep_template("data", "out");
+    let mut base_conflict = reg_template.clone();
     base_conflict.experiments.truncate(1);
     let dup = ExperimentGridSpec {
         id: "slim_dup".to_string(),
@@ -1253,83 +1170,57 @@ fn campaign_templates_minimal_grids_deduplication_and_conflict_detection() {
     let (_, same_sum) = same_preproc.expand_runs().unwrap();
     assert_eq!(same_sum.shared_runs(), 6);
 
-    // Differing preprocessing_override (scale_features: true vs false) is rejected.
-    let mut conflict_preproc = base_conflict.clone();
-    let mut dup_preproc = dup.clone();
-    dup_preproc.preprocessing_override = Some(PreprocessingConfig {
-        scale_features: true,
-        ..PreprocessingConfig::default()
-    });
-    conflict_preproc.experiments.push(dup_preproc);
-    assert!(matches!(
-        conflict_preproc.expand_runs(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    // Differing n_iter_override is rejected.
-    let mut conflict_iter = base_conflict.clone();
-    let mut dup_iter = dup.clone();
-    dup_iter.n_iter_override = Some(50);
-    conflict_iter.experiments.push(dup_iter);
-    assert!(matches!(
-        conflict_iter.expand_runs(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    // Differing reconstruct_override is rejected.
-    let mut conflict_recon = base_conflict.clone();
-    let mut dup_recon = dup;
-    dup_recon.reconstruct_override = Some(false);
-    conflict_recon.experiments.push(dup_recon);
-    assert!(matches!(
-        conflict_recon.expand_runs(),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    // Differing preprocessing, n_iter, or reconstruct overrides on the same RunKey are rejected.
+    let conflict_cases: &[common::MutCase<ExperimentGridSpec>] = &[
+        ("scale_features", |d| {
+            d.preprocessing_override = Some(PreprocessingConfig {
+                scale_features: true,
+                ..PreprocessingConfig::default()
+            });
+        }),
+        ("n_iter_override", |d| d.n_iter_override = Some(50)),
+        ("reconstruct_override", |d| {
+            d.reconstruct_override = Some(false)
+        }),
+    ];
+    for &(label, mutate) in conflict_cases {
+        let mut camp = base_conflict.clone();
+        let mut d = dup.clone();
+        mutate(&mut d);
+        camp.experiments.push(d);
+        assert!(
+            matches!(camp.expand_runs(), Err(SlimError::InvalidConfig(_))),
+            "expected conflict for {label}"
+        );
+    }
 
     // 5. Invalid experiment configurations rejected cleanly.
-    let mut dup_id = base_conflict.clone();
-    dup_id
-        .experiments
-        .push(base_conflict.experiments[0].clone());
-    assert!(matches!(
-        dup_id.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut reg_with_sigmas = base_conflict.clone();
-    reg_with_sigmas.experiments[0].sigmas = vec![1.0];
-    assert!(matches!(
-        reg_with_sigmas.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut reg_with_smote = base_conflict.clone();
-    reg_with_smote.experiments[0].imbalance_treatments = vec![ImbalanceTreatment::Smote];
-    assert!(matches!(
-        reg_with_smote.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut gp_no_reconstruct = CampaignConfig::regression_sweep_template("data", "out");
-    gp_no_reconstruct.experiments[2].reconstruct_override = Some(false);
-    assert!(matches!(
-        gp_no_reconstruct.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut gsgp_with_depth = CampaignConfig::regression_sweep_template("data", "out");
-    gsgp_with_depth.experiments[1].max_depths = vec![Some(10)];
-    assert!(matches!(
-        gsgp_with_depth.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut gp_with_null_depth = CampaignConfig::regression_sweep_template("data", "out");
-    gp_with_null_depth.experiments[2].max_depths = vec![None];
-    assert!(matches!(
-        gp_with_null_depth.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    assert_invalid_campaign(
+        &base_conflict,
+        &[
+            ("duplicate id", |c| {
+                c.experiments.push(c.experiments[0].clone());
+            }),
+            ("reg with sigmas", |c| c.experiments[0].sigmas = vec![1.0]),
+            ("reg with smote", |c| {
+                c.experiments[0].imbalance_treatments = vec![ImbalanceTreatment::Smote];
+            }),
+        ],
+    );
+    assert_invalid_campaign(
+        &reg_template,
+        &[
+            ("gp no reconstruct", |c| {
+                c.experiments[2].reconstruct_override = Some(false);
+            }),
+            ("gsgp with depth", |c| {
+                c.experiments[1].max_depths = vec![Some(10)];
+            }),
+            ("gp with null depth", |c| {
+                c.experiments[2].max_depths = vec![None];
+            }),
+        ],
+    );
 }
 
 #[test]
@@ -1357,33 +1248,27 @@ fn execution_params_hash_sensitivity_and_invariance() {
     let mut diff_pop = base.clone();
     diff_pop.pop_size = 250;
     assert_eq!(diff_pop.to_run_key().unwrap(), base.to_run_key().unwrap());
-    assert_ne!(diff_pop.execution_params_hash().unwrap(), base_hash);
-
-    let mut diff_split = base.clone();
-    diff_split.split_strategy = Some(SplitStrategy::Random);
-    assert_ne!(diff_split.execution_params_hash().unwrap(), base_hash);
-
-    let mut diff_scale = base.clone();
-    diff_scale.preprocessing.scale_features = false;
-    assert_ne!(diff_scale.execution_params_hash().unwrap(), base_hash);
-
-    let mut diff_minor = base.clone();
-    diff_minor.preprocessing.encode_minority_as_one = false;
-    assert_ne!(diff_minor.execution_params_hash().unwrap(), base_hash);
-
-    let mut diff_init = base.clone();
-    diff_init.initializer = InitializerKind::Grow;
-    assert_ne!(diff_init.execution_params_hash().unwrap(), base_hash);
-
-    let mut diff_recon = base.clone();
-    if let AlgorithmConfig::Slim { reconstruct, .. } = &mut diff_recon.algorithm {
-        *reconstruct = false;
-    }
-    assert_ne!(diff_recon.execution_params_hash().unwrap(), base_hash);
-
-    let mut diff_const = base;
-    diff_const.tree_constants = vec![1.0, 2.0];
-    assert_ne!(diff_const.execution_params_hash().unwrap(), base_hash);
+    assert_hash_changes(
+        &base,
+        &base_hash,
+        &[
+            ("pop_size", |c| c.pop_size = 250),
+            ("split_strategy", |c| {
+                c.split_strategy = Some(SplitStrategy::Random);
+            }),
+            ("scale_features", |c| c.preprocessing.scale_features = false),
+            ("encode_minority", |c| {
+                c.preprocessing.encode_minority_as_one = false;
+            }),
+            ("initializer", |c| c.initializer = InitializerKind::Grow),
+            ("reconstruct", |c| {
+                if let AlgorithmConfig::Slim { reconstruct, .. } = &mut c.algorithm {
+                    *reconstruct = false;
+                }
+            }),
+            ("tree_constants", |c| c.tree_constants = vec![1.0, 2.0]),
+        ],
+    );
 
     // GSGP mutator change must alter execution_params_hash.
     let mut gsgp_a = SingleRunConfig::regression_template("housing", "data", "out");
@@ -1405,7 +1290,7 @@ fn execution_params_hash_sensitivity_and_invariance() {
 
 #[test]
 fn config_document_detects_single_campaign_bom_and_errors() {
-    let dir = TempDirGuard::new("config_document");
+    let dir = TempDir::new("config_document");
 
     let single = SingleRunConfig::regression_template("housing", "data", "out");
     let single_path = dir.path().join("single.json");
@@ -1437,22 +1322,21 @@ fn config_document_detects_single_campaign_bom_and_errors() {
         ConfigDocument::Campaign(Box::new(campaign))
     );
 
-    // Ambiguous document containing both experiments and algorithm rejected.
-    let ambiguous = r#"{"experiments": [], "algorithm": {"type": "slim"}}"#;
-    assert!(matches!(
-        ConfigDocument::from_json_str(ambiguous),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    // Non-object and unidentifiable objects rejected.
-    assert!(matches!(
-        ConfigDocument::from_json_str("[1, 2, 3]"),
-        Err(SlimError::InvalidConfig(_))
-    ));
-    assert!(matches!(
-        ConfigDocument::from_json_str("{}"),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    // Ambiguous, non-object, unidentifiable, and semantically invalid documents return InvalidConfig.
+    for raw in [
+        r#"{"experiments": [], "algorithm": {"type": "slim"}}"#,
+        "[1, 2, 3]",
+        "{}",
+        r#"{"task":"regression","dataset":"housing","output_dir":"out","objective":"rmse","sigma":1.0,"algorithm":{"type":"slim"}}"#,
+    ] {
+        assert!(
+            matches!(
+                ConfigDocument::from_json_str(raw),
+                Err(SlimError::InvalidConfig(_))
+            ),
+            "expected InvalidConfig for {raw}"
+        );
+    }
 
     // Unknown field inside single or campaign returns Serialization error.
     let unknown_in_single = r#"{
@@ -1466,25 +1350,11 @@ fn config_document_detects_single_campaign_bom_and_errors() {
         ConfigDocument::from_json_str(unknown_in_single),
         Err(SlimError::Serialization(_))
     ));
-
-    // Semantic validation error inside detected single returns InvalidConfig.
-    let invalid_single = r#"{
-        "task": "regression",
-        "dataset": "housing",
-        "output_dir": "out",
-        "objective": "rmse",
-        "sigma": 1.0,
-        "algorithm": {"type": "slim"}
-    }"#;
-    assert!(matches!(
-        ConfigDocument::from_json_str(invalid_single),
-        Err(SlimError::InvalidConfig(_))
-    ));
 }
 
 #[test]
 fn v03_config_fields_parsimony_clamp_early_stopping_validate_and_hash() {
-    use slim_gsgp::EarlyStoppingConfig;
+    use flora::EarlyStoppingConfig;
 
     // 1. Legacy JSON without v0.3.0 fields defaults cleanly.
     let legacy_gp = r#"{
@@ -1552,45 +1422,48 @@ fn v03_config_fields_parsimony_clamp_early_stopping_validate_and_hash() {
     assert!(!gsgp_cfg.clamp_semantics);
 
     // 3. Invalid v0.3.0 config invariants rejected.
-    let mut bad_parsimony = custom_gp.clone();
-    if let AlgorithmConfig::Gp {
-        parsimony_coefficient,
-        ..
-    } = &mut bad_parsimony.algorithm
-    {
-        *parsimony_coefficient = -0.1;
-    }
-    assert!(matches!(
-        bad_parsimony.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad_val_norecon = custom_gsgp.clone();
-    if let AlgorithmConfig::Gsgp { reconstruct, .. } = &mut bad_val_norecon.algorithm {
-        *reconstruct = false;
-    }
-    bad_val_norecon.early_stopping.validation_fraction = Some(0.2);
-    assert!(matches!(
-        bad_val_norecon.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    assert_invalid_single(
+        &custom_gp,
+        &[("neg parsimony", |c| {
+            if let AlgorithmConfig::Gp {
+                parsimony_coefficient,
+                ..
+            } = &mut c.algorithm
+            {
+                *parsimony_coefficient = -0.1;
+            }
+        })],
+    );
+    assert_invalid_single(
+        &custom_gsgp,
+        &[("val + norecon", |c| {
+            if let AlgorithmConfig::Gsgp { reconstruct, .. } = &mut c.algorithm {
+                *reconstruct = false;
+            }
+            c.early_stopping.validation_fraction = Some(0.2);
+        })],
+    );
 
     // 4. execution_params_hash reacts to all v0.3.0 fields.
     let h_gp_base = gp_parsed.execution_params_hash().unwrap();
-    let mut gp_lex = gp_parsed.clone();
-    if let AlgorithmConfig::Gp {
-        lexicographic_parsimony,
-        ..
-    } = &mut gp_lex.algorithm
-    {
-        *lexicographic_parsimony = true;
-    }
-    assert_ne!(gp_lex.execution_params_hash().unwrap(), h_gp_base);
-
-    let mut gp_es = gp_parsed.clone();
-    gp_es.early_stopping.patience = Some(2);
-    assert_ne!(gp_es.execution_params_hash().unwrap(), h_gp_base);
-
+    assert_hash_changes(
+        &gp_parsed,
+        &h_gp_base,
+        &[
+            ("lexicographic_parsimony", |c| {
+                if let AlgorithmConfig::Gp {
+                    lexicographic_parsimony,
+                    ..
+                } = &mut c.algorithm
+                {
+                    *lexicographic_parsimony = true;
+                }
+            }),
+            ("early_stopping patience", |c| {
+                c.early_stopping.patience = Some(2);
+            }),
+        ],
+    );
     assert_ne!(
         gsgp_parsed.execution_params_hash().unwrap(),
         custom_gsgp.execution_params_hash().unwrap()
@@ -1642,7 +1515,7 @@ fn v040_scale_targets_campaign_overrides_and_diagnostic_warnings() {
     camp.defaults.gp_parsimony_coefficient = 0.001;
     camp.defaults.gp_lexicographic_parsimony = true;
     camp.defaults.gsgp_clamp_semantics = false;
-    camp.experiments[1].early_stopping_override = Some(slim_gsgp::EarlyStoppingConfig {
+    camp.experiments[1].early_stopping_override = Some(flora::EarlyStoppingConfig {
         validation_fraction: Some(0.2),
         patience: Some(15),
         min_delta: 1e-4,
@@ -1683,47 +1556,28 @@ fn v040_scale_targets_campaign_overrides_and_diagnostic_warnings() {
     assert_eq!(gsgp_run.config.early_stopping.patience, Some(15));
 
     // Reject negative gp_parsimony_coefficient and early_stopping_override with reconstruct=false.
-    let mut bad_camp = camp.clone();
-    bad_camp.defaults.gp_parsimony_coefficient = -0.5;
-    assert!(matches!(
-        bad_camp.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
-    let mut bad_es_recon = camp.clone();
-    bad_es_recon.experiments[1].reconstruct_override = Some(false);
-    assert!(matches!(
-        bad_es_recon.validate(),
-        Err(SlimError::InvalidConfig(_))
-    ));
+    assert_invalid_campaign(
+        &camp,
+        &[
+            ("neg parsimony", |c| {
+                c.defaults.gp_parsimony_coefficient = -0.5
+            }),
+            ("es with norecon", |c| {
+                c.experiments[1].reconstruct_override = Some(false);
+            }),
+        ],
+    );
 
     // 4. Diagnostic warnings detect SLIM* sign-lock in binary classification, shallow depth,
     //    and bike_sharing_day target leakage.
     let mut mul_cls = SingleRunConfig::classification_template("hill", "data", "out");
-    mul_cls.algorithm = AlgorithmConfig::Slim {
-        version: SlimVersion::MulSig2,
-        max_depth: Some(10),
-        allow_shallow_max_depth: true,
-        p_inflate: 0.7,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        copy_parent: true,
-        reconstruct: true,
-    };
+    mul_cls.algorithm = slim_alg(SlimVersion::MulSig2, Some(10), true, 0.7, 1.0);
     let w_single = mul_cls.diagnostic_warnings();
     assert!(w_single.iter().any(|w| w.contains("strictly positive")));
     assert!(w_single.iter().any(|w| w.contains("max_depth=10")));
 
     // Raising ms_upper > 1.0 and max_depth >= 20 clears those warnings.
-    mul_cls.algorithm = AlgorithmConfig::Slim {
-        version: SlimVersion::MulSig2,
-        max_depth: Some(25),
-        allow_shallow_max_depth: false,
-        p_inflate: 0.7,
-        ms_lower: 0.0,
-        ms_upper: 2.0,
-        copy_parent: true,
-        reconstruct: true,
-    };
+    mul_cls.algorithm = slim_alg(SlimVersion::MulSig2, Some(25), false, 0.7, 2.0);
     assert!(mul_cls.diagnostic_warnings().is_empty());
 
     // Campaign template for classification now uses additive SLIM+ variants (zero warnings).
@@ -1740,7 +1594,7 @@ fn v040_scale_targets_campaign_overrides_and_diagnostic_warnings() {
 
 #[test]
 fn v05_additive_fields_preserve_v040_hashes_and_propagate_to_configs() {
-    use slim_gsgp::{SlimStepStrategy, ThresholdStrategy};
+    use flora::{SlimStepStrategy, ThresholdStrategy};
 
     // 1. Legacy v0.4.0 JSON without v0.5 fields deserializes to v0.4.0 defaults and exact same hash.
     let base_reg = SingleRunConfig::regression_template("housing", "data", "out");
@@ -1804,12 +1658,7 @@ fn v05_additive_fields_preserve_v040_hashes_and_propagate_to_configs() {
 
     // GP propagation & hash sensitivity.
     let mut gp_cfg = SingleRunConfig::regression_template("housing", "data", "out");
-    gp_cfg.algorithm = AlgorithmConfig::Gp {
-        p_xo: 0.8,
-        max_depth: 10,
-        parsimony_coefficient: 0.0,
-        lexicographic_parsimony: false,
-    };
+    gp_cfg.algorithm = gp_alg(10, 0.8);
     let gp_base_hash = gp_cfg.execution_params_hash().unwrap();
     gp_cfg.gp_covariant_parsimony = true;
     gp_cfg.grow_terminal_prob = Some(0.5);
@@ -1822,14 +1671,7 @@ fn v05_additive_fields_preserve_v040_hashes_and_propagate_to_configs() {
 
     // GSGP propagation & hash sensitivity.
     let mut gsgp_cfg = SingleRunConfig::regression_template("housing", "data", "out");
-    gsgp_cfg.algorithm = AlgorithmConfig::Gsgp {
-        p_xo: 0.0,
-        ms_lower: 0.0,
-        ms_upper: 1.0,
-        mutator: GsgpMutatorKind::StandardTwoTrees,
-        reconstruct: true,
-        clamp_semantics: true,
-    };
+    gsgp_cfg.algorithm = AlgorithmConfig::gsgp_default();
     let gsgp_base_hash = gsgp_cfg.execution_params_hash().unwrap();
     gsgp_cfg.grow_terminal_prob = Some(0.5);
     gsgp_cfg.erc_range = Some((-3.0, 3.0));

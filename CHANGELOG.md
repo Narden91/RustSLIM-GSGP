@@ -1,11 +1,13 @@
 # Changelog
 
-All notable changes to `slim_gsgp` (`RustSLIM-GSGP`) are documented in this file.
+All notable changes to FLORA (crate `flora-gp`) are documented in this file. Entries up to 0.6.0 use the
+earlier names `slim_gsgp` (crate) and `slim_campaign` (CLI).
 
 ## Version Overview
 
 | Version | Date | Focus | Highlights |
 | --- | --- | --- | --- |
+| **0.7.0** | Unreleased | FLORA rename | The crate `slim_gsgp` becomes `flora-gp` (imported as `flora`), and the CLI `slim_campaign` becomes `flora`. |
 | **0.6.0** | 2026-12-28 | Campaign, scaling, and numerical fixes | Filtered and parallel campaign runs keep correct rows, early-stopping thresholds and training objectives use original target units, scalers treat rounding noise as constant, oversized settings return errors, and a results revision in `execution_params_hash` stops the reuse of older runs. |
 | **0.5.0** | 2026-12-27 | Algorithmic search upgrades, cross-entropy objectives, and multi-dataset rank tests | Dimension-invariant `Grow` sampling (`TreeGrowOptions::grow_terminal_prob`), continuous ERCs (`erc_range`), `LogLoss` / `BalancedLogLoss` fitness objectives, leakage-free max-margin Youden thresholding (`ThresholdStrategy::Youden`), pure-Rust `friedman_test` + `split_aggregated_pairwise` + `per_dataset` campaign analysis, additive SLIM bounded least-squares step fitting + block replacement (`SlimStepStrategy`) + `informed_deflate`, GP covariant parsimony (`covariant_parsimony`) and Gaussian constant mutation (`p_const_mutate`), and trimmed integration test suite. |
 | **0.4.0** | 2026-12-26 | Empirical campaign fixes, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, updated sweep configs/templates, and `results*` ignore rules. |
@@ -14,6 +16,16 @@ All notable changes to `slim_gsgp` (`RustSLIM-GSGP`) are documented in this file
 | **0.1.0** | 2026-12-16 – 2026-12-19 | Core pure-Rust solvers and experiment infrastructure | Standard GP, Standard GSGP, all six SLIM-GSGP variants, thread-count-invariant determinism, SIMD kernels, binary classification with SMOTE and scaling, SLIM explainability with LOO ablation, Search Trajectory Networks, and initial `slim_campaign` runner. |
 
 ---
+
+## [0.7.0] - Unreleased
+
+### Changed
+
+- **Breaking: the project now uses the name FLORA in code**
+  - The crate `slim_gsgp` is now published as `flora-gp` and imported as `flora`. Replace `use slim_gsgp::` with `use flora::`.
+  - The CLI executable `slim_campaign` is now `flora`. Subcommands and options are unchanged.
+  - The internal worker variable `SLIM_CAMPAIGN_IN_WORKER` is now `FLORA_IN_WORKER`.
+  - The GitHub repository `RustSLIM-GSGP` is now `flora-gp`.
 
 ## [0.6.0] - 2026-12-28
 

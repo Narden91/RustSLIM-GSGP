@@ -34,6 +34,7 @@ The solver maximizes `r2` and minimizes the other objectives. `mae_int` rounds p
 | `gp_covariant_parsimony` | `false` | Poli & McPhee scale-free parsimony pressure (valid for `gp` only) |
 | `slim_step_strategy` | `uniform` | SLIM step sizing: `uniform`, `fitted`, or `fitted_with_replacement` (additive `SLIM+` with `rmse` or `mse` only) |
 | `slim_informed_deflate` | `false` | Evaluate up to 2 candidate block removals during SLIM deflate and keep the better one (`slim` only) |
+| `precision` | `f64` | Working numerical precision during search: `f64` (default, omitted from serialized JSON so default hashes stay unchanged) or `f32` (32-bit evaluation and semantic storage with `f64` fitness reduction) |
 
 ## Algorithm
 
@@ -80,32 +81,32 @@ For binary classification, find the training and test confusion matrices in `res
 
 ## Commands
 
-Use the [CLI](cli.md) executable on your path or replace `slim_campaign` with `cargo run --release --`.
+Use the [CLI](cli.md) executable on your path or replace `flora` with `cargo run --release --`.
 
 ```sh
 # Write a sweep config with generation history
-slim_campaign init-config --template regression-sweep --data-dir ./data/regression --out-dir ./results/demo --config ./demo.json
+flora init-config --template regression-sweep --data-dir ./data/regression --out-dir ./results/demo --config ./demo.json
 
 # Validate a config and print expanded run counts
-slim_campaign inspect-config --config configs/regression_sweep.json
+flora inspect-config --config configs/regression_sweep.json
 
 # Run one experiment or a sweep
-slim_campaign run --config configs/regression_slim.json
-slim_campaign run --config configs/regression_sweep.json --workers 6 --mode multiprocess
+flora run --config configs/regression_slim.json
+flora run --config configs/regression_sweep.json --workers 6 --mode multiprocess
 
 # Run one experiment and dataset slice while sharing a common splits directory
-slim_campaign inspect-config --config configs/regression_sweep.json --experiment slim_regression --dataset airfoil --primary-experiment-only
-slim_campaign run --config configs/regression_sweep.json --experiment slim_regression --dataset airfoil --primary-experiment-only --splits-dir ./results/splits --out-dir ./results/slim_airfoil
+flora inspect-config --config configs/regression_sweep.json --experiment slim_regression --dataset airfoil --primary-experiment-only
+flora run --config configs/regression_sweep.json --experiment slim_regression --dataset airfoil --primary-experiment-only --splits-dir ./results/splits --out-dir ./results/slim_airfoil
 
 # Check live progress from manifest.json and attempts.jsonl
-slim_campaign status --out-dir ./results/campaigns/regression_sweep
+flora status --out-dir ./results/campaigns/regression_sweep
 
 # Compute descriptive statistics and paired Wilcoxon + Holm-Bonferroni tables (optionally select --metric)
-slim_campaign analyze ./results/campaigns/regression_sweep
-slim_campaign analyze ./results/campaigns/regression_sweep --metric test_r2
+flora analyze ./results/campaigns/regression_sweep
+flora analyze ./results/campaigns/regression_sweep --metric test_r2
 
 # Print CLI version
-slim_campaign --version
+flora --version
 ```
 
-Run `slim_campaign <subcommand> --help` for all flags.
+Run `flora <subcommand> --help` for all flags.

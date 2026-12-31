@@ -1,7 +1,5 @@
 use super::*;
-use slim_gsgp::{
-    gp::gp_pedigree, slim::slim_block_limit, GpIndividual, GsgpNode, GsgpTree, SlimIndividual,
-};
+use flora::{gp::gp_pedigree, slim::slim_block_limit, GsgpNode};
 use std::error::Error;
 
 type Checked<T> = Result<T, Box<dyn Error>>;
@@ -27,21 +25,13 @@ enum Model {
 }
 
 impl Model {
-    fn predict(&self, x: &Matrix) -> slim_gsgp::Result<Vec<f64>> {
+    fn predict(&self, x: &Matrix) -> flora::Result<Vec<f64>> {
         match self {
             Self::Gp(m) => m.predict(x),
             Self::Gsgp(m) => m.predict(x),
             Self::Slim(m) => m.predict(x),
         }
     }
-}
-
-fn counted(calls: &Arc<AtomicUsize>) -> FitnessMetric {
-    let c = Arc::clone(calls);
-    FitnessMetric::custom("counted_rmse", move |actual, predicted| {
-        c.fetch_add(1, Ordering::Relaxed);
-        rmse(actual, predicted)
-    })
 }
 
 #[derive(Serialize)]
@@ -78,10 +68,17 @@ fn compare_restart(
         fitness_function: counted(&calls),
         test_elite: false,
         log_level: LogLevel::None,
-        n_jobs: 1,
         ..Default::default()
     };
-    let fresh = gp_with_observer(data.0, data.1, None, None, &cfg, |_| {})?;
+    let fresh = gp_run(
+        data.0,
+        data.1,
+        &cfg,
+        RunOptions::<GpIndividual>::new()
+            .with_record_test(true)
+            .with_observer(&mut |_, _| ControlFlow::Continue(())),
+    )?
+    .model;
     let extra_calls = trace[prefix + 39].calls - trace[prefix].calls;
     if extra_calls != 1521 || calls.load(Ordering::Relaxed) != extra_calls {
         return Err("restart budget mismatch".into());
@@ -155,7 +152,6 @@ fn trial(arm: Arm, control: Control, data: u64, seed: u64) -> Checked<Record> {
                 fitness_function: metric,
                 test_elite: false,
                 log_level: LogLevel::None,
-                n_jobs: 1,
                 ..Default::default()
             };
             if arm == Arm::Depth {
@@ -185,7 +181,6 @@ fn trial(arm: Arm, control: Control, data: u64, seed: u64) -> Checked<Record> {
                 reconstruct: true,
                 test_elite: false,
                 log_level: LogLevel::None,
-                n_jobs: 1,
                 ..Default::default()
             };
             if arm == Arm::Step {
@@ -194,9 +189,17 @@ fn trial(arm: Arm, control: Control, data: u64, seed: u64) -> Checked<Record> {
             if arm == Arm::Crossover {
                 cfg.p_xo = 0.2;
             }
-            gsgp_with_observer(&x, &y, None, None, &cfg, |s| {
-                save(Model::Gsgp(s.elite.clone()))
-            })?;
+            let _ = gsgp_run(
+                &x,
+                &y,
+                &cfg,
+                RunOptions::<GsgpTree>::new()
+                    .with_record_test(true)
+                    .with_observer(&mut |s, _| {
+                        save(Model::Gsgp(s.elite.clone()));
+                        ControlFlow::Continue(())
+                    }),
+            )?;
         }
         Arm::Slim | Arm::Inflation | Arm::Cap => {
             let mut cfg = SlimConfig {
@@ -205,10 +208,8 @@ fn trial(arm: Arm, control: Control, data: u64, seed: u64) -> Checked<Record> {
                 init_depth: 4,
                 seed,
                 fitness_function: metric,
-                reconstruct: true,
                 test_elite: false,
                 log_level: LogLevel::None,
-                n_jobs: 1,
                 ..Default::default()
             };
             if arm == Arm::Inflation {

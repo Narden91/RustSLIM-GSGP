@@ -1,7 +1,103 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::str::FromStr;
 use std::sync::Arc;
+
+/// Implements canonical string formatting (`as_str`/`name` + [`fmt::Display`]) and optional
+/// ASCII case-insensitive parsing ([`std::str::FromStr`] and inherent `from_name`) for a unit enum.
+macro_rules! string_enum {
+    (
+        $ty:ty,
+        $(#[$to_str_doc:meta])*
+        to_str = $to_str:ident,
+        variants = {
+            $($variant:ident => $canonical:literal),* $(,)?
+        }
+    ) => {
+        impl $ty {
+            $(#[$to_str_doc])*
+            #[inline]
+            #[must_use]
+            pub const fn $to_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $canonical,)*
+                }
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.$to_str())
+            }
+        }
+    };
+    (
+        $ty:ty,
+        $(#[$to_str_doc:meta])*
+        to_str = $to_str:ident,
+        err = ($err_prefix:literal, $expected:literal),
+        variants = {
+            $($variant:ident => $canonical:literal $(| $alias:literal)*),* $(,)?
+        }
+    ) => {
+        crate::types::string_enum!(
+            $ty,
+            $(#[$to_str_doc])*
+            to_str = $to_str,
+            variants = {
+                $($variant => $canonical),*
+            }
+        );
+
+        impl std::str::FromStr for $ty {
+            type Err = crate::types::SlimError;
+
+            fn from_str(input: &str) -> crate::types::Result<Self> {
+                $(
+                    if input.eq_ignore_ascii_case($canonical)
+                        $(|| input.eq_ignore_ascii_case($alias))*
+                    {
+                        return Ok(Self::$variant);
+                    }
+                )*
+                let prefix = $err_prefix;
+                let expected = $expected;
+                Err(crate::types::SlimError::InvalidConfig(format!(
+                    "{prefix} '{input}'; expected {expected}"
+                )))
+            }
+        }
+    };
+    (
+        $ty:ty,
+        $(#[$to_str_doc:meta])*
+        to_str = $to_str:ident,
+        $(#[$from_doc:meta])*
+        from_name = $from_name:ident,
+        err = ($err_prefix:literal, $expected:literal),
+        variants = {
+            $($variant:ident => $canonical:literal $(| $alias:literal)*),* $(,)?
+        }
+    ) => {
+        crate::types::string_enum!(
+            $ty,
+            $(#[$to_str_doc])*
+            to_str = $to_str,
+            err = ($err_prefix, $expected),
+            variants = {
+                $($variant => $canonical $(| $alias)*),*
+            }
+        );
+
+        impl $ty {
+            $(#[$from_doc])*
+            pub fn $from_name(name: &str) -> crate::types::Result<Self> {
+                <Self as std::str::FromStr>::from_str(name)
+            }
+        }
+    };
+}
+
+pub(crate) use string_enum;
 
 /// Lower bound applied when clamping evaluated tree and individual semantics.
 pub const CLAMP_MIN: f64 = -1e12;
@@ -34,20 +130,10 @@ impl Precision {
         matches!(self, Self::F64)
     }
 
-    /// Returns the canonical lowercase identifier (`"f64"` or `"f32"`).
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::F64 => "f64",
-            Self::F32 => "f32",
-        }
-    }
-
     /// Size in bytes of one semantic scalar element (`8` for `F64`, `4` for `F32`).
     #[inline]
     #[must_use]
-    pub const fn scalar_bytes(self) -> usize {
+    pub(crate) const fn scalar_bytes(self) -> usize {
         match self {
             Self::F64 => std::mem::size_of::<f64>(),
             Self::F32 => std::mem::size_of::<f32>(),
@@ -55,27 +141,16 @@ impl Precision {
     }
 }
 
-impl fmt::Display for Precision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum!(
+    Precision,
+    /// Returns the canonical lowercase identifier (`"f64"` or `"f32"`).
+    to_str = as_str,
+    err = ("unknown precision", "f64 or f32"),
+    variants = {
+        F64 => "f64" | "float64",
+        F32 => "f32" | "float32",
     }
-}
-
-impl FromStr for Precision {
-    type Err = SlimError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        if s.eq_ignore_ascii_case("f64") || s.eq_ignore_ascii_case("float64") {
-            Ok(Self::F64)
-        } else if s.eq_ignore_ascii_case("f32") || s.eq_ignore_ascii_case("float32") {
-            Ok(Self::F32)
-        } else {
-            Err(SlimError::InvalidConfig(format!(
-                "unknown precision '{s}'; expected f64 or f32"
-            )))
-        }
-    }
-}
+);
 
 /// Library result alias.
 pub type Result<T> = std::result::Result<T, SlimError>;
@@ -487,34 +562,6 @@ impl FunctionOp {
         2
     }
 
-    /// Returns the canonical lowercase operator name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Subtract => "subtract",
-            Self::Multiply => "multiply",
-            Self::Divide => "divide",
-        }
-    }
-
-    /// Parses a [`FunctionOp`] from its case-insensitive name.
-    pub fn from_name(name: &str) -> Result<Self> {
-        if name.eq_ignore_ascii_case("add") {
-            Ok(Self::Add)
-        } else if name.eq_ignore_ascii_case("subtract") {
-            Ok(Self::Subtract)
-        } else if name.eq_ignore_ascii_case("multiply") {
-            Ok(Self::Multiply)
-        } else if name.eq_ignore_ascii_case("divide") {
-            Ok(Self::Divide)
-        } else {
-            Err(SlimError::InvalidConfig(format!(
-                "unknown tree function '{name}'; expected add, subtract, multiply, or divide"
-            )))
-        }
-    }
-
     /// Returns the default set containing all four binary arithmetic operators.
     #[must_use]
     pub fn default_set() -> Vec<Self> {
@@ -522,19 +569,20 @@ impl FunctionOp {
     }
 }
 
-impl fmt::Display for FunctionOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+string_enum!(
+    FunctionOp,
+    /// Returns the canonical lowercase operator name.
+    to_str = name,
+    /// Parses a [`FunctionOp`] from its case-insensitive name.
+    from_name = from_name,
+    err = ("unknown tree function", "add, subtract, multiply, or divide"),
+    variants = {
+        Add => "add",
+        Subtract => "subtract",
+        Multiply => "multiply",
+        Divide => "divide",
     }
-}
-
-impl FromStr for FunctionOp {
-    type Err = SlimError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::from_name(s)
-    }
-}
+);
 
 /// Built-in scalar fitness metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -552,57 +600,28 @@ pub enum FitnessKind {
 }
 
 impl FitnessKind {
-    /// Returns the canonical lowercase metric name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Rmse => "rmse",
-            Self::Mse => "mse",
-            Self::Mae => "mae",
-            Self::MaeInt => "mae_int",
-            Self::R2 => "r2",
-        }
-    }
-
     /// Returns whether this metric is minimized (`true`) or maximized (`false`) by default.
     #[must_use]
     pub const fn default_minimization(self) -> bool {
         !matches!(self, Self::R2)
     }
+}
 
+string_enum!(
+    FitnessKind,
+    /// Returns the canonical lowercase metric name.
+    to_str = name,
     /// Parses a [`FitnessKind`] from its case-insensitive name.
-    pub fn from_name(name: &str) -> Result<Self> {
-        if name.eq_ignore_ascii_case("rmse") {
-            Ok(Self::Rmse)
-        } else if name.eq_ignore_ascii_case("mse") {
-            Ok(Self::Mse)
-        } else if name.eq_ignore_ascii_case("mae") {
-            Ok(Self::Mae)
-        } else if name.eq_ignore_ascii_case("mae_int") {
-            Ok(Self::MaeInt)
-        } else if name.eq_ignore_ascii_case("r2") {
-            Ok(Self::R2)
-        } else {
-            Err(SlimError::InvalidConfig(format!(
-                "unknown fitness function '{name}'; expected rmse, mse, mae, mae_int, or r2"
-            )))
-        }
+    from_name = from_name,
+    err = ("unknown fitness function", "rmse, mse, mae, mae_int, or r2"),
+    variants = {
+        Rmse => "rmse",
+        Mse => "mse",
+        Mae => "mae",
+        MaeInt => "mae_int",
+        R2 => "r2",
     }
-}
-
-impl fmt::Display for FitnessKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl FromStr for FitnessKind {
-    type Err = SlimError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::from_name(s)
-    }
-}
+);
 
 /// Thread-safe custom fitness callback type.
 pub type CustomFitnessFn = Arc<dyn Fn(&[f64], &[f64]) -> f64 + Send + Sync>;
@@ -807,46 +826,19 @@ pub enum InitializerKind {
     Full,
 }
 
-impl InitializerKind {
+string_enum!(
+    InitializerKind,
     /// Returns the canonical lowercase initializer name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Rhh => "rhh",
-            Self::Grow => "grow",
-            Self::Full => "full",
-        }
-    }
-
+    to_str = name,
     /// Parses an [`InitializerKind`] from its case-insensitive name.
-    pub fn from_name(name: &str) -> Result<Self> {
-        if name.eq_ignore_ascii_case("rhh") {
-            Ok(Self::Rhh)
-        } else if name.eq_ignore_ascii_case("grow") {
-            Ok(Self::Grow)
-        } else if name.eq_ignore_ascii_case("full") {
-            Ok(Self::Full)
-        } else {
-            Err(SlimError::InvalidConfig(format!(
-                "unknown initializer '{name}'; expected rhh, grow, or full"
-            )))
-        }
+    from_name = from_name,
+    err = ("unknown initializer", "rhh, grow, or full"),
+    variants = {
+        Rhh => "rhh",
+        Grow => "grow",
+        Full => "full",
     }
-}
-
-impl fmt::Display for InitializerKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl FromStr for InitializerKind {
-    type Err = SlimError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::from_name(s)
-    }
-}
+);
 
 /// Aggregation operator across SLIM individual blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -866,22 +858,17 @@ impl SlimOperator {
             Self::Mul => "*",
         }
     }
+}
 
+string_enum!(
+    SlimOperator,
     /// Returns the canonical lowercase operator name (`"sum"` or `"mul"`).
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Sum => "sum",
-            Self::Mul => "mul",
-        }
+    to_str = name,
+    variants = {
+        Sum => "sum",
+        Mul => "mul",
     }
-}
-
-impl fmt::Display for SlimOperator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+);
 
 /// The six SLIM-GSGP variants matching `check_slim_version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -901,43 +888,9 @@ pub enum SlimVersion {
 }
 
 impl SlimVersion {
-    /// Parses a [`SlimVersion`] from its ASCII case-insensitive variant string.
-    pub fn from_name(name: &str) -> Result<Self> {
-        if name.eq_ignore_ascii_case("SLIM+SIG2") {
-            Ok(Self::PlusSig2)
-        } else if name.eq_ignore_ascii_case("SLIM*SIG2") {
-            Ok(Self::MulSig2)
-        } else if name.eq_ignore_ascii_case("SLIM+SIG1") {
-            Ok(Self::PlusSig1)
-        } else if name.eq_ignore_ascii_case("SLIM*SIG1") {
-            Ok(Self::MulSig1)
-        } else if name.eq_ignore_ascii_case("SLIM+ABS") {
-            Ok(Self::PlusAbs)
-        } else if name.eq_ignore_ascii_case("SLIM*ABS") {
-            Ok(Self::MulAbs)
-        } else {
-            Err(SlimError::InvalidConfig(format!(
-                "invalid SLIM configuration '{name}'; expected SLIM+SIG2, SLIM*SIG2, SLIM+SIG1, SLIM*SIG1, SLIM+ABS, or SLIM*ABS"
-            )))
-        }
-    }
-
-    /// Returns the canonical uppercase SLIM variant string (for example, `"SLIM+SIG2"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PlusSig2 => "SLIM+SIG2",
-            Self::MulSig2 => "SLIM*SIG2",
-            Self::PlusSig1 => "SLIM+SIG1",
-            Self::MulSig1 => "SLIM*SIG1",
-            Self::PlusAbs => "SLIM+ABS",
-            Self::MulAbs => "SLIM*ABS",
-        }
-    }
-
     /// Returns a lowercase, Windows- and shell-safe directory slug (for example, `"plus_sig2"`).
     #[must_use]
-    pub const fn dir_slug(self) -> &'static str {
+    pub(crate) const fn dir_slug(self) -> &'static str {
         match self {
             Self::PlusSig2 => "plus_sig2",
             Self::MulSig2 => "mul_sig2",
@@ -973,21 +926,27 @@ impl SlimVersion {
     }
 }
 
-impl fmt::Display for SlimVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum!(
+    SlimVersion,
+    /// Returns the canonical uppercase SLIM variant string (for example, `"SLIM+SIG2"`).
+    to_str = as_str,
+    /// Parses a [`SlimVersion`] from its ASCII case-insensitive variant string.
+    from_name = from_name,
+    err = (
+        "invalid SLIM configuration",
+        "SLIM+SIG2, SLIM*SIG2, SLIM+SIG1, SLIM*SIG1, SLIM+ABS, or SLIM*ABS"
+    ),
+    variants = {
+        PlusSig2 => "SLIM+SIG2",
+        MulSig2 => "SLIM*SIG2",
+        PlusSig1 => "SLIM+SIG1",
+        MulSig1 => "SLIM*SIG1",
+        PlusAbs => "SLIM+ABS",
+        MulAbs => "SLIM*ABS",
     }
-}
+);
 
-impl FromStr for SlimVersion {
-    type Err = SlimError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::from_name(s)
-    }
-}
-
-/// CSV logging verbosity level (`0..=4`), matching `slim_gsgp`.
+/// CSV logging verbosity level (`0..=4`), matching the Python `slim_gsgp` library.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -1029,13 +988,13 @@ impl LogLevel {
 
     /// Returns `true` when diversity and fitness standard deviation columns are recorded.
     #[must_use]
-    pub const fn logs_diversity(self) -> bool {
+    pub(crate) const fn logs_diversity(self) -> bool {
         matches!(self, Self::Diversity | Self::Full)
     }
 
     /// Returns `true` when per-individual node counts and fitnesses are recorded.
     #[must_use]
-    pub const fn logs_population(self) -> bool {
+    pub(crate) const fn logs_population(self) -> bool {
         matches!(self, Self::Population | Self::Full)
     }
 }
@@ -1157,11 +1116,34 @@ mod tests {
 
     #[test]
     fn enums_support_standard_traits_and_case_insensitive_parsing() {
+        assert_eq!("F64".parse::<Precision>().unwrap(), Precision::F64);
+        assert_eq!("float64".parse::<Precision>().unwrap(), Precision::F64);
+        assert_eq!("F32".parse::<Precision>().unwrap(), Precision::F32);
+        assert_eq!("Float32".parse::<Precision>().unwrap(), Precision::F32);
+        assert_eq!(Precision::F64.to_string(), "f64");
+        assert_eq!(Precision::F32.to_string(), "f32");
+        assert_eq!(
+            "fp16".parse::<Precision>().unwrap_err(),
+            SlimError::InvalidConfig("unknown precision 'fp16'; expected f64 or f32".into())
+        );
+
         assert_eq!("ADD".parse::<FunctionOp>().unwrap(), FunctionOp::Add);
         assert_eq!(FunctionOp::Divide.to_string(), "divide");
+        assert_eq!(
+            FunctionOp::from_name("pow").unwrap_err(),
+            SlimError::InvalidConfig(
+                "unknown tree function 'pow'; expected add, subtract, multiply, or divide".into()
+            )
+        );
 
         assert_eq!("r2".parse::<FitnessKind>().unwrap(), FitnessKind::R2);
         assert_eq!(FitnessKind::R2.to_string(), "r2");
+        assert_eq!(
+            FitnessKind::from_name("huber").unwrap_err(),
+            SlimError::InvalidConfig(
+                "unknown fitness function 'huber'; expected rmse, mse, mae, mae_int, or r2".into()
+            )
+        );
         assert!(!FitnessKind::R2.default_minimization());
         assert!(FitnessKind::Rmse.default_minimization());
         assert_eq!(
@@ -1179,6 +1161,12 @@ mod tests {
             InitializerKind::Rhh
         );
         assert_eq!(InitializerKind::Full.to_string(), "full");
+        assert_eq!(
+            InitializerKind::from_name("ptc2").unwrap_err(),
+            SlimError::InvalidConfig(
+                "unknown initializer 'ptc2'; expected rhh, grow, or full".into()
+            )
+        );
 
         assert_eq!(SlimOperator::Sum.to_string(), "sum");
         assert_eq!(SlimOperator::Mul.to_string(), "mul");
@@ -1191,7 +1179,12 @@ mod tests {
             "slim*abs".parse::<SlimVersion>().unwrap(),
             SlimVersion::MulAbs
         );
-        assert!(SlimVersion::from_name("slim+unknown").is_err());
+        assert_eq!(
+            SlimVersion::from_name("slim+unknown").unwrap_err(),
+            SlimError::InvalidConfig(
+                "invalid SLIM configuration 'slim+unknown'; expected SLIM+SIG2, SLIM*SIG2, SLIM+SIG1, SLIM*SIG1, SLIM+ABS, or SLIM*ABS".into()
+            )
+        );
 
         assert_eq!(LogLevel::default(), LogLevel::None);
         assert!(LogLevel::None < LogLevel::Basic);

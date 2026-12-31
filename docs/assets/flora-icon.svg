@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="14.25 8 106 106" width="128" height="128" role="img" aria-label="FLORA">
+  <!-- F as a GP tree: trunk and two branches -->
+  <path d="M34,88 V46 Q34,30 50,30 H78 M34,84 Q34,68 50,68 H66" fill="none" stroke="#46788E" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Root node: rust disc with a multiplication sign cut out -->
+  <path d="M34,88 A11.5,11.5 0 1 1 33.99,88 Z M31.53,103.53 L34.00,101.06 L36.47,103.53 L38.03,101.97 L35.56,99.50 L38.03,97.03 L36.47,95.47 L34.00,97.94 L31.53,95.47 L29.97,97.03 L32.44,99.50 L29.97,101.97 Z" fill="#C84B31" fill-rule="evenodd"/>
+  <!-- Leaf nodes -->
+  <path d="M76,37 C74,17 88,9 112,11 C112,33 98,43 76,37 Z" fill="#97B319"/>
+  <path d="M64,75 C62,55 76,47 100,49 C100,71 86,81 64,75 Z" fill="#97B319"/>
+</svg>

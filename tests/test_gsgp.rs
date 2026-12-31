@@ -1,28 +1,13 @@
-use slim_gsgp::fitness::rmse;
-use slim_gsgp::gsgp::{
-    gsgp, gsgp_with_observer, gsgp_with_validation_and_observer_and_stats, GsgpConfig, GsgpMutator,
-    GsgpTree,
-};
-use slim_gsgp::{
-    EarlyStoppingConfig, FitnessKind, FitnessMetric, InitializerKind, LogLevel, Matrix, SlimError,
-    StopReason, CLAMP_MAX, CLAMP_MIN,
+mod common;
+
+use common::{assert_slices_close, temp_dir, tiny_data};
+use flora::fitness::rmse;
+use flora::gsgp::{gsgp, gsgp_run, GsgpConfig, GsgpMutator, GsgpTree};
+use flora::{
+    EarlyStoppingConfig, FitnessKind, FitnessMetric, InitializerKind, LogLevel, Matrix, RunOptions,
+    RunOutcome, SlimError, StopReason, CLAMP_MAX, CLAMP_MIN,
 };
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "slim_gsgp_test_gsgp_{label}_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    dir
-}
 
 fn synthetic_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
     let x_train = Matrix::from_rows(&[
@@ -50,14 +35,6 @@ fn synthetic_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
     (x_train, y_train, x_test, y_test)
 }
 
-fn dummy_small_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
-    let x_train = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
-    let y_train = vec![1.0, 0.0];
-    let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![7.0, 8.0]]).unwrap();
-    let y_test = vec![1.0, 0.0];
-    (x_train, y_train, x_test, y_test)
-}
-
 fn base_fast_config() -> GsgpConfig {
     GsgpConfig {
         pop_size: 20,
@@ -69,26 +46,9 @@ fn base_fast_config() -> GsgpConfig {
     }
 }
 
-fn assert_slices_close(actual: &[f64], expected: &[f64], tol: f64, ctx: &str) {
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "{ctx}: length mismatch ({} vs {})",
-        actual.len(),
-        expected.len()
-    );
-    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (a - e).abs() <= tol,
-            "{ctx}: index {i}: actual={a}, expected={e}, diff={}",
-            (a - e).abs()
-        );
-    }
-}
-
 #[test]
 fn test_gsgp_valid_inputs() {
-    let (x_train, y_train, _, _) = dummy_small_data();
+    let (x_train, y_train, _, _) = tiny_data();
     let cfg = GsgpConfig {
         n_iter: 3,
         pop_size: 20,
@@ -104,7 +64,7 @@ fn test_gsgp_valid_inputs() {
 
 #[test]
 fn test_gsgp_rejects_invalid_shapes_and_configs() {
-    let (x_train, y_train, x_test, y_test) = dummy_small_data();
+    let (x_train, y_train, x_test, y_test) = tiny_data();
     let valid = base_fast_config();
 
     // Shape mismatches.
@@ -130,105 +90,56 @@ fn test_gsgp_rejects_invalid_shapes_and_configs() {
     ));
 
     // Invalid hyperparameters.
-    let mut bad = valid.clone();
-    bad.pop_size = 0;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.n_iter = 0;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.init_depth = 1;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    for prob_const in [-0.1, 1.5, f64::NAN] {
+    let bad_cases: &[common::MutCase<GsgpConfig>] = &[
+        ("pop_size=0", |c| c.pop_size = 0),
+        ("n_iter=0", |c| c.n_iter = 0),
+        ("init_depth=1", |c| c.init_depth = 1),
+        ("prob_const<0", |c| c.prob_const = -0.1),
+        ("prob_const>1", |c| c.prob_const = 1.5),
+        ("prob_const=NaN", |c| c.prob_const = f64::NAN),
+        ("p_xo<0", |c| c.p_xo = -0.1),
+        ("p_xo>1", |c| c.p_xo = 1.5),
+        ("p_xo=NaN", |c| c.p_xo = f64::NAN),
+        ("p_xo=Inf", |c| c.p_xo = f64::INFINITY),
+        ("ms_lower>ms_upper", |c| {
+            c.ms_lower = 1.0;
+            c.ms_upper = 0.5;
+        }),
+        ("ms_lower=NaN", |c| {
+            c.ms_lower = f64::NAN;
+            c.ms_upper = 1.0;
+        }),
+        ("ms_upper=Inf", |c| {
+            c.ms_lower = 0.0;
+            c.ms_upper = f64::INFINITY;
+        }),
+        ("empty tree_functions", |c| c.tree_functions.clear()),
+        ("empty tree_constants", |c| c.tree_constants.clear()),
+        ("nan tree_constants", |c| {
+            c.tree_constants = vec![1.0, f64::NAN];
+        }),
+        ("n_jobs=0", |c| c.n_jobs = 0),
+        ("tournament_size=1", |c| c.tournament_size = 1),
+        ("elitism n_elites=0", |c| {
+            c.elitism = true;
+            c.n_elites = 0;
+        }),
+        ("elitism n_elites>pop", |c| {
+            c.elitism = true;
+            c.n_elites = c.pop_size + 1;
+        }),
+    ];
+    for &(label, mutate) in bad_cases {
         let mut bad = valid.clone();
-        bad.prob_const = prob_const;
-        assert!(matches!(
-            gsgp(&x_train, &y_train, None, None, &bad),
-            Err(SlimError::InvalidConfig(_))
-        ));
+        mutate(&mut bad);
+        assert!(
+            matches!(
+                gsgp(&x_train, &y_train, None, None, &bad),
+                Err(SlimError::InvalidConfig(_))
+            ),
+            "expected InvalidConfig for {label}"
+        );
     }
-
-    for p_xo in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
-        let mut bad = valid.clone();
-        bad.p_xo = p_xo;
-        assert!(matches!(
-            gsgp(&x_train, &y_train, None, None, &bad),
-            Err(SlimError::InvalidConfig(_))
-        ));
-    }
-
-    for (lo, hi) in [(1.0, 0.5), (f64::NAN, 1.0), (0.0, f64::INFINITY)] {
-        let mut bad = valid.clone();
-        bad.ms_lower = lo;
-        bad.ms_upper = hi;
-        assert!(matches!(
-            gsgp(&x_train, &y_train, None, None, &bad),
-            Err(SlimError::InvalidConfig(_))
-        ));
-    }
-
-    let mut bad = valid.clone();
-    bad.tree_functions.clear();
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.tree_constants.clear();
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.tree_constants = vec![1.0, f64::NAN];
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.n_jobs = 0;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.tournament_size = 1;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.elitism = true;
-    bad.n_elites = 0;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
-
-    let mut bad = valid.clone();
-    bad.elitism = true;
-    bad.n_elites = bad.pop_size + 1;
-    assert!(matches!(
-        gsgp(&x_train, &y_train, None, None, &bad),
-        Err(SlimError::InvalidConfig(_))
-    ));
 }
 
 #[test]
@@ -664,18 +575,21 @@ fn test_gsgp_semantic_clamping_prevents_prod_overflow_and_matches_all_evaluators
 
     let mut obs_last_preds: Option<Vec<f64>> = None;
     let mut obs_last_fit: Option<f64> = None;
-    let elite_obs = gsgp_with_observer(
+    let elite_obs = gsgp_run(
         &x_train,
         &y_train,
-        Some(&x_test),
-        Some(&y_test),
         &prod_cfg,
-        |snap| {
-            obs_last_preds = snap.elite_test_predictions.map(|s| s.to_vec());
-            obs_last_fit = snap.elite_test_fitness;
-        },
+        RunOptions::<GsgpTree>::new()
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                obs_last_preds = snap.elite_test_predictions.map(|s| s.to_vec());
+                obs_last_fit = snap.elite_test_fitness;
+                std::ops::ControlFlow::Continue(())
+            }),
     )
-    .unwrap();
+    .unwrap()
+    .model;
 
     assert!(elite_obs.clamped);
     assert!(elite_obs.fitness.unwrap().is_finite());
@@ -732,17 +646,20 @@ fn test_gsgp_semantic_clamping_prevents_prod_overflow_and_matches_all_evaluators
         ..GsgpConfig::default()
     };
     let mut unclamp_obs_preds: Option<Vec<f64>> = None;
-    let unclamp_elite = gsgp_with_observer(
+    let unclamp_elite = gsgp_run(
         &x_train,
         &y_train,
-        Some(&x_test),
-        Some(&y_test),
         &unclamp_cfg,
-        |snap| {
-            unclamp_obs_preds = snap.elite_test_predictions.map(|s| s.to_vec());
-        },
+        RunOptions::<GsgpTree>::new()
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                unclamp_obs_preds = snap.elite_test_predictions.map(|s| s.to_vec());
+                std::ops::ControlFlow::Continue(())
+            }),
     )
-    .unwrap();
+    .unwrap()
+    .model;
     assert!(!unclamp_elite.clamped);
     let unclamp_direct = unclamp_elite.predict(&x_test).unwrap();
     assert_slices_close(
@@ -796,14 +713,14 @@ fn test_gsgp_early_stopping_gen0_validation_patience_and_reconstruct_guard() {
         ..bad_frac
     };
     assert!(matches!(
-        gsgp_with_validation_and_observer_and_stats(
+        gsgp_run(
             &x_train,
             &y_train,
-            Some((&x_test, &y_test)),
-            None,
-            None,
             &bad_val_data,
-            |_, _| std::ops::ControlFlow::Continue(()),
+            RunOptions::<GsgpTree>::new()
+                .with_validation(&x_test, &y_test)
+                .with_record_test(true)
+                .with_observer(&mut |_, _| std::ops::ControlFlow::Continue(())),
         ),
         Err(SlimError::InvalidConfig(_))
     ));
@@ -821,17 +738,20 @@ fn test_gsgp_early_stopping_gen0_validation_patience_and_reconstruct_guard() {
         ..GsgpConfig::default()
     };
     let mut seen_gens = Vec::new();
-    let (gen0_elite, gen0_stats) = gsgp_with_validation_and_observer_and_stats(
+    let RunOutcome {
+        model: gen0_elite,
+        stats: gen0_stats,
+    } = gsgp_run(
         &x_train,
         &y_train,
-        None,
-        Some(&x_test),
-        Some(&y_test),
         &gen0_cfg,
-        |snap, _| {
-            seen_gens.push(snap.generation);
-            std::ops::ControlFlow::Continue(())
-        },
+        RunOptions::<GsgpTree>::new()
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                seen_gens.push(snap.generation);
+                std::ops::ControlFlow::Continue(())
+            }),
     )
     .unwrap();
     assert_eq!(gen0_stats.stop_reason, StopReason::TargetReached);
@@ -858,17 +778,20 @@ fn test_gsgp_early_stopping_gen0_validation_patience_and_reconstruct_guard() {
         ..GsgpConfig::default()
     };
     let mut last_snap_preds = None;
-    let (val_elite_1t, val_stats_1t) = gsgp_with_validation_and_observer_and_stats(
+    let RunOutcome {
+        model: val_elite_1t,
+        stats: val_stats_1t,
+    } = gsgp_run(
         &x_train,
         &y_train,
-        None,
-        Some(&x_test),
-        Some(&y_test),
         &val_cfg,
-        |snap, _| {
-            last_snap_preds = snap.elite_test_predictions.map(|s| s.to_vec());
-            std::ops::ControlFlow::Continue(())
-        },
+        RunOptions::<GsgpTree>::new()
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                last_snap_preds = snap.elite_test_predictions.map(|s| s.to_vec());
+                std::ops::ControlFlow::Continue(())
+            }),
     )
     .unwrap();
     assert_eq!(val_stats_1t.stop_reason, StopReason::PatienceExhausted);
@@ -876,17 +799,20 @@ fn test_gsgp_early_stopping_gen0_validation_patience_and_reconstruct_guard() {
     assert!(val_stats_1t.best_validation_fitness.is_some());
     assert!(val_stats_1t.best_generation <= 2);
 
-    let (val_elite_4t, val_stats_4t) = gsgp_with_validation_and_observer_and_stats(
+    let RunOutcome {
+        model: val_elite_4t,
+        stats: val_stats_4t,
+    } = gsgp_run(
         &x_train,
         &y_train,
-        None,
-        Some(&x_test),
-        Some(&y_test),
         &GsgpConfig {
             n_jobs: 4,
             ..val_cfg
         },
-        |_, _| std::ops::ControlFlow::Continue(()),
+        RunOptions::<GsgpTree>::new()
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |_, _| std::ops::ControlFlow::Continue(())),
     )
     .unwrap();
     assert_eq!(

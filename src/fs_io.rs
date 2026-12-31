@@ -4,6 +4,7 @@ use crate::types::{Result, SlimError};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -157,6 +158,88 @@ pub(crate) fn push_csv_escaped(buf: &mut String, field: &str) {
     }
 }
 
+/// Maps `-0.0` to `+0.0` while leaving all other values unchanged.
+#[inline]
+pub(crate) fn normalize_neg_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Appends `value` to a CSV buffer, normalizing `-0.0` to `0`.
+#[inline]
+pub(crate) fn push_csv_f64(buf: &mut String, value: f64) {
+    let v = normalize_neg_zero(value);
+    let _ = write!(buf, "{v}");
+}
+
+/// Appends `value` to a CSV buffer when `Some`, normalizing `-0.0` to `0`, or leaves the cell
+/// empty when `None`.
+#[inline]
+pub(crate) fn push_csv_opt_f64(buf: &mut String, value: Option<f64>) {
+    if let Some(v) = value {
+        push_csv_f64(buf, v);
+    }
+}
+
+/// Appends `text` to `out` escaped for a quoted DOT string.
+///
+/// `record_label` also escapes the characters that are special in record-shaped node labels.
+pub(crate) fn write_dot_escaped(text: &str, out: &mut String, record_label: bool) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' | '>' | '{' | '}' | '|' if record_label => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Implements documented `to_json_pretty` and atomic `save_json` methods for a
+/// [`Serialize`] type.
+macro_rules! impl_json_export {
+    ($ty:ty, $noun:literal $(,)?) => {
+        impl $ty {
+            #[doc = concat!(
+                "Serializes this ",
+                $noun,
+                " as a pretty-printed JSON string.\n\n",
+                "# Errors\n\n",
+                "Returns [`SlimError::Serialization`](crate::types::SlimError::Serialization) ",
+                "if JSON serialization fails.",
+            )]
+            pub fn to_json_pretty(&self) -> crate::types::Result<String> {
+                Ok(serde_json::to_string_pretty(self)?)
+            }
+
+            #[doc = concat!(
+                "Atomically writes this ",
+                $noun,
+                " as pretty-printed JSON to `path`.\n\n",
+                "Creates parent directories as needed and writes through a temporary sibling file.\n\n",
+                "# Errors\n\n",
+                "Returns [`SlimError::Serialization`](crate::types::SlimError::Serialization) on JSON ",
+                "encoding failure or [`SlimError::Io`](crate::types::SlimError::Io) on filesystem ",
+                "errors.",
+            )]
+            pub fn save_json(&self, path: &std::path::Path) -> crate::types::Result<()> {
+                crate::fs_io::save_json_atomic(path, self)
+            }
+        }
+    };
+}
+
+pub(crate) use impl_json_export;
+
 /// Lossless JSON serde adapter for `Option<f64>` preserving `NaN` and `±Infinity`.
 pub(crate) mod opt_f64_serde {
     use serde::de::{self, Unexpected, Visitor};
@@ -265,7 +348,7 @@ mod tests {
     fn temp_dir(label: &str) -> PathBuf {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "slim_gsgp_fs_io_{label}_{}_{}",
+            "flora_fs_io_{label}_{}_{}",
             std::process::id(),
             seq
         ));
@@ -273,11 +356,13 @@ mod tests {
         dir
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct OptF64Holder {
         #[serde(with = "opt_f64_serde")]
         val: Option<f64>,
     }
+
+    impl_json_export!(OptF64Holder, "optional float holder");
 
     #[test]
     fn opt_f64_serde_roundtrips_all_variants_and_rejects_invalid() {
@@ -377,6 +462,43 @@ mod tests {
         assert!(write_atomic(&target_dir, b"fail").is_err());
         assert_eq!(count_tmp_files(&nested), 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_csv_dot_and_json_export_helpers_work() {
+        assert!(ensure_parent_dir(Path::new("bare_filename.csv")).is_ok());
+
+        assert_eq!(normalize_neg_zero(-0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(normalize_neg_zero(0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(normalize_neg_zero(-2.5), -2.5);
+        assert!(normalize_neg_zero(f64::NAN).is_nan());
+
+        let mut csv = String::new();
+        push_csv_f64(&mut csv, -0.0);
+        csv.push(',');
+        push_csv_opt_f64(&mut csv, None);
+        csv.push(',');
+        push_csv_opt_f64(&mut csv, Some(-0.0));
+        csv.push(',');
+        push_csv_opt_f64(&mut csv, Some(1.5));
+        assert_eq!(csv, "0,,0,1.5");
+
+        let mut plain = String::new();
+        write_dot_escaped("a\\b\"c\nd\re\t<f>|{g}", &mut plain, false);
+        assert_eq!(plain, r#"a\\b\"c\nd\re\t<f>|{g}"#);
+
+        let mut record = String::new();
+        write_dot_escaped("<f>|{g}", &mut record, true);
+        assert_eq!(record, r"\<f\>\|\{g\}");
+
+        let dir = temp_dir("json_export");
+        let path = dir.join("holder.json");
+        let item = OptF64Holder { val: Some(42.0) };
+        let pretty = item.to_json_pretty().unwrap();
+        assert_eq!(serde_json::from_str::<OptF64Holder>(&pretty).unwrap(), item);
+        item.save_json(&path).unwrap();
+        assert_eq!(load_json::<OptF64Holder>(&path).unwrap(), item);
         let _ = fs::remove_dir_all(&dir);
     }
 }

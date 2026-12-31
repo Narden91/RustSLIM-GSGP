@@ -1,39 +1,21 @@
-use super::config::SlimConfig;
 use super::individual::SlimIndividual;
-use crate::algorithms::common::{FxHasher, ScratchPool, LARGE_N_FINE_GRAIN_ROWS};
 use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
-use crate::fitness::PreparedMetric;
-use crate::tree::{EvalScratch, ExprKey, ExprNode};
-use crate::types::{Matrix, Result, CLAMP_MAX, CLAMP_MIN};
+use crate::tree::EvalScratch;
+use crate::types::{CLAMP_MAX, CLAMP_MIN};
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
-use std::sync::Arc;
 
-type FxBuildHasher = BuildHasherDefault<FxHasher>;
-
-/// Reusable per-worker scratch buffers persisted across SLIM generations via [`ScratchPool`].
+/// Reusable per-worker scratch buffers persisted across SLIM generations via
+/// [`crate::algorithms::common::ScratchPool`].
 ///
 /// `tmp_buf`, `r_buf`, and `r_j_buf` remain empty (`0 B`) on standard uniform SLIM runs,
 /// allocating lazily only when `FittedInflate`/`ReplaceOnly` or custom-metric clamping runs.
+#[derive(Default)]
 pub(super) struct SlimWorkerScratch {
     pub(super) eval: EvalScratch,
     pub(super) tmp_buf: Vec<f64>,
     pub(super) clamp_buf: Vec<f64>,
     pub(super) r_buf: Vec<f64>,
     pub(super) r_j_buf: Vec<f64>,
-}
-
-impl SlimWorkerScratch {
-    pub(super) fn new() -> Self {
-        Self {
-            eval: EvalScratch::new(),
-            tmp_buf: Vec::new(),
-            clamp_buf: Vec::new(),
-            r_buf: Vec::new(),
-            r_j_buf: Vec::new(),
-        }
-    }
 }
 
 /// Population of SLIM-GSGP individuals at a single generation.
@@ -92,136 +74,134 @@ impl SlimPopulation {
             .iter()
             .fold(0usize, |acc, ind| acc.saturating_add(ind.nodes_count))
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn initialize_and_evaluate(
-        trees: Vec<ExprNode>,
-        train: (&Matrix, &[f64]),
-        x_test_active: Option<&Matrix>,
-        config: &SlimConfig,
-        metric: &PreparedMetric<'_>,
-        omit_block_train_semantics: bool,
-        pool: Option<&rayon::ThreadPool>,
-        scratch_pool: &mut ScratchPool<SlimWorkerScratch>,
-    ) -> Result<(Self, usize)> {
-        let (x_train, y_train) = train;
-        let version = config.slim_version;
-        let reconstruct = config.reconstruct;
-
-        // Exact within-generation deduplication of Gen-0 base trees (0.0 ULP bit-exact).
-        let mut seen: HashMap<&ExprKey, usize, FxBuildHasher> =
-            HashMap::with_capacity_and_hasher(trees.len(), FxBuildHasher::default());
-        let mut unique_indices: Vec<usize> = Vec::with_capacity(trees.len());
-        let mut tree_to_unique: Vec<usize> = Vec::with_capacity(trees.len());
-        for (i, expr) in trees.iter().enumerate() {
-            if let Some(&uid) = seen.get(ExprKey::from_ref(expr)) {
-                tree_to_unique.push(uid);
-            } else {
-                let uid = unique_indices.len();
-                seen.insert(ExprKey::from_ref(expr), uid);
-                unique_indices.push(i);
-                tree_to_unique.push(uid);
-            }
-        }
-        let n_unique = unique_indices.len();
-        let unique_refs: Vec<&ExprNode> = unique_indices.iter().map(|&i| &trees[i]).collect();
-
-        let max_len = (x_train.n_rows() >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
-        let evaluated = scratch_pool.try_map_with_max_len(
-            unique_refs,
-            pool,
-            max_len,
-            SlimWorkerScratch::new,
-            |w, expr| {
-                let mut train_vec = Vec::with_capacity(x_train.n_rows());
-                let fitness = expr.eval_into_and_score(
-                    x_train,
-                    y_train,
-                    metric,
-                    true,
-                    &mut w.eval,
-                    &mut train_vec,
-                    &mut w.clamp_buf,
-                )?;
-                let test_sem = match x_test_active {
-                    Some(xt) => Some(Arc::new(expr.eval_with_scratch(xt, &mut w.eval)?)),
-                    None => None,
-                };
-                Ok((Arc::new(train_vec), test_sem, fitness))
-            },
-        )?;
-
-        let mut individuals = Vec::with_capacity(trees.len());
-        for (expr, uid) in trees.into_iter().zip(tree_to_unique) {
-            let (ref train_sem, ref test_sem, fitness) = evaluated[uid];
-            individuals.push(SlimIndividual::from_base_shared(
-                version,
-                expr,
-                Arc::clone(train_sem),
-                test_sem.as_ref().map(Arc::clone),
-                fitness,
-                reconstruct,
-                omit_block_train_semantics,
-            ));
-        }
-        Ok((Self::new(individuals), n_unique))
+/// Computes population semantic diversity over clamped aggregated training semantics,
+/// borrowing shared `train_agg` slices zero-copy and falling back to aggregating blocks
+/// when `train_agg` is absent.
+pub(super) fn semantic_diversity_from_slice(
+    individuals: &[SlimIndividual],
+    pool: Option<&rayon::ThreadPool>,
+) -> f64 {
+    if individuals.len() <= 1 {
+        return 0.0;
     }
 
-    #[cfg(test)]
-    pub(super) fn initialize(
-        trees: Vec<ExprNode>,
-        x_train: &Matrix,
-        y_train: &[f64],
-        x_test_active: Option<&Matrix>,
-        config: &SlimConfig,
-        pool: Option<&rayon::ThreadPool>,
-    ) -> Result<Self> {
-        let prepared = PreparedMetric::prepare(&config.fitness_function, y_train);
-        let mut scratch_pool = ScratchPool::new();
-        Self::initialize_and_evaluate(
-            trees,
-            (x_train, y_train),
-            x_test_active,
-            config,
-            &prepared,
-            false,
-            pool,
-            &mut scratch_pool,
-        )
-        .map(|(pop, _)| pop)
-    }
-
-    #[cfg(test)]
-    pub(super) fn semantic_diversity(&self) -> f64 {
-        self.semantic_diversity_with_pool(None)
-    }
-
-    /// Computes population semantic diversity over clamped aggregated training semantics,
-    /// borrowing shared `train_agg` slices zero-copy and falling back to aggregating blocks
-    /// when `train_agg` is absent.
-    pub(super) fn semantic_diversity_with_pool(&self, pool: Option<&rayon::ThreadPool>) -> f64 {
-        if self.individuals.len() <= 1 {
-            return 0.0;
-        }
-
-        let semantics: Vec<Cow<'_, [f64]>> = self
-            .individuals
-            .iter()
-            .map(|ind| match ind.train_agg_slice() {
-                Some(slice) => Cow::Borrowed(slice),
-                None => Cow::Owned(ind.aggregated_train_semantics().unwrap_or_default()),
-            })
-            .collect();
-        let refs: Vec<&[f64]> = semantics.iter().map(Cow::as_ref).collect();
-        gsgp_pop_div_from_vectors_clamped_with_pool(&refs, CLAMP_MIN, CLAMP_MAX, pool)
-    }
+    let semantics: Vec<Cow<'_, [f64]>> = individuals
+        .iter()
+        .map(|ind| match ind.train_agg_slice() {
+            Some(slice) => Cow::Borrowed(slice),
+            None => Cow::Owned(ind.aggregated_train_semantics().unwrap_or_default()),
+        })
+        .collect();
+    let refs: Vec<&[f64]> = semantics.iter().map(Cow::as_ref).collect();
+    gsgp_pop_div_from_vectors_clamped_with_pool(&refs, CLAMP_MIN, CLAMP_MAX, pool)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FitnessKind, FitnessMetric, FunctionOp, SlimVersion};
+    use crate::algorithms::common::{dedup_exprs, ScratchPool, LARGE_N_FINE_GRAIN_ROWS};
+    use crate::algorithms::slim::config::SlimConfig;
+    use crate::fitness::PreparedMetric;
+    use crate::tree::ExprNode;
+    use crate::types::{FitnessKind, FitnessMetric, FunctionOp, Matrix, Result, SlimVersion};
     use crate::utils::cached_thread_pool;
+    use std::sync::Arc;
+
+    impl SlimPopulation {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn initialize_and_evaluate(
+            trees: Vec<ExprNode>,
+            train: (&Matrix, &[f64]),
+            x_test_active: Option<&Matrix>,
+            config: &SlimConfig,
+            metric: &PreparedMetric<'_>,
+            omit_block_train_semantics: bool,
+            pool: Option<&rayon::ThreadPool>,
+            scratch_pool: &mut ScratchPool<SlimWorkerScratch>,
+        ) -> Result<(Self, usize)> {
+            let (x_train, y_train) = train;
+            let version = config.slim_version;
+            let reconstruct = config.reconstruct;
+
+            // Exact within-generation deduplication of Gen-0 base trees (0.0 ULP bit-exact).
+            let (unique_indices, tree_to_unique) = dedup_exprs(&trees);
+            let n_unique = unique_indices.len();
+            let unique_refs: Vec<&ExprNode> = unique_indices.iter().map(|&i| &trees[i]).collect();
+
+            let max_len = (x_train.n_rows() >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
+            let evaluated = scratch_pool.try_map_with_max_len(
+                unique_refs,
+                pool,
+                max_len,
+                SlimWorkerScratch::default,
+                |w, expr| {
+                    let mut train_vec = Vec::with_capacity(x_train.n_rows());
+                    let fitness = expr.eval_into_and_score(
+                        x_train,
+                        y_train,
+                        metric,
+                        true,
+                        &mut w.eval,
+                        &mut train_vec,
+                        &mut w.clamp_buf,
+                    )?;
+                    let test_sem = match x_test_active {
+                        Some(xt) => Some(Arc::new(expr.eval_with_scratch(xt, &mut w.eval)?)),
+                        None => None,
+                    };
+                    Ok((Arc::new(train_vec), test_sem, fitness))
+                },
+            )?;
+
+            let mut individuals = Vec::with_capacity(trees.len());
+            for (expr, uid) in trees.into_iter().zip(tree_to_unique) {
+                let (ref train_sem, ref test_sem, fitness) = evaluated[uid];
+                individuals.push(SlimIndividual::from_base_shared(
+                    version,
+                    expr,
+                    Arc::clone(train_sem),
+                    test_sem.as_ref().map(Arc::clone),
+                    fitness,
+                    reconstruct,
+                    omit_block_train_semantics,
+                ));
+            }
+            Ok((Self::new(individuals), n_unique))
+        }
+
+        pub(in crate::algorithms::slim) fn initialize(
+            trees: Vec<ExprNode>,
+            x_train: &Matrix,
+            y_train: &[f64],
+            x_test_active: Option<&Matrix>,
+            config: &SlimConfig,
+            pool: Option<&rayon::ThreadPool>,
+        ) -> Result<Self> {
+            let prepared = PreparedMetric::prepare(&config.fitness_function, y_train);
+            let mut scratch_pool = ScratchPool::new();
+            Self::initialize_and_evaluate(
+                trees,
+                (x_train, y_train),
+                x_test_active,
+                config,
+                &prepared,
+                false,
+                pool,
+                &mut scratch_pool,
+            )
+            .map(|(pop, _)| pop)
+        }
+
+        fn semantic_diversity_with_pool(&self, pool: Option<&rayon::ThreadPool>) -> f64 {
+            semantic_diversity_from_slice(&self.individuals, pool)
+        }
+
+        fn semantic_diversity(&self) -> f64 {
+            self.semantic_diversity_with_pool(None)
+        }
+    }
 
     #[test]
     fn population_ergonomic_api_and_partial_eq() {

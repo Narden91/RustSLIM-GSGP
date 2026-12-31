@@ -3,10 +3,8 @@
 use super::graph::{NodeRole, StnGraph};
 use super::location::write_compact_f64;
 use super::trajectory::TransitionKind;
-use crate::fs_io::save_json_atomic;
-use crate::types::Result;
+use crate::fs_io::write_dot_escaped;
 use std::fmt::Write as _;
-use std::path::Path;
 
 #[inline]
 const fn dot_node_shape(role: NodeRole) -> &'static str {
@@ -28,49 +26,9 @@ const fn dot_edge_style(kind: TransitionKind) -> &'static str {
     }
 }
 
-/// Appends `text` to `out` escaped for a quoted DOT string.
-///
-/// `record_label` also escapes the characters that are special in record-shaped node labels.
-pub(crate) fn write_dot_escaped(text: &str, out: &mut String, record_label: bool) {
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' | '>' | '{' | '}' | '|' if record_label => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-}
+crate::fs_io::impl_json_export!(StnGraph, "Search Trajectory Network");
 
 impl StnGraph {
-    /// Serializes the Search Trajectory Network as deterministic pretty-printed JSON.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`](crate::types::SlimError::Serialization) if JSON
-    /// serialization fails.
-    pub fn to_json_pretty(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
-    }
-
-    /// Atomically saves the Search Trajectory Network as pretty-printed JSON at `path`.
-    ///
-    /// Creates parent directories as needed and writes through a temporary sibling file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`](crate::types::SlimError::Serialization) on JSON
-    /// encoding failure or [`SlimError::Io`](crate::types::SlimError::Io) on filesystem errors.
-    pub fn save_json(&self, path: &Path) -> Result<()> {
-        save_json_atomic(path, self)
-    }
-
     /// Exports the Search Trajectory Network in Graphviz DOT format.
     ///
     /// Node shapes follow Ochoa et al. (2021):

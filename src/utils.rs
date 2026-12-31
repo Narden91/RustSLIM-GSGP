@@ -62,7 +62,7 @@ pub fn train_test_split_indices(
 }
 
 /// Checks that feature matrix `x` and target slice `y` have the same number of samples.
-pub fn check_matching_samples(x: &Matrix, y: &[f64]) -> Result<()> {
+pub(crate) fn check_matching_samples(x: &Matrix, y: &[f64]) -> Result<()> {
     if x.n_rows() != y.len() {
         return Err(SlimError::ShapeMismatch {
             expected: format!("y length {} matching x rows", x.n_rows()),
@@ -197,6 +197,34 @@ pub fn std_dev(values: &[f64]) -> f64 {
     max_abs * scaled_var.sqrt()
 }
 
+/// Overflow-safe root mean square (`sqrt(mean(v^2))`) of `vals`.
+///
+/// Returns `0.0` for empty slices or all-zero slices, rescales finite inputs by `max_abs` to
+/// prevent intermediate overflow/underflow, and propagates non-finite inputs (`NaN`, `±Inf`).
+#[must_use]
+pub(crate) fn rms_slice(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let n = vals.len() as f64;
+    if !vals.iter().all(|v| v.is_finite()) {
+        let sum_sq: f64 = vals.iter().map(|&v| v * v).sum();
+        return (sum_sq / n).sqrt();
+    }
+    let max_abs = vals.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let scaled_sum_sq: f64 = vals
+        .iter()
+        .map(|&v| {
+            let r = v / max_abs;
+            r * r
+        })
+        .sum();
+    max_abs * (scaled_sum_sq / n).sqrt()
+}
+
 /// Validates that a probability hyperparameter is finite and within `[0.0, 1.0]`.
 pub(crate) fn validate_probability(name: &str, value: f64) -> Result<()> {
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
@@ -317,39 +345,39 @@ fn check_finite_slice(name: &str, values: &[f64]) -> Result<()> {
 
 /// Common algorithm parameters validated across GP, GSGP, and SLIM-GSGP entry points.
 #[derive(Debug, Clone, Copy)]
-pub struct CommonValidation<'a> {
+pub(crate) struct CommonValidation<'a> {
     /// Training feature matrix.
-    pub x_train: &'a Matrix,
+    pub(crate) x_train: &'a Matrix,
     /// Training target vector.
-    pub y_train: &'a [f64],
+    pub(crate) y_train: &'a [f64],
     /// Optional test feature matrix.
-    pub x_test: Option<&'a Matrix>,
+    pub(crate) x_test: Option<&'a Matrix>,
     /// Optional test target vector.
-    pub y_test: Option<&'a [f64]>,
+    pub(crate) y_test: Option<&'a [f64]>,
     /// Population size (`>= 1`).
-    pub pop_size: usize,
+    pub(crate) pop_size: usize,
     /// Number of evolutionary generations (`>= 1`).
-    pub n_iter: usize,
+    pub(crate) n_iter: usize,
     /// Whether elite preservation is enabled.
-    pub elitism: bool,
+    pub(crate) elitism: bool,
     /// Number of elites preserved per generation when `elitism` is `true`.
-    pub n_elites: usize,
+    pub(crate) n_elites: usize,
     /// Maximum initial tree depth (`2..=20`).
-    pub init_depth: usize,
+    pub(crate) init_depth: usize,
     /// Probability of sampling a constant rather than a feature terminal (`0.0..=1.0`).
-    pub prob_const: f64,
+    pub(crate) prob_const: f64,
     /// Non-empty slice of allowed binary tree operators.
-    pub tree_functions: &'a [FunctionOp],
+    pub(crate) tree_functions: &'a [FunctionOp],
     /// Non-empty slice of finite constant terminals.
-    pub tree_constants: &'a [f64],
+    pub(crate) tree_constants: &'a [f64],
     /// Number of worker threads (`>= 1`).
-    pub n_jobs: usize,
+    pub(crate) n_jobs: usize,
     /// Tournament pool size (`2..=100_000`).
-    pub tournament_size: usize,
+    pub(crate) tournament_size: usize,
 }
 
 /// Validates shared dataset shapes, finiteness, and hyperparameters across GP, GSGP, and SLIM-GSGP.
-pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
+pub(crate) fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
     check_matching_samples(v.x_train, v.y_train)?;
     check_finite_matrix("x_train", v.x_train)?;
     check_finite_slice("y_train", v.y_train)?;
@@ -457,7 +485,7 @@ pub fn validate_common_inputs(v: &CommonValidation<'_>) -> Result<()> {
 }
 
 /// Validates mutation step bounds `ms_lower <= ms_upper` (both finite).
-pub fn validate_ms_bounds(ms_lower: f64, ms_upper: f64) -> Result<()> {
+pub(crate) fn validate_ms_bounds(ms_lower: f64, ms_upper: f64) -> Result<()> {
     if !ms_lower.is_finite() || !ms_upper.is_finite() {
         return Err(SlimError::InvalidConfig(
             "ms_lower and ms_upper must be finite numbers".into(),
@@ -473,29 +501,13 @@ pub fn validate_ms_bounds(ms_lower: f64, ms_upper: f64) -> Result<()> {
 
 /// Generates a process-unique lowercase hex run identifier from timestamp, atomic counter, and seed.
 #[must_use]
-pub fn new_run_id(seed: u64) -> String {
+pub(crate) fn new_run_id(seed: u64) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let seq = RUN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{nanos:016x}{seq:08x}{seed:08x}")
-}
-
-/// Builds a dedicated Rayon thread pool when `n_jobs > 1`, or returns `Ok(None)` for sequential execution.
-pub fn build_thread_pool(n_jobs: usize) -> Result<Option<rayon::ThreadPool>> {
-    if n_jobs <= 1 {
-        return Ok(None);
-    }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(n_jobs)
-        .build()
-        .map(Some)
-        .map_err(|err| {
-            SlimError::InvalidConfig(format!(
-                "failed to build thread pool ({n_jobs} jobs): {err}"
-            ))
-        })
 }
 
 /// Returns a cached shared Rayon thread pool for `n_jobs > 1`, `Ok(None)` for `n_jobs == 1`,
@@ -908,12 +920,27 @@ mod tests {
     }
 
     #[test]
-    fn build_and_cached_thread_pool_behave_consistently() {
-        assert!(build_thread_pool(0).unwrap().is_none());
-        assert!(build_thread_pool(1).unwrap().is_none());
-        let pool = build_thread_pool(2).unwrap().expect("expected thread pool");
-        assert_eq!(pool.current_num_threads(), 2);
+    fn rms_slice_handles_empty_zeros_scaling_and_non_finite() {
+        assert_eq!(rms_slice(&[]), 0.0);
+        assert_eq!(rms_slice(&[0.0, -0.0]).to_bits(), 0.0_f64.to_bits());
+        assert!((rms_slice(&[3.0, 4.0]) - (12.5_f64).sqrt()).abs() < 1e-12);
 
+        let huge = rms_slice(&[1e308, -1e308]);
+        assert!(huge.is_finite());
+        assert!((huge - 1e308).abs() / 1e308 < 1e-12);
+
+        let tiny = rms_slice(&[1e-200, -1e-200]);
+        assert!(tiny.is_finite());
+        assert!((tiny - 1e-200).abs() / 1e-200 < 1e-12);
+
+        assert!(rms_slice(&[1.0, f64::NAN]).is_nan());
+        assert_eq!(rms_slice(&[1.0, f64::INFINITY]), f64::INFINITY);
+        assert_eq!(rms_slice(&[1.0, f64::NEG_INFINITY]), f64::INFINITY);
+        assert!(rms_slice(&[f64::INFINITY, f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn cached_thread_pool_behaves_consistently() {
         assert!(matches!(
             cached_thread_pool(0),
             Err(SlimError::InvalidConfig(_))

@@ -1,27 +1,25 @@
 //! Human-readable formatting, Graphviz DOT export, and quantitative ablation for SLIM-GSGP models.
 
 use super::expr::{
-    expr_features, expr_node_count, expr_node_label, feature_name, format_expr_infix_raw,
-    format_expr_latex_raw, format_float, format_float_latex, has_top_level_add_sub, simplify_expr,
-    write_expr_tree_indented,
+    expr_features, feature_name, format_expr_infix_raw, format_expr_raw, format_float,
+    format_float_latex, has_top_level_add_sub, simplify_expr, write_dot_expr_subtree,
+    write_expr_tree_indented, RenderSyntax,
 };
 use super::{escape_dot_label, FormatOptions, SimplifyMode};
 use crate::algorithms::slim::{
     accumulate_slice_in_place, aggregate_slim_semantics, SlimBlock, SlimIndividual,
 };
 use crate::fitness::evaluate_fitness;
-use crate::fs_io::save_json_atomic;
 use crate::functions::clamp_slice_in_place;
 use crate::tree::{ExprKey, ExprNode};
 use crate::types::{
     FitnessMetric, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX, CLAMP_MIN,
 };
-use crate::utils::{check_matching_samples, check_n_features};
+use crate::utils::{check_matching_samples, check_n_features, rms_slice};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
 use std::sync::Arc;
 
 const LEGEND_UNICODE: &str =
@@ -303,28 +301,9 @@ impl SlimExplanation {
         }
         out
     }
-
-    /// Serializes this explanation as a pretty-printed JSON string.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`] if JSON serialization fails.
-    pub fn to_json_pretty(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
-    }
-
-    /// Atomically writes this explanation as pretty-printed JSON to `path`.
-    ///
-    /// Parent directories are created automatically if needed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`] if encoding fails or [`SlimError::Io`] on
-    /// filesystem errors.
-    pub fn save_json(&self, path: &Path) -> Result<()> {
-        save_json_atomic(path, self)
-    }
 }
+
+crate::fs_io::impl_json_export!(SlimExplanation, "explanation");
 
 fn format_signed_float(val: f64, precision: usize) -> String {
     let s = format_float(val, precision);
@@ -410,9 +389,9 @@ fn block_ms(block: &SlimBlock) -> Option<f64> {
 
 fn block_expr_node_count(block: &SlimBlock) -> usize {
     match block {
-        SlimBlock::Base(expr) | SlimBlock::OneTreeDelta { tree: expr, .. } => expr_node_count(expr),
+        SlimBlock::Base(expr) | SlimBlock::OneTreeDelta { tree: expr, .. } => expr.node_count(),
         SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
-            expr_node_count(tree1).saturating_add(expr_node_count(tree2))
+            tree1.node_count().saturating_add(tree2.node_count())
         }
     }
 }
@@ -447,16 +426,23 @@ fn is_block_degenerate(raw: &SlimBlock, alg_simplified: &SlimBlock) -> bool {
     }
 }
 
-fn format_delta_core_infix(block: &SlimBlock, opts: &FormatOptions<'_>) -> String {
+fn format_scalar(val: f64, opts: &FormatOptions<'_>, syntax: RenderSyntax) -> String {
+    match syntax {
+        RenderSyntax::Latex => format_float_latex(val, opts.precision),
+        RenderSyntax::Unicode | RenderSyntax::Ascii => format_float(val, opts.precision),
+    }
+}
+
+fn format_delta_core(block: &SlimBlock, opts: &FormatOptions<'_>, syntax: RenderSyntax) -> String {
     match block {
-        SlimBlock::Base(expr) => format_expr_infix_raw(expr, opts),
+        SlimBlock::Base(expr) => format_expr_raw(expr, opts, syntax),
         SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
-            let t1 = format_expr_infix_raw(tree1, opts);
-            let t2 = format_expr_infix_raw(tree2, opts);
-            if opts.unicode {
-                format!("(σ({t1}) - σ({t2}))")
-            } else {
-                format!("(sigmoid({t1}) - sigmoid({t2}))")
+            let t1 = format_expr_raw(tree1, opts, syntax);
+            let t2 = format_expr_raw(tree2, opts, syntax);
+            match syntax {
+                RenderSyntax::Unicode => format!("(σ({t1}) - σ({t2}))"),
+                RenderSyntax::Ascii => format!("(sigmoid({t1}) - sigmoid({t2}))"),
+                RenderSyntax::Latex => format!("(\\sigma({t1}) - \\sigma({t2}))"),
             }
         }
         SlimBlock::OneTreeDelta {
@@ -464,11 +450,11 @@ fn format_delta_core_infix(block: &SlimBlock, opts: &FormatOptions<'_>) -> Strin
             sigmoid: true,
             ..
         } => {
-            let t = format_expr_infix_raw(tree, opts);
-            if opts.unicode {
-                format!("(2·σ({t}) - 1)")
-            } else {
-                format!("(2*sigmoid({t}) - 1)")
+            let t = format_expr_raw(tree, opts, syntax);
+            match syntax {
+                RenderSyntax::Unicode => format!("(2·σ({t}) - 1)"),
+                RenderSyntax::Ascii => format!("(2*sigmoid({t}) - 1)"),
+                RenderSyntax::Latex => format!("(2\\sigma({t}) - 1)"),
             }
         }
         SlimBlock::OneTreeDelta {
@@ -477,47 +463,27 @@ fn format_delta_core_infix(block: &SlimBlock, opts: &FormatOptions<'_>) -> Strin
             ..
         } => {
             // Exact standard division: denominator `1 + |T|` is always >= 1.
-            let t = format_expr_infix_raw(tree, opts);
-            format!("(1 - 2 / (1 + |{t}|))")
+            let t = format_expr_raw(tree, opts, syntax);
+            match syntax {
+                RenderSyntax::Unicode | RenderSyntax::Ascii => format!("(1 - 2 / (1 + |{t}|))"),
+                RenderSyntax::Latex => format!("\\left(1 - \\frac{{2}}{{1 + |{t}|}}\\right)"),
+            }
         }
     }
 }
 
-fn format_delta_core_latex(block: &SlimBlock, opts: &FormatOptions<'_>) -> String {
+fn format_block_standalone(
+    block: &SlimBlock,
+    opts: &FormatOptions<'_>,
+    syntax: RenderSyntax,
+) -> String {
     match block {
-        SlimBlock::Base(expr) => format_expr_latex_raw(expr, opts),
-        SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
-            let t1 = format_expr_latex_raw(tree1, opts);
-            let t2 = format_expr_latex_raw(tree2, opts);
-            format!("(\\sigma({t1}) - \\sigma({t2}))")
-        }
-        SlimBlock::OneTreeDelta {
-            tree,
-            sigmoid: true,
-            ..
-        } => {
-            let t = format_expr_latex_raw(tree, opts);
-            format!("(2\\sigma({t}) - 1)")
-        }
-        SlimBlock::OneTreeDelta {
-            tree,
-            sigmoid: false,
-            ..
-        } => {
-            let t = format_expr_latex_raw(tree, opts);
-            format!("\\left(1 - \\frac{{2}}{{1 + |{t}|}}\\right)")
-        }
-    }
-}
-
-fn format_block_standalone_infix(block: &SlimBlock, opts: &FormatOptions<'_>) -> String {
-    let mul = if opts.unicode { "·" } else { "*" };
-    match block {
-        SlimBlock::Base(expr) => format_expr_infix_raw(expr, opts),
+        SlimBlock::Base(expr) => format_expr_raw(expr, opts, syntax),
         SlimBlock::TwoTreeDelta { ms, operator, .. }
         | SlimBlock::OneTreeDelta { ms, operator, .. } => {
-            let core = format_delta_core_infix(block, opts);
-            let abs_ms = format_float(ms.abs(), opts.precision);
+            let mul = syntax.mul_op();
+            let core = format_delta_core(block, opts, syntax);
+            let abs_ms = format_scalar(ms.abs(), opts, syntax);
             let neg = *ms < 0.0;
             match operator {
                 SlimOperator::Sum => {
@@ -539,61 +505,34 @@ fn format_block_standalone_infix(block: &SlimBlock, opts: &FormatOptions<'_>) ->
     }
 }
 
-fn format_block_standalone_latex(block: &SlimBlock, opts: &FormatOptions<'_>) -> String {
-    match block {
-        SlimBlock::Base(expr) => format_expr_latex_raw(expr, opts),
-        SlimBlock::TwoTreeDelta { ms, operator, .. }
-        | SlimBlock::OneTreeDelta { ms, operator, .. } => {
-            let core = format_delta_core_latex(block, opts);
-            let abs_ms = format_float_latex(ms.abs(), opts.precision);
-            let neg = *ms < 0.0;
-            match operator {
-                SlimOperator::Sum => {
-                    if neg {
-                        format!("-{abs_ms} \\cdot {core}")
-                    } else {
-                        format!("{abs_ms} \\cdot {core}")
-                    }
-                }
-                SlimOperator::Mul => {
-                    if neg {
-                        format!("(1 - {abs_ms} \\cdot {core})")
-                    } else {
-                        format!("(1 + {abs_ms} \\cdot {core})")
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn append_joined_block_infix(
+fn append_joined_block(
     out: &mut String,
     index: usize,
     n_blocks: usize,
     model_op: SlimOperator,
     block: &SlimBlock,
     opts: &FormatOptions<'_>,
+    syntax: RenderSyntax,
 ) {
-    let mul = if opts.unicode { "·" } else { "*" };
+    let mul = syntax.mul_op();
     if index == 0 {
         match block {
             SlimBlock::Base(expr) => {
-                let s = format_expr_infix_raw(expr, opts);
+                let s = format_expr_raw(expr, opts, syntax);
                 if model_op == SlimOperator::Mul && n_blocks > 1 && has_top_level_add_sub(expr) {
                     let _ = write!(out, "({s})");
                 } else {
                     out.push_str(&s);
                 }
             }
-            _ => out.push_str(&format_block_standalone_infix(block, opts)),
+            _ => out.push_str(&format_block_standalone(block, opts, syntax)),
         }
         return;
     }
 
     match block {
         SlimBlock::Base(expr) => {
-            let s = format_expr_infix_raw(expr, opts);
+            let s = format_expr_raw(expr, opts, syntax);
             match model_op {
                 SlimOperator::Sum => {
                     let _ = write!(out, " + {s}");
@@ -608,74 +547,15 @@ fn append_joined_block_infix(
             }
         }
         SlimBlock::TwoTreeDelta { ms, .. } | SlimBlock::OneTreeDelta { ms, .. } => {
-            let core = format_delta_core_infix(block, opts);
-            let abs_ms = format_float(ms.abs(), opts.precision);
-            let neg = *ms < 0.0;
+            let core = format_delta_core(block, opts, syntax);
+            let abs_ms = format_scalar(ms.abs(), opts, syntax);
+            let sign = if *ms < 0.0 { "-" } else { "+" };
             match model_op {
                 SlimOperator::Sum => {
-                    let sign = if neg { "-" } else { "+" };
                     let _ = write!(out, " {sign} {abs_ms} {mul} {core}");
                 }
                 SlimOperator::Mul => {
-                    let sign = if neg { "-" } else { "+" };
                     let _ = write!(out, " {mul} (1 {sign} {abs_ms} {mul} {core})");
-                }
-            }
-        }
-    }
-}
-
-fn append_joined_block_latex(
-    out: &mut String,
-    index: usize,
-    n_blocks: usize,
-    model_op: SlimOperator,
-    block: &SlimBlock,
-    opts: &FormatOptions<'_>,
-) {
-    if index == 0 {
-        match block {
-            SlimBlock::Base(expr) => {
-                let s = format_expr_latex_raw(expr, opts);
-                if model_op == SlimOperator::Mul && n_blocks > 1 && has_top_level_add_sub(expr) {
-                    let _ = write!(out, "({s})");
-                } else {
-                    out.push_str(&s);
-                }
-            }
-            _ => out.push_str(&format_block_standalone_latex(block, opts)),
-        }
-        return;
-    }
-
-    match block {
-        SlimBlock::Base(expr) => {
-            let s = format_expr_latex_raw(expr, opts);
-            match model_op {
-                SlimOperator::Sum => {
-                    let _ = write!(out, " + {s}");
-                }
-                SlimOperator::Mul => {
-                    if has_top_level_add_sub(expr) {
-                        let _ = write!(out, " \\cdot ({s})");
-                    } else {
-                        let _ = write!(out, " \\cdot {s}");
-                    }
-                }
-            }
-        }
-        SlimBlock::TwoTreeDelta { ms, .. } | SlimBlock::OneTreeDelta { ms, .. } => {
-            let core = format_delta_core_latex(block, opts);
-            let abs_ms = format_float_latex(ms.abs(), opts.precision);
-            let neg = *ms < 0.0;
-            match model_op {
-                SlimOperator::Sum => {
-                    let sign = if neg { "-" } else { "+" };
-                    let _ = write!(out, " {sign} {abs_ms} \\cdot {core}");
-                }
-                SlimOperator::Mul => {
-                    let sign = if neg { "-" } else { "+" };
-                    let _ = write!(out, " \\cdot (1 {sign} {abs_ms} \\cdot {core})");
                 }
             }
         }
@@ -710,6 +590,28 @@ fn format_feature_list(features: &[usize], opts: &FormatOptions<'_>) -> String {
     out
 }
 
+fn format_slim_with_syntax(
+    ind: &SlimIndividual,
+    opts: &FormatOptions<'_>,
+    syntax: RenderSyntax,
+) -> Result<String> {
+    let blocks = require_blocks(ind)?;
+    let model_op = ind.version.operator();
+    let n_blocks = blocks.len();
+    let mut out = String::new();
+
+    for (idx, block) in blocks.iter().enumerate() {
+        if opts.simplify == SimplifyMode::None {
+            append_joined_block(&mut out, idx, n_blocks, model_op, block, opts, syntax);
+        } else {
+            let simplified = simplify_slim_block(block, opts.simplify);
+            append_joined_block(&mut out, idx, n_blocks, model_op, &simplified, opts, syntax);
+        }
+    }
+
+    Ok(out)
+}
+
 /// Formats a [`SlimIndividual`] as an exact human-readable mathematical formula across all
 /// six SLIM variants (`SLIM+SIG2`, `SLIM*SIG2`, `SLIM+SIG1`, `SLIM*SIG1`, `SLIM+ABS`, `SLIM*ABS`).
 ///
@@ -718,21 +620,7 @@ fn format_feature_list(features: &[usize], opts: &FormatOptions<'_>) -> String {
 /// Returns [`SlimError::PredictionUnavailable`] if `ind.blocks` is `None` (`reconstruct = false`),
 /// or [`SlimError::InvalidInput`] if `blocks` is empty.
 pub fn format_slim_formula(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<String> {
-    let blocks = require_blocks(ind)?;
-    let model_op = ind.version.operator();
-    let n_blocks = blocks.len();
-    let mut out = String::new();
-
-    for (idx, block) in blocks.iter().enumerate() {
-        if opts.simplify == SimplifyMode::None {
-            append_joined_block_infix(&mut out, idx, n_blocks, model_op, block, opts);
-        } else {
-            let simplified = simplify_slim_block(block, opts.simplify);
-            append_joined_block_infix(&mut out, idx, n_blocks, model_op, &simplified, opts);
-        }
-    }
-
-    Ok(out)
+    format_slim_with_syntax(ind, opts, RenderSyntax::from_opts(opts, false))
 }
 
 /// Formats a [`SlimIndividual`] as an exact LaTeX mathematical expression.
@@ -742,21 +630,7 @@ pub fn format_slim_formula(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Re
 /// Returns [`SlimError::PredictionUnavailable`] if `ind.blocks` is `None` (`reconstruct = false`),
 /// or [`SlimError::InvalidInput`] if `blocks` is empty.
 pub fn format_slim_latex(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<String> {
-    let blocks = require_blocks(ind)?;
-    let model_op = ind.version.operator();
-    let n_blocks = blocks.len();
-    let mut out = String::new();
-
-    for (idx, block) in blocks.iter().enumerate() {
-        if opts.simplify == SimplifyMode::None {
-            append_joined_block_latex(&mut out, idx, n_blocks, model_op, block, opts);
-        } else {
-            let simplified = simplify_slim_block(block, opts.simplify);
-            append_joined_block_latex(&mut out, idx, n_blocks, model_op, &simplified, opts);
-        }
-    }
-
-    Ok(out)
+    format_slim_with_syntax(ind, opts, RenderSyntax::from_opts(opts, true))
 }
 
 /// Formats a [`SlimIndividual`] as an intuitive hierarchical tree showing the model header,
@@ -837,7 +711,8 @@ pub fn format_slim_tree(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Resul
             );
         }
 
-        let formula = format_block_standalone_infix(&disp_block, opts);
+        let formula =
+            format_block_standalone(&disp_block, opts, RenderSyntax::from_opts(opts, false));
         let _ = write!(out, "\n{child_prefix}formula: {formula}");
 
         match &*disp_block {
@@ -869,41 +744,15 @@ fn write_dot_expr_tree(
     expr: &ExprNode,
     opts: &FormatOptions<'_>,
 ) {
-    let mut next_id = 0usize;
-    let root_id = format!("{prefix}_n{next_id}");
-    next_id += 1;
-
+    let id_prefix = format!("{prefix}_");
+    let mut subtree = String::new();
+    let root_id = write_dot_expr_subtree(&mut subtree, &id_prefix, expr, opts);
     let _ = writeln!(
         out,
         "  {parent_id} -> {root_id} [label=\"{}\", style=dashed];",
         escape_dot_label(edge_label),
     );
-
-    let mut stack: Vec<(String, &ExprNode)> = Vec::with_capacity(64);
-    stack.push((root_id, expr));
-
-    while let Some((node_id, node)) = stack.pop() {
-        let label = escape_dot_label(&expr_node_label(node, opts));
-        let fill = match node {
-            ExprNode::Terminal(_) => "#E6F2F6",
-            ExprNode::Constant(_) => "#F5F5F5",
-            ExprNode::Binary { .. } => "#FFFFFF",
-        };
-        let _ = writeln!(
-            out,
-            "  {node_id} [label=\"{label}\", shape=ellipse, style=filled, fillcolor=\"{fill}\"];",
-        );
-        if let ExprNode::Binary { left, right, .. } = node {
-            let left_id = format!("{prefix}_n{next_id}");
-            next_id += 1;
-            let right_id = format!("{prefix}_n{next_id}");
-            next_id += 1;
-            let _ = writeln!(out, "  {node_id} -> {left_id};");
-            let _ = writeln!(out, "  {node_id} -> {right_id};");
-            stack.push((right_id, right));
-            stack.push((left_id, left));
-        }
-    }
+    out.push_str(&subtree);
 }
 
 /// Exports a [`SlimIndividual`] to Graphviz DOT format.
@@ -966,7 +815,8 @@ pub fn to_slim_dot(
                 block_kind(raw_block)
             )
         };
-        let formula = format_block_standalone_infix(&disp_block, opts);
+        let formula =
+            format_block_standalone(&disp_block, opts, RenderSyntax::from_opts(opts, false));
         let fill = if idx == 0 {
             "#78B7C9"
         } else if degenerate {
@@ -1080,15 +930,25 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
             entry.3.push(idx);
         }
 
-        append_joined_block_infix(
+        let infix = RenderSyntax::from_opts(opts, false);
+        append_joined_block(
             &mut full_formula,
             idx,
             n_blocks,
             model_op,
             &disp_block,
             opts,
+            infix,
         );
-        append_joined_block_latex(&mut full_latex, idx, n_blocks, model_op, &disp_block, opts);
+        append_joined_block(
+            &mut full_latex,
+            idx,
+            n_blocks,
+            model_op,
+            &disp_block,
+            opts,
+            RenderSyntax::Latex,
+        );
 
         block_exps.push(BlockExplanation {
             index: idx,
@@ -1100,8 +960,8 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
             simplified_expr_nodes,
             is_degenerate: is_block_degenerate(raw_block, &alg_block),
             features: block_feat_indices,
-            formula: format_block_standalone_infix(&disp_block, opts),
-            latex: format_block_standalone_latex(&disp_block, opts),
+            formula: format_block_standalone(&disp_block, opts, infix),
+            latex: format_block_standalone(&disp_block, opts, RenderSyntax::Latex),
             inner_formulas: format_block_inner_formulas(&disp_block, opts),
             contribution: None,
         });
@@ -1175,29 +1035,6 @@ pub fn explain_slim(ind: &SlimIndividual, opts: &FormatOptions<'_>) -> Result<Sl
     })
 }
 
-fn rms_slice(vals: &[f64]) -> f64 {
-    if vals.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = vals.iter().map(|&v| v * v).sum();
-    (sum_sq / (vals.len() as f64)).sqrt()
-}
-
-fn rms_diff(a: &[f64], b: &[f64]) -> f64 {
-    if a.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| {
-            let d = x - y;
-            d * d
-        })
-        .sum();
-    (sum_sq / (a.len() as f64)).sqrt()
-}
-
 /// Builds a complete structural and data-evaluated explanation of `ind` on `(x, y)`.
 ///
 /// Evaluates each block once via [`SlimBlock::eval`], aggregates cumulative prefix
@@ -1249,9 +1086,14 @@ pub fn explain_slim_on_data(
         let mut y_hat = prefix_acc.clone();
         clamp_slice_in_place(&mut y_hat, CLAMP_MIN, CLAMP_MAX);
         let fit = evaluate_fitness(metric, y, &y_hat);
-        let rms = match &prev_pred {
+        let rms = match &mut prev_pred {
             None => rms_slice(&y_hat),
-            Some(prev) => rms_diff(&y_hat, prev),
+            Some(prev) => {
+                for (p, &curr) in prev.iter_mut().zip(y_hat.iter()) {
+                    *p = curr - *p;
+                }
+                rms_slice(prev)
+            }
         };
         cum_fitnesses.push(fit);
         step_rms.push(rms);

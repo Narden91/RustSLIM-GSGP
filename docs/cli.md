@@ -7,11 +7,11 @@ cargo run --release -- config.json
 cargo run --release -- inspect-config --config configs/regression_sweep.json
 ```
 
-For repeated runs, build once with `cargo build --release --bin slim_campaign`. Use `.\target\release\slim_campaign.exe` on Windows or `./target/release/slim_campaign` on Linux and macOS.
+For repeated runs, build once with `cargo build --release --bin flora`. Use `.\target\release\flora.exe` on Windows or `./target/release/flora` on Linux and macOS.
 
 | Command | Purpose |
 | --- | --- |
-| `--version` / `-V` | Print the `slim_campaign` crate version and exit. |
+| `--version` / `-V` | Print the `flora` crate version and exit. |
 | `init-config` | Write a template. Choose `regression`, `classification`, `regression-sweep` or `classification-sweep`. |
 | `inspect-config --config FILE` | Validate settings, count runs, and print non-blocking diagnostic warnings without training. |
 | `run --config FILE` | Run a [single experiment](configuration.md) or [sweep](sweeps.md). A positional JSON path also works. |

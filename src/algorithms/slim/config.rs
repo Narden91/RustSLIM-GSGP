@@ -1,15 +1,14 @@
 use super::block::MAX_DELTA_DEPTH_OVERHEAD;
-use crate::algorithms::common::{effective_elites, validate_early_stopping, EarlyStoppingConfig};
+use crate::algorithms::common::{
+    effective_constants, effective_elites, validate_algo_config, EarlyStoppingConfig,
+};
 use crate::logger::CommonSettingsRecord;
 use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Precision, Result, SlimError, SlimOperator, SlimVersion,
 };
-use crate::utils::{
-    validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
-    validate_ms_bounds, validate_probability, CommonValidation,
-};
+use crate::utils::{validate_ms_bounds, validate_probability, CommonValidation};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -183,87 +182,85 @@ impl SlimConfig {
         x_test: Option<&Matrix>,
         y_test: Option<&[f64]>,
     ) -> Result<()> {
-        let effective_constants: &[f64] =
-            if self.tree_constants.is_empty() && self.erc_range.is_some() {
-                &[0.0]
-            } else {
-                &self.tree_constants
-            };
-        validate_common_inputs(&CommonValidation {
-            x_train,
-            y_train,
-            x_test,
-            y_test,
-            pop_size: self.pop_size,
-            n_iter: self.n_iter,
-            elitism: self.elitism,
-            n_elites: self.n_elites,
-            init_depth: self.init_depth,
-            prob_const: self.prob_const,
-            tree_functions: &self.tree_functions,
-            tree_constants: effective_constants,
-            n_jobs: self.n_jobs,
-            tournament_size: self.tournament_size,
-        })?;
-        validate_probability("p_inflate", self.p_inflate)?;
-        validate_ms_bounds(self.ms_lower, self.ms_upper)?;
+        let tree_constants = effective_constants(&self.tree_constants, self.erc_range);
+        validate_algo_config(
+            &CommonValidation {
+                x_train,
+                y_train,
+                x_test,
+                y_test,
+                pop_size: self.pop_size,
+                n_iter: self.n_iter,
+                elitism: self.elitism,
+                n_elites: self.n_elites,
+                init_depth: self.init_depth,
+                prob_const: self.prob_const,
+                tree_functions: &self.tree_functions,
+                tree_constants,
+                n_jobs: self.n_jobs,
+                tournament_size: self.tournament_size,
+            },
+            &self.fitness_function,
+            self.minimization,
+            self.grow_options(),
+            &self.early_stopping,
+            || {
+                validate_probability("p_inflate", self.p_inflate)?;
+                validate_ms_bounds(self.ms_lower, self.ms_upper)?;
+                if self.step_strategy != SlimStepStrategy::Uniform {
+                    if self.slim_version.operator() != SlimOperator::Sum {
+                        return Err(SlimError::InvalidConfig(format!(
+                            "step_strategy {:?} requires an additive SLIM version (SLIM+SIG2, SLIM+SIG1, or SLIM+ABS), got {}",
+                            self.step_strategy, self.slim_version
+                        )));
+                    }
+                    if !matches!(
+                        self.fitness_function,
+                        FitnessMetric::Builtin(FitnessKind::Rmse | FitnessKind::Mse)
+                    ) || !self.minimization
+                    {
+                        return Err(SlimError::InvalidConfig(format!(
+                            "step_strategy {:?} requires built-in RMSE or MSE with minimization = true, got {} (minimization={})",
+                            self.step_strategy,
+                            self.fitness_function.name(),
+                            self.minimization
+                        )));
+                    }
+                }
+                if let Some(max_depth) = self.max_depth {
+                    if self.allow_shallow_max_depth {
+                        if max_depth < self.init_depth {
+                            return Err(SlimError::InvalidConfig(format!(
+                                "max_depth ({max_depth}) must be at least init_depth ({})",
+                                self.init_depth
+                            )));
+                        }
+                    } else {
+                        let min_offset = MAX_DELTA_DEPTH_OVERHEAD + 1;
+                        let min_allowed = self.init_depth.saturating_add(min_offset);
+                        if max_depth < min_allowed {
+                            return Err(SlimError::InvalidConfig(format!(
+                                "max_depth ({max_depth}) must be at least init_depth + {min_offset} ({min_allowed})"
+                            )));
+                        }
+                    }
+                }
+                if self.early_stopping.validation_fraction.is_some() && !self.reconstruct {
+                    return Err(SlimError::InvalidConfig(
+                        "early_stopping.validation_fraction requires reconstruct = true".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[inline]
+    pub(super) fn grow_options(&self) -> TreeGrowOptions {
         TreeGrowOptions {
             grow_terminal_prob: self.grow_terminal_prob,
             erc_range: self.erc_range,
         }
-        .validate()?;
-        if self.step_strategy != SlimStepStrategy::Uniform {
-            if self.slim_version.operator() != SlimOperator::Sum {
-                return Err(SlimError::InvalidConfig(format!(
-                    "step_strategy {:?} requires an additive SLIM version (SLIM+SIG2, SLIM+SIG1, or SLIM+ABS), got {}",
-                    self.step_strategy, self.slim_version
-                )));
-            }
-            if !matches!(
-                self.fitness_function,
-                FitnessMetric::Builtin(FitnessKind::Rmse | FitnessKind::Mse)
-            ) || !self.minimization
-            {
-                return Err(SlimError::InvalidConfig(format!(
-                    "step_strategy {:?} requires built-in RMSE or MSE with minimization = true, got {} (minimization={})",
-                    self.step_strategy,
-                    self.fitness_function.name(),
-                    self.minimization
-                )));
-            }
-        }
-        validate_fitness_direction(&self.fitness_function, self.minimization)?;
-        validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
-        if let Some(max_depth) = self.max_depth {
-            if self.allow_shallow_max_depth {
-                if max_depth < self.init_depth {
-                    return Err(SlimError::InvalidConfig(format!(
-                        "max_depth ({max_depth}) must be at least init_depth ({})",
-                        self.init_depth
-                    )));
-                }
-            } else {
-                let min_offset = MAX_DELTA_DEPTH_OVERHEAD + 1;
-                let min_allowed = self.init_depth.saturating_add(min_offset);
-                if max_depth < min_allowed {
-                    return Err(SlimError::InvalidConfig(format!(
-                        "max_depth ({max_depth}) must be at least init_depth + {min_offset} ({min_allowed})"
-                    )));
-                }
-            }
-        }
-        if self.early_stopping.validation_fraction.is_some() && !self.reconstruct {
-            return Err(SlimError::InvalidConfig(
-                "early_stopping.validation_fraction requires reconstruct = true".into(),
-            ));
-        }
-        validate_early_stopping(
-            &self.early_stopping,
-            x_train.n_rows(),
-            y_train,
-            self.fitness_function.is_binary_classification(),
-        )?;
-        Ok(())
     }
 
     pub(super) fn settings_snapshot(

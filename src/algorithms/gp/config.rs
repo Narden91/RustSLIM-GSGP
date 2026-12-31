@@ -1,14 +1,11 @@
-use crate::algorithms::common::{validate_early_stopping, EarlyStoppingConfig};
+use crate::algorithms::common::{effective_constants, validate_algo_config, EarlyStoppingConfig};
 use crate::logger::CommonSettingsRecord;
 use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
     Precision, Result, SlimError,
 };
-use crate::utils::{
-    validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
-    validate_probability, CommonValidation,
-};
+use crate::utils::{validate_probability, CommonValidation};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -63,7 +60,7 @@ pub struct GpConfig {
     pub early_stopping: EarlyStoppingConfig,
     /// Linear parsimony pressure coefficient (`>= 0.0`, `0.0` disables size penalty during selection).
     pub parsimony_coefficient: f64,
-    /// Whether tournament selection breaks fitness ties within `LEXICOGRAPHIC_TIE_TOL` by smaller node count.
+    /// Whether tournament selection breaks fitness ties within `1e-12` by smaller node count.
     pub lexicographic_parsimony: bool,
     /// Whether to apply Poli & McPhee (2008) covariant parsimony pressure per generation (`false` preserves v0.4.0).
     pub covariant_parsimony: bool,
@@ -132,66 +129,54 @@ impl GpConfig {
         x_test: Option<&Matrix>,
         y_test: Option<&[f64]>,
     ) -> Result<()> {
-        let effective_constants: &[f64] =
-            if self.tree_constants.is_empty() && self.erc_range.is_some() {
-                &[0.0]
-            } else {
-                &self.tree_constants
-            };
-        validate_common_inputs(&CommonValidation {
-            x_train,
-            y_train,
-            x_test,
-            y_test,
-            pop_size: self.pop_size,
-            n_iter: self.n_iter,
-            elitism: self.elitism,
-            n_elites: self.n_elites,
-            init_depth: self.init_depth,
-            prob_const: self.prob_const,
-            tree_functions: &self.tree_functions,
-            tree_constants: effective_constants,
-            n_jobs: self.n_jobs,
-            tournament_size: self.tournament_size,
-        })?;
-
-        validate_probability("p_xo", self.p_xo)?;
-        validate_fitness_direction(&self.fitness_function, self.minimization)?;
-        validate_fitness_targets(&self.fitness_function, y_train, y_test)?;
-
-        if let Some(max_depth) = self.max_depth {
-            if max_depth < self.init_depth {
-                return Err(SlimError::InvalidConfig(format!(
-                    "max_depth ({max_depth}) must be at least init_depth ({})",
-                    self.init_depth
-                )));
-            }
-        }
-
-        if !self.parsimony_coefficient.is_finite() || self.parsimony_coefficient < 0.0 {
-            return Err(SlimError::InvalidConfig(format!(
-                "parsimony_coefficient must be finite and >= 0.0, got {}",
-                self.parsimony_coefficient
-            )));
-        }
-
-        self.grow_options().validate()?;
-        validate_probability("p_const_mutate", self.p_const_mutate)?;
-        if !self.const_mutate_sigma.is_finite() || self.const_mutate_sigma < 0.0 {
-            return Err(SlimError::InvalidConfig(format!(
-                "const_mutate_sigma must be finite and >= 0.0, got {}",
-                self.const_mutate_sigma
-            )));
-        }
-
-        validate_early_stopping(
+        let effective_consts = effective_constants(&self.tree_constants, self.erc_range);
+        validate_algo_config(
+            &CommonValidation {
+                x_train,
+                y_train,
+                x_test,
+                y_test,
+                pop_size: self.pop_size,
+                n_iter: self.n_iter,
+                elitism: self.elitism,
+                n_elites: self.n_elites,
+                init_depth: self.init_depth,
+                prob_const: self.prob_const,
+                tree_functions: &self.tree_functions,
+                tree_constants: effective_consts,
+                n_jobs: self.n_jobs,
+                tournament_size: self.tournament_size,
+            },
+            &self.fitness_function,
+            self.minimization,
+            self.grow_options(),
             &self.early_stopping,
-            x_train.n_rows(),
-            y_train,
-            self.fitness_function.is_binary_classification(),
-        )?;
-
-        Ok(())
+            || {
+                validate_probability("p_xo", self.p_xo)?;
+                if let Some(max_depth) = self.max_depth {
+                    if max_depth < self.init_depth {
+                        return Err(SlimError::InvalidConfig(format!(
+                            "max_depth ({max_depth}) must be at least init_depth ({})",
+                            self.init_depth
+                        )));
+                    }
+                }
+                if !self.parsimony_coefficient.is_finite() || self.parsimony_coefficient < 0.0 {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "parsimony_coefficient must be finite and >= 0.0, got {}",
+                        self.parsimony_coefficient
+                    )));
+                }
+                validate_probability("p_const_mutate", self.p_const_mutate)?;
+                if !self.const_mutate_sigma.is_finite() || self.const_mutate_sigma < 0.0 {
+                    return Err(SlimError::InvalidConfig(format!(
+                        "const_mutate_sigma must be finite and >= 0.0, got {}",
+                        self.const_mutate_sigma
+                    )));
+                }
+                Ok(())
+            },
+        )
     }
 
     #[inline]

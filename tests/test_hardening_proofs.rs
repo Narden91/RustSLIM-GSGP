@@ -1,20 +1,20 @@
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
-use slim_gsgp::classification::{
+use flora::classification::{
     evaluate_binary_classification, evaluate_binary_classification_at_threshold, log_loss_scores,
     optimal_threshold_youden, predict_binary_from_scores_at_threshold, validate_run_metrics,
     validate_run_metrics_at_threshold, RunValidationInput, StandardScaler,
 };
-use slim_gsgp::gp::{gp, GpConfig};
-use slim_gsgp::gsgp::{gsgp, GsgpConfig};
-use slim_gsgp::run_config::{AlgorithmConfig, CampaignConfig, MethodKind, SingleRunConfig};
-use slim_gsgp::slim::{slim, slim_with_stats, SlimConfig, SlimStepStrategy};
-use slim_gsgp::tree::{create_grow_random_tree_with_options, TreeGrowOptions, TreeSpec};
-use slim_gsgp::utils::std_dev;
-use slim_gsgp::{
+use flora::gp::{gp, GpConfig};
+use flora::gsgp::{gsgp, GsgpConfig};
+use flora::run_config::{AlgorithmConfig, CampaignConfig, MethodKind, SingleRunConfig};
+use flora::slim::{slim, slim_run, SlimConfig, SlimStepStrategy};
+use flora::tree::{create_grow_random_tree_with_options, TreeGrowOptions, TreeSpec};
+use flora::utils::std_dev;
+use flora::{
     balanced_log_loss, friedman_test, log_loss, FitnessKind, FitnessMetric, FunctionOp,
-    InitializerKind, Matrix, SlimError, SlimVersion,
+    InitializerKind, Matrix, RunOptions, RunOutcome, SlimError, SlimVersion,
 };
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 
 #[test]
 fn friedman_anova_bounds_tie_cancellation_and_randomized_invariants() {
@@ -121,7 +121,7 @@ fn friedman_anova_bounds_tie_cancellation_and_randomized_invariants() {
 
             // JSON roundtrip preserves finite and +Infinity values losslessly.
             let json = serde_json::to_string(&res).unwrap();
-            let back: slim_gsgp::FriedmanResult = serde_json::from_str(&json).unwrap();
+            let back: flora::FriedmanResult = serde_json::from_str(&json).unwrap();
             assert_eq!(res.chi2_stat.to_bits(), back.chi2_stat.to_bits());
             assert_eq!(
                 res.iman_davenport_f.to_bits(),
@@ -392,7 +392,7 @@ fn empty_tree_constants_with_erc_and_legacy_grow_terminal_prob_work_end_to_end()
     let (mut leg_nodes, mut hi_nodes, mut hi_depth, mut lo_depth) =
         (0usize, 0usize, 0usize, 0usize);
     for _ in 0..200 {
-        let t_leg = slim_gsgp::tree::create_grow_random_tree(6, &spec_d626, true, &mut r_leg);
+        let t_leg = flora::tree::create_grow_random_tree(6, &spec_d626, true, &mut r_leg);
         let t_def = create_grow_random_tree_with_options(
             6,
             &spec_d626,
@@ -435,8 +435,7 @@ fn slim_and_gp_randomized_stress_matrix_never_panics_and_stays_thread_determinis
         SlimVersion::MulSig1,
         SlimVersion::MulAbs,
     ] {
-        let strategies: &[SlimStepStrategy] = if version.operator() == slim_gsgp::SlimOperator::Sum
-        {
+        let strategies: &[SlimStepStrategy] = if version.operator() == flora::SlimOperator::Sum {
             &[
                 SlimStepStrategy::Uniform,
                 SlimStepStrategy::Fitted,
@@ -476,8 +475,14 @@ fn slim_and_gp_randomized_stress_matrix_never_panics_and_stays_thread_determinis
                         n_jobs: 4,
                         ..cfg1.clone()
                     };
-                    let (e1, s1) = slim_with_stats(&x, &y, Some(&x), Some(&y), &cfg1).unwrap();
-                    let (e4, s4) = slim_with_stats(&x, &y, Some(&x), Some(&y), &cfg4).unwrap();
+                    let RunOutcome {
+                        model: e1,
+                        stats: s1,
+                    } = slim_run(&x, &y, &cfg1, RunOptions::new().with_test(&x, &y)).unwrap();
+                    let RunOutcome {
+                        model: e4,
+                        stats: s4,
+                    } = slim_run(&x, &y, &cfg4, RunOptions::new().with_test(&x, &y)).unwrap();
                     assert_eq!(e1.fitness.unwrap().to_bits(), e4.fitness.unwrap().to_bits());
                     assert_eq!(
                         e1.test_fitness.unwrap().to_bits(),
@@ -635,10 +640,9 @@ fn single_run_cross_algorithm_validation_and_mixed_campaign_gating() {
 
 #[test]
 fn stats_observers_control_flow_break_and_memory_estimators_hold() {
-    use slim_gsgp::{
-        estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, gp_with_observer,
-        gp_with_observer_and_stats, gsgp_with_observer_and_stats, gsgp_with_stats,
-        slim_with_observer_and_stats, StopReason,
+    use flora::{
+        estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, gp_run, gsgp_run,
+        GpIndividual, GsgpTree, SlimIndividual, StopReason,
     };
     use std::ops::ControlFlow;
 
@@ -653,7 +657,7 @@ fn stats_observers_control_flow_break_and_memory_estimators_hold() {
     .unwrap();
     let y = vec![3.0, 1.0, 2.0, 2.0, -2.5, 3.5];
 
-    // 1. gp_with_observer captures every generation 0..=n_iter.
+    // 1. gp_run observer captures every generation 0..=n_iter.
     let gp_cfg = GpConfig {
         pop_size: 8,
         n_iter: 5,
@@ -662,22 +666,39 @@ fn stats_observers_control_flow_break_and_memory_estimators_hold() {
         ..GpConfig::default()
     };
     let mut gp_gens = Vec::new();
-    let _ = gp_with_observer(&x, &y, Some(&x), Some(&y), &gp_cfg, |snap| {
-        gp_gens.push(snap.generation);
-    })
+    let _ = gp_run(
+        &x,
+        &y,
+        &gp_cfg,
+        RunOptions::<GpIndividual>::new()
+            .with_test(&x, &y)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                gp_gens.push(snap.generation);
+                ControlFlow::Continue(())
+            }),
+    )
     .unwrap();
     assert_eq!(gp_gens, vec![0, 1, 2, 3, 4, 5]);
 
     // 2. ControlFlow::Break(()) stops GP, GSGP, and SLIM cleanly at generation 2 with accurate RunStats.
-    let (_, gp_stats) =
-        gp_with_observer_and_stats(&x, &y, Some(&x), Some(&y), &gp_cfg, |snap, _| {
-            if snap.generation >= 2 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .unwrap();
+    let gp_stats = gp_run(
+        &x,
+        &y,
+        &gp_cfg,
+        RunOptions::<GpIndividual>::new()
+            .with_test(&x, &y)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                if snap.generation >= 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }),
+    )
+    .unwrap()
+    .stats;
     assert_eq!(gp_stats.generations.len(), 3);
     assert_eq!(gp_stats.generations.last().unwrap().generation, 2);
     assert_eq!(gp_stats.stop_reason, StopReason::Completed);
@@ -690,20 +711,30 @@ fn stats_observers_control_flow_break_and_memory_estimators_hold() {
         seed: 42,
         ..GsgpConfig::default()
     };
-    let (gsgp_full, gsgp_full_stats) =
-        gsgp_with_stats(&x, &y, Some(&x), Some(&y), &gsgp_cfg).unwrap();
+    let RunOutcome {
+        model: gsgp_full,
+        stats: gsgp_full_stats,
+    } = gsgp_run(&x, &y, &gsgp_cfg, RunOptions::new().with_test(&x, &y)).unwrap();
     assert!(gsgp_full.fitness.unwrap().is_finite());
     assert_eq!(gsgp_full_stats.generations.len(), 6);
     assert_eq!(gsgp_full_stats.stop_reason, StopReason::Completed);
-    let (_, gsgp_break_stats) =
-        gsgp_with_observer_and_stats(&x, &y, Some(&x), Some(&y), &gsgp_cfg, |snap, _| {
-            if snap.generation >= 2 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .unwrap();
+    let gsgp_break_stats = gsgp_run(
+        &x,
+        &y,
+        &gsgp_cfg,
+        RunOptions::<GsgpTree>::new()
+            .with_test(&x, &y)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                if snap.generation >= 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }),
+    )
+    .unwrap()
+    .stats;
     assert_eq!(gsgp_break_stats.generations.len(), 3);
     assert_eq!(gsgp_break_stats.generations.last().unwrap().generation, 2);
     assert_eq!(gsgp_break_stats.stop_reason, StopReason::Completed);
@@ -715,15 +746,23 @@ fn stats_observers_control_flow_break_and_memory_estimators_hold() {
         seed: 42,
         ..SlimConfig::default()
     };
-    let (_, slim_break_stats) =
-        slim_with_observer_and_stats(&x, &y, Some(&x), Some(&y), &slim_cfg, false, |snap, _| {
-            if snap.generation >= 2 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .unwrap();
+    let slim_break_stats = slim_run(
+        &x,
+        &y,
+        &slim_cfg,
+        RunOptions::<SlimIndividual>::new()
+            .with_test(&x, &y)
+            .with_record_test(false)
+            .with_observer(&mut |snap, _| {
+                if snap.generation >= 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }),
+    )
+    .unwrap()
+    .stats;
     assert_eq!(slim_break_stats.generations.len(), 3);
     assert_eq!(slim_break_stats.generations.last().unwrap().generation, 2);
     assert_eq!(slim_break_stats.stop_reason, StopReason::Completed);
@@ -739,7 +778,7 @@ fn stats_observers_control_flow_break_and_memory_estimators_hold() {
 
 #[test]
 fn scalers_treat_rounding_noise_as_constant() {
-    use slim_gsgp::classification::TargetScaler;
+    use flora::classification::TargetScaler;
     let noisy = [0.1 + 0.2, 0.3, 0.3];
     let scaler =
         StandardScaler::fit(&Matrix::from_col_major(3, 1, noisy.to_vec()).unwrap()).unwrap();
@@ -759,8 +798,8 @@ fn scalers_treat_rounding_noise_as_constant() {
 
 #[test]
 fn error_metrics_survive_extreme_magnitudes() {
-    use slim_gsgp::diversity::gsgp_pop_div_from_vectors;
-    use slim_gsgp::fitness::{mae, mae_int, rmse};
+    use flora::diversity::gsgp_pop_div_from_vectors;
+    use flora::fitness::{mae, mae_int, rmse};
     let big = [1e308; 4];
     let zero = [0.0; 4];
     for value in [mae(&big, &zero), mae_int(&big, &zero)] {
@@ -817,7 +856,7 @@ fn accepted_block_replacements_are_not_fallbacks() {
         slim_version: SlimVersion::PlusSig2,
         ..SlimConfig::default()
     };
-    let (_, stats) = slim_with_stats(&x, &y, None, None, &cfg).unwrap();
+    let stats = slim_run(&x, &y, &cfg, RunOptions::new()).unwrap().stats;
     // With this strategy every fallback copies its parent, so copies bound the fallbacks.
     assert!(stats.total_fallbacks() > 0);
     for g in &stats.generations {

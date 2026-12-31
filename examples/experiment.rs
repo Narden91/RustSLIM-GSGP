@@ -1,17 +1,15 @@
 mod app {
-    use serde_json::{json, Value};
-    use slim_gsgp::datasets::{load_concrete_strength, load_efficiency_heating};
-    use slim_gsgp::experiment::{
-        DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary,
-    };
-    use slim_gsgp::explain::{explain_slim_on_data, format_slim_tree, FormatOptions};
-    use slim_gsgp::fitness::rmse;
-    use slim_gsgp::slim::{slim, SlimConfig};
-    use slim_gsgp::stn::{slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder};
-    use slim_gsgp::types::{
+    use flora::datasets::{load_concrete_strength, load_efficiency_heating};
+    use flora::experiment::{DatasetSummary, ExperimentDir, ExperimentManifest, MetricsSummary};
+    use flora::explain::{explain_slim_on_data, format_slim_tree, FormatOptions};
+    use flora::fitness::rmse;
+    use flora::slim::{slim, SlimConfig};
+    use flora::stn::{slim_with_trajectory, LocationMode, RunTrajectory, StnBuilder};
+    use flora::types::{
         FitnessKind, FitnessMetric, LogLevel, Matrix, Result, SlimError, SlimVersion,
     };
-    use slim_gsgp::utils::{train_test_split, train_test_split_indices};
+    use flora::utils::{train_test_split, train_test_split_indices};
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -363,6 +361,6 @@ mod app {
     }
 }
 
-fn main() -> slim_gsgp::Result<()> {
+fn main() -> flora::Result<()> {
     app::run()
 }

@@ -32,7 +32,7 @@ impl BenchmarkSpec {
     }
 }
 
-/// Built-in benchmark datasets bundled with `slim_gsgp`.
+/// Built-in benchmark datasets bundled with `flora`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BenchmarkDataset {
     /// Residential Building Sale Price dataset (372 samples, 107 features).
@@ -199,84 +199,40 @@ pub fn load_benchmark(dataset: BenchmarkDataset) -> Result<Dataset> {
     load_delimited_str(spec.data, spec.opts)
 }
 
-/// Loads the bundled [`BenchmarkDataset::ResidBuildSalePrice`] dataset (372 samples, 107 features).
-pub fn load_resid_build_sale_price() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::ResidBuildSalePrice)
+macro_rules! define_benchmark_loaders {
+    ($($fn_name:ident => $variant:ident, $summary:literal;)*) => {
+        $(
+            #[doc = concat!(
+                "Loads the bundled [`BenchmarkDataset::",
+                stringify!($variant),
+                "`] dataset (",
+                $summary,
+                ")."
+            )]
+            pub fn $fn_name() -> Result<Dataset> {
+                load_benchmark(BenchmarkDataset::$variant)
+            }
+        )*
+    };
 }
 
-/// Loads the bundled [`BenchmarkDataset::Istanbul`] dataset (536 samples, 7 features).
-pub fn load_istanbul() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Istanbul)
-}
-
-/// Loads the bundled [`BenchmarkDataset::Airfoil`] dataset (1,503 samples, 5 features).
-pub fn load_airfoil() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Airfoil)
-}
-
-/// Loads the bundled [`BenchmarkDataset::BikeSharing`] dataset (731 samples, 13 features).
-pub fn load_bike_sharing() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::BikeSharing)
-}
-
-/// Loads the bundled [`BenchmarkDataset::Boston`] dataset (506 samples, 13 features).
-pub fn load_boston() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Boston)
-}
-
-/// Loads the bundled [`BenchmarkDataset::BreastCancer`] dataset (569 samples, 30 features).
-pub fn load_breast_cancer() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::BreastCancer)
-}
-
-/// Loads the bundled [`BenchmarkDataset::ConcreteSlump`] dataset (103 samples, 7 features).
-pub fn load_concrete_slump() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::ConcreteSlump)
-}
-
-/// Loads the bundled [`BenchmarkDataset::ConcreteStrength`] dataset (1,005 samples, 8 features).
-pub fn load_concrete_strength() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::ConcreteStrength)
-}
-
-/// Loads the bundled [`BenchmarkDataset::Diabetes`] dataset (442 samples, 10 features).
-pub fn load_diabetes() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Diabetes)
-}
-
-/// Loads the bundled [`BenchmarkDataset::EfficiencyHeating`] dataset (768 samples, 8 features).
-pub fn load_efficiency_heating() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::EfficiencyHeating)
-}
-
-/// Loads the bundled [`BenchmarkDataset::EfficiencyCooling`] dataset (768 samples, 8 features).
-pub fn load_efficiency_cooling() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::EfficiencyCooling)
-}
-
-/// Loads the bundled [`BenchmarkDataset::ForestFires`] dataset (513 samples, 43 features).
-pub fn load_forest_fires() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::ForestFires)
-}
-
-/// Loads the bundled [`BenchmarkDataset::ParkinsonUpdrs`] dataset (5,875 samples, 19 features).
-pub fn load_parkinson_updrs() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::ParkinsonUpdrs)
-}
-
-/// Loads the bundled [`BenchmarkDataset::Ld50`] dataset (234 samples, 626 features).
-pub fn load_ld50() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Ld50)
-}
-
-/// Loads the bundled [`BenchmarkDataset::Ppb`] dataset (131 samples, 626 features).
-pub fn load_ppb() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Ppb)
-}
-
-/// Loads the bundled [`BenchmarkDataset::Bioav`] dataset (358 samples, 241 features).
-pub fn load_bioav() -> Result<Dataset> {
-    load_benchmark(BenchmarkDataset::Bioav)
+define_benchmark_loaders! {
+    load_resid_build_sale_price => ResidBuildSalePrice, "372 samples, 107 features";
+    load_istanbul => Istanbul, "536 samples, 7 features";
+    load_airfoil => Airfoil, "1,503 samples, 5 features";
+    load_bike_sharing => BikeSharing, "731 samples, 13 features";
+    load_boston => Boston, "506 samples, 13 features";
+    load_breast_cancer => BreastCancer, "569 samples, 30 features";
+    load_concrete_slump => ConcreteSlump, "103 samples, 7 features";
+    load_concrete_strength => ConcreteStrength, "1,005 samples, 8 features";
+    load_diabetes => Diabetes, "442 samples, 10 features";
+    load_efficiency_heating => EfficiencyHeating, "768 samples, 8 features";
+    load_efficiency_cooling => EfficiencyCooling, "768 samples, 8 features";
+    load_forest_fires => ForestFires, "513 samples, 43 features";
+    load_parkinson_updrs => ParkinsonUpdrs, "5,875 samples, 19 features";
+    load_ld50 => Ld50, "234 samples, 626 features";
+    load_ppb => Ppb, "131 samples, 626 features";
+    load_bioav => Bioav, "358 samples, 241 features";
 }
 
 #[cfg(test)]

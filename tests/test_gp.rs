@@ -1,38 +1,16 @@
-use slim_gsgp::algorithms::{EarlyStoppingConfig, StopReason};
-use slim_gsgp::fitness::{r2_score, rmse};
-use slim_gsgp::gp::{
-    gp, gp_with_stats, gp_with_validation_and_observer_and_stats, GpConfig, GpIndividual,
-};
-use slim_gsgp::tree::ExprNode;
-use slim_gsgp::{FitnessKind, FitnessMetric, FunctionOp, LogLevel, Matrix, SlimError};
+mod common;
+
+use common::{temp_dir, tiny_data};
+use flora::algorithms::{EarlyStoppingConfig, RunOptions, RunOutcome, StopReason};
+use flora::fitness::{r2_score, rmse};
+use flora::gp::{gp, gp_run, GpConfig, GpIndividual};
+use flora::tree::ExprNode;
+use flora::{FitnessKind, FitnessMetric, FunctionOp, LogLevel, Matrix, SlimError};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "slim_gsgp_test_gp_{label}_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    dir
-}
-
-fn dummy_data() -> (Matrix, Vec<f64>, Matrix, Vec<f64>) {
-    let x_train = Matrix::from_rows(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
-    let y_train = vec![1.0, 0.0];
-    let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![7.0, 8.0]]).unwrap();
-    let y_test = vec![1.0, 0.0];
-    (x_train, y_train, x_test, y_test)
-}
 
 #[test]
 fn test_gp_valid_inputs() {
-    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let (x_train, y_train, x_test, y_test) = tiny_data();
     let cfg = GpConfig {
         pop_size: 20,
         n_iter: 3,
@@ -56,7 +34,7 @@ fn test_gp_valid_inputs() {
 
 #[test]
 fn test_gp_invalid_configs_and_shapes() {
-    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let (x_train, y_train, x_test, y_test) = tiny_data();
     let base = GpConfig {
         pop_size: 10,
         n_iter: 2,
@@ -91,93 +69,52 @@ fn test_gp_invalid_configs_and_shapes() {
     ));
 
     // Config errors
-    let bad_configs = [
-        GpConfig {
-            pop_size: 0,
-            ..base.clone()
-        },
-        GpConfig {
-            n_iter: 0,
-            ..base.clone()
-        },
-        GpConfig {
-            init_depth: 1,
-            ..base.clone()
-        },
-        GpConfig {
-            prob_const: 1.5,
-            ..base.clone()
-        },
-        GpConfig {
-            prob_const: -0.1,
-            ..base.clone()
-        },
-        GpConfig {
-            prob_const: f64::NAN,
-            ..base.clone()
-        },
-        GpConfig {
-            p_xo: 1.1,
-            ..base.clone()
-        },
-        GpConfig {
-            p_xo: -0.2,
-            ..base.clone()
-        },
-        GpConfig {
-            p_xo: f64::NAN,
-            ..base.clone()
-        },
-        GpConfig {
-            init_depth: 5,
-            max_depth: Some(4),
-            ..base.clone()
-        },
-        GpConfig {
-            n_jobs: 0,
-            ..base.clone()
-        },
-        GpConfig {
-            tournament_size: 1,
-            ..base.clone()
-        },
-        GpConfig {
-            elitism: true,
-            n_elites: 0,
-            ..base.clone()
-        },
-        GpConfig {
-            elitism: true,
-            n_elites: 11,
-            ..base.clone()
-        },
-        GpConfig {
-            tree_functions: vec![],
-            ..base.clone()
-        },
-        GpConfig {
-            tree_constants: vec![],
-            ..base.clone()
-        },
-        GpConfig {
-            tree_constants: vec![1.0, f64::INFINITY],
-            ..base.clone()
-        },
+    let bad_cases: &[common::MutCase<GpConfig>] = &[
+        ("pop_size=0", |c| c.pop_size = 0),
+        ("n_iter=0", |c| c.n_iter = 0),
+        ("init_depth=1", |c| c.init_depth = 1),
+        ("prob_const>1", |c| c.prob_const = 1.5),
+        ("prob_const<0", |c| c.prob_const = -0.1),
+        ("prob_const=NaN", |c| c.prob_const = f64::NAN),
+        ("p_xo>1", |c| c.p_xo = 1.1),
+        ("p_xo<0", |c| c.p_xo = -0.2),
+        ("p_xo=NaN", |c| c.p_xo = f64::NAN),
+        ("max_depth<init", |c| {
+            c.init_depth = 5;
+            c.max_depth = Some(4);
+        }),
+        ("n_jobs=0", |c| c.n_jobs = 0),
+        ("tournament_size=1", |c| c.tournament_size = 1),
+        ("elitism n_elites=0", |c| {
+            c.elitism = true;
+            c.n_elites = 0;
+        }),
+        ("elitism n_elites>pop", |c| {
+            c.elitism = true;
+            c.n_elites = 11;
+        }),
+        ("empty tree_functions", |c| c.tree_functions.clear()),
+        ("empty tree_constants", |c| c.tree_constants.clear()),
+        ("inf tree_constants", |c| {
+            c.tree_constants = vec![1.0, f64::INFINITY];
+        }),
     ];
-    for cfg in &bad_configs {
+    for &(label, mutate) in bad_cases {
+        let mut cfg = base.clone();
+        mutate(&mut cfg);
         assert!(
             matches!(
-                gp(&x_train, &y_train, None, None, cfg),
+                gp(&x_train, &y_train, None, None, &cfg),
                 Err(SlimError::InvalidConfig(_))
             ),
-            "expected InvalidConfig for {cfg:?}"
+            "expected InvalidConfig for {label}"
         );
     }
 }
 
 #[test]
 fn test_gp_seed_reproducibility() {
-    let (x_train, y_train, x_test, _) = dummy_data();
+    let (x_train, y_train, x_test, _) = tiny_data();
     let cfg = GpConfig {
         pop_size: 30,
         n_iter: 5,
@@ -243,7 +180,7 @@ fn test_gp_n_jobs_exact_determinism() {
 
 #[test]
 fn test_gp_no_max_depth_and_enforced_max_depth() {
-    let (x_train, y_train, _, _) = dummy_data();
+    let (x_train, y_train, _, _) = tiny_data();
 
     let unbounded = GpConfig {
         pop_size: 10,
@@ -327,7 +264,7 @@ fn test_gp_maximization_with_r2_and_custom_fitness() {
 
 #[test]
 fn test_gp_save_and_load_roundtrip() {
-    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let (x_train, y_train, x_test, y_test) = tiny_data();
     let dir = temp_dir("model_io");
     let model_path = dir.join("nested").join("elite.json");
 
@@ -544,17 +481,20 @@ fn test_gp_early_stopping_gen0_target_and_validation_patience_parity() {
         ..GpConfig::default()
     };
     let mut seen_gens = Vec::new();
-    let (gen0_elite, gen0_stats) = gp_with_validation_and_observer_and_stats(
+    let RunOutcome {
+        model: gen0_elite,
+        stats: gen0_stats,
+    } = gp_run(
         &x_train,
         &y_train,
-        None,
-        Some(&x_test),
-        Some(&y_test),
         &target_cfg,
-        |snap, _| {
-            seen_gens.push(snap.generation);
-            std::ops::ControlFlow::Continue(())
-        },
+        RunOptions::<GpIndividual>::new()
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                seen_gens.push(snap.generation);
+                std::ops::ControlFlow::Continue(())
+            }),
     )
     .unwrap();
     assert_eq!(gen0_stats.stop_reason, StopReason::TargetReached);
@@ -588,27 +528,35 @@ fn test_gp_early_stopping_gen0_target_and_validation_patience_parity() {
         ..val_cfg_1.clone()
     };
     let mut last_snap_expr = None;
-    let (e1, s1) = gp_with_validation_and_observer_and_stats(
+    let RunOutcome {
+        model: e1,
+        stats: s1,
+    } = gp_run(
         &x_train,
         &y_train,
-        Some((&x_val, &y_val)),
-        Some(&x_test),
-        Some(&y_test),
         &val_cfg_1,
-        |snap, _| {
-            last_snap_expr = Some(snap.elite.expr.clone());
-            std::ops::ControlFlow::Continue(())
-        },
+        RunOptions::<GpIndividual>::new()
+            .with_validation(&x_val, &y_val)
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |snap, _| {
+                last_snap_expr = Some(snap.elite.expr.clone());
+                std::ops::ControlFlow::Continue(())
+            }),
     )
     .unwrap();
-    let (e4, s4) = gp_with_validation_and_observer_and_stats(
+    let RunOutcome {
+        model: e4,
+        stats: s4,
+    } = gp_run(
         &x_train,
         &y_train,
-        Some((&x_val, &y_val)),
-        Some(&x_test),
-        Some(&y_test),
         &val_cfg_4,
-        |_, _| std::ops::ControlFlow::Continue(()),
+        RunOptions::<GpIndividual>::new()
+            .with_validation(&x_val, &y_val)
+            .with_test(&x_test, &y_test)
+            .with_record_test(true)
+            .with_observer(&mut |_, _| std::ops::ControlFlow::Continue(())),
     )
     .unwrap();
     assert_eq!(s1.stop_reason, StopReason::PatienceExhausted);
@@ -635,7 +583,10 @@ fn test_gp_early_stopping_gen0_target_and_validation_patience_parity() {
         },
         ..val_cfg_1.clone()
     };
-    let (es_elite, es_stats) = gp_with_stats(&x_train, &y_train, None, None, &split_cfg).unwrap();
+    let RunOutcome {
+        model: es_elite,
+        stats: es_stats,
+    } = gp_run(&x_train, &y_train, &split_cfg, RunOptions::new()).unwrap();
     assert_eq!(es_stats.stop_reason, StopReason::PatienceExhausted);
     assert!(es_stats.best_validation_fitness.is_some());
     assert_eq!(es_elite.n_features, Some(2));
@@ -685,8 +636,14 @@ fn test_gp_parsimony_pressure_sign_and_lexicographic_tie_break_and_default_ident
         parsimony_coefficient: 0.05,
         ..base_r2.clone()
     };
-    let (elite_base, stats_base) = gp_with_stats(&x_train, &y_train, None, None, &base_r2).unwrap();
-    let (elite_pen, stats_pen) = gp_with_stats(&x_train, &y_train, None, None, &pen_r2).unwrap();
+    let RunOutcome {
+        model: elite_base,
+        stats: stats_base,
+    } = gp_run(&x_train, &y_train, &base_r2, RunOptions::new()).unwrap();
+    let RunOutcome {
+        model: elite_pen,
+        stats: stats_pen,
+    } = gp_run(&x_train, &y_train, &pen_r2, RunOptions::new()).unwrap();
     let raw_r2 = r2_score(&y_train, &elite_pen.predict(&x_train).unwrap());
     assert!((elite_pen.fitness.unwrap() - raw_r2).abs() < 1e-12);
     assert!(
@@ -714,8 +671,12 @@ fn test_gp_parsimony_pressure_sign_and_lexicographic_tie_break_and_default_ident
         lexicographic_parsimony: true,
         ..lex_off.clone()
     };
-    let (_, s_off) = gp_with_stats(&x_train, &y_zero, None, None, &lex_off).unwrap();
-    let (_, s_on) = gp_with_stats(&x_train, &y_zero, None, None, &lex_on).unwrap();
+    let s_off = gp_run(&x_train, &y_zero, &lex_off, RunOptions::new())
+        .unwrap()
+        .stats;
+    let s_on = gp_run(&x_train, &y_zero, &lex_on, RunOptions::new())
+        .unwrap()
+        .stats;
     assert!(
         s_on.generations.last().unwrap().pop_nodes <= s_off.generations.last().unwrap().pop_nodes
     );
@@ -734,7 +695,7 @@ fn test_gp_parsimony_pressure_sign_and_lexicographic_tie_break_and_default_ident
 
 #[test]
 fn gp_covariant_parsimony_erc_const_mutation_thread_invariance_and_default_parity() {
-    let (x_train, y_train, x_test, y_test) = dummy_data();
+    let (x_train, y_train, x_test, y_test) = tiny_data();
     let x_rich = Matrix::from_rows(&[
         vec![1.0, 2.0],
         vec![2.0, -1.0],
@@ -821,11 +782,9 @@ fn gp_covariant_parsimony_erc_const_mutation_thread_invariance_and_default_parit
     // 3. Scale-adaptive covariant parsimony: unlike fixed scalar parsimony, covariant parsimony
     //    adapts automatically when target values are scaled by 1e-3 without collapsing to stumps.
     let y_tiny: Vec<f64> = y_rich.iter().map(|&y| y * 1e-3).collect();
-    let (_, stats_cov) = gp_with_stats(
+    let stats_cov = gp_run(
         &x_rich,
         &y_tiny,
-        None,
-        None,
         &GpConfig {
             pop_size: 32,
             n_iter: 6,
@@ -836,13 +795,13 @@ fn gp_covariant_parsimony_erc_const_mutation_thread_invariance_and_default_parit
             seed: 7,
             ..GpConfig::default()
         },
+        RunOptions::new(),
     )
-    .unwrap();
-    let (_, stats_fixed) = gp_with_stats(
+    .unwrap()
+    .stats;
+    let stats_fixed = gp_run(
         &x_rich,
         &y_tiny,
-        None,
-        None,
         &GpConfig {
             pop_size: 32,
             n_iter: 6,
@@ -853,8 +812,10 @@ fn gp_covariant_parsimony_erc_const_mutation_thread_invariance_and_default_parit
             seed: 7,
             ..GpConfig::default()
         },
+        RunOptions::new(),
     )
-    .unwrap();
+    .unwrap()
+    .stats;
     assert!(
         stats_cov.generations.last().unwrap().pop_nodes
             > stats_fixed.generations.last().unwrap().pop_nodes,

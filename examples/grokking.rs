@@ -1,14 +1,16 @@
 //! Delayed generalization pilot. Write one JSON record per run to stdout.
 #[path = "grokking/confirmation.rs"]
 mod confirmation;
+use flora::{
+    gp_run, gsgp_run, rmse, slim_run, stn::classify_transition, FitnessMetric, GpConfig,
+    GpIndividual, GsgpConfig, GsgpTree, LogLevel, Matrix, RunOptions, SlimBlock, SlimConfig,
+    SlimIndividual, TransitionKind,
+};
 use rand::{seq::SliceRandom, Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
-use slim_gsgp::{
-    gp_with_observer, gsgp_with_observer, rmse, slim_with_observer, stn::classify_transition,
-    FitnessMetric, GpConfig, GsgpConfig, LogLevel, Matrix, SlimBlock, SlimConfig, TransitionKind,
-};
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -47,7 +49,7 @@ fn sample(
     control: Control,
     seed: u64,
     split: Split,
-) -> slim_gsgp::Result<(Matrix, Vec<f64>)> {
+) -> flora::Result<(Matrix, Vec<f64>)> {
     let (n, stream) = match split {
         Split::Train(rows) => (rows, 0),
         Split::Validation => (128, 1),
@@ -179,8 +181,8 @@ struct Run {
 struct Replay {
     confirmed: bool,
     test_rmse: Vec<f64>,
-    before: slim_gsgp::ExprNode,
-    after: slim_gsgp::ExprNode,
+    before: flora::ExprNode,
+    after: flora::ExprNode,
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +190,14 @@ enum Phase {
     Pilot,
     Search(usize),
     Replicate(usize),
+}
+
+fn counted(calls: &Arc<AtomicUsize>) -> FitnessMetric {
+    let counter = Arc::clone(calls);
+    FitnessMetric::custom("counted_rmse", move |actual, predicted| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        rmse(actual, predicted)
+    })
 }
 
 fn run(
@@ -219,52 +229,54 @@ fn run(
     let (v, vy) = sample(target, control, data_seed, Split::Validation)?;
     let (z, zy) = sample(target, control, data_seed, Split::Outside)?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&calls);
-    let metric = FitnessMetric::custom("counted_rmse", move |actual, predicted| {
-        counter.fetch_add(1, Ordering::Relaxed);
-        rmse(actual, predicted)
-    });
+    let metric = counted(&calls);
     let mut trace = Vec::new();
     let mut previous: Option<Vec<f64>> = None;
     let mut lineage: Option<Vec<Arc<SlimBlock>>> = None;
+    // Observer callbacks return ControlFlow. Retain the first failed measurement.
+    let mut status: Result<(), Box<dyn std::error::Error>> = Ok(());
     let mut record = |generation,
                       train: Option<f64>,
                       nodes,
                       blocks: Option<&[Arc<SlimBlock>]>,
-                      predictions: slim_gsgp::Result<Vec<f64>>,
-                      outside: slim_gsgp::Result<Vec<f64>>|
-     -> Result<(), Box<dyn std::error::Error>> {
-        let predictions = predictions?;
-        let train = train.ok_or("missing elite fitness")?;
-        let validation = rmse(&vy, &predictions);
-        let outside = rmse(&zy, &outside?);
-        let prediction_step = previous.as_ref().map(|p| rmse(p, &predictions));
-        if ![train, validation, outside]
-            .into_iter()
-            .chain(prediction_step)
-            .all(f64::is_finite)
-        {
-            return Err("nonfinite pilot observation".into());
+                      predictions: flora::Result<Vec<f64>>,
+                      outside: flora::Result<Vec<f64>>|
+     -> ControlFlow<()> {
+        if status.is_ok() {
+            status = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let predictions = predictions?;
+                let train = train.ok_or("missing elite fitness")?;
+                let validation = rmse(&vy, &predictions);
+                let outside = rmse(&zy, &outside?);
+                let prediction_step = previous.as_ref().map(|p| rmse(p, &predictions));
+                if ![train, validation, outside]
+                    .into_iter()
+                    .chain(prediction_step)
+                    .all(f64::is_finite)
+                {
+                    return Err("nonfinite pilot observation".into());
+                }
+                let pair = lineage.as_deref().zip(blocks);
+                trace.push(Point {
+                    generation,
+                    calls: calls.load(Ordering::Relaxed),
+                    train,
+                    validation,
+                    outside,
+                    nodes,
+                    blocks: blocks.map(<[_]>::len),
+                    founder_changed: pair.map(|(a, b)| !Arc::ptr_eq(&a[0], &b[0])),
+                    deflation: pair
+                        .map(|(a, b)| classify_transition(a, b) == TransitionKind::Deflate),
+                    prediction_step,
+                });
+                previous = Some(predictions);
+                lineage = blocks.map(<[_]>::to_vec);
+                Ok(())
+            })();
         }
-        let pair = lineage.as_deref().zip(blocks);
-        trace.push(Point {
-            generation,
-            calls: calls.load(Ordering::Relaxed),
-            train,
-            validation,
-            outside,
-            nodes,
-            blocks: blocks.map(<[_]>::len),
-            founder_changed: pair.map(|(a, b)| !Arc::ptr_eq(&a[0], &b[0])),
-            deflation: pair.map(|(a, b)| classify_transition(a, b) == TransitionKind::Deflate),
-            prediction_step,
-        });
-        previous = Some(predictions);
-        lineage = blocks.map(<[_]>::to_vec);
-        Ok(())
+        ControlFlow::Continue(())
     };
-    // Observer callbacks return (). Retain the first failed measurement.
-    let mut status = Ok(());
     let mut elites = Vec::new();
     match method {
         Method::Gp => {
@@ -276,24 +288,28 @@ fn run(
                 fitness_function: metric,
                 test_elite: false,
                 log_level: LogLevel::None,
-                n_jobs: 1,
                 ..Default::default()
             };
-            gp_with_observer(&x, &y, None, None, &cfg, |s| {
-                if matches!(phase, Phase::Replicate(_)) {
-                    elites.push(s.elite.clone());
-                }
-                if status.is_ok() {
-                    status = record(
-                        s.generation,
-                        s.elite.fitness,
-                        s.elite.node_count,
-                        None,
-                        s.elite.predict(&v),
-                        s.elite.predict(&z),
-                    );
-                }
-            })?;
+            let _ = gp_run(
+                &x,
+                &y,
+                &cfg,
+                RunOptions::<GpIndividual>::new()
+                    .with_record_test(true)
+                    .with_observer(&mut |s, _| {
+                        if matches!(phase, Phase::Replicate(_)) {
+                            elites.push(s.elite.clone());
+                        }
+                        record(
+                            s.generation,
+                            s.elite.fitness,
+                            s.elite.node_count,
+                            None,
+                            s.elite.predict(&v),
+                            s.elite.predict(&z),
+                        )
+                    }),
+            )?;
         }
         Method::Gsgp => {
             let cfg = GsgpConfig {
@@ -305,21 +321,25 @@ fn run(
                 reconstruct: true,
                 test_elite: false,
                 log_level: LogLevel::None,
-                n_jobs: 1,
                 ..Default::default()
             };
-            gsgp_with_observer(&x, &y, None, None, &cfg, |s| {
-                if status.is_ok() {
-                    status = record(
-                        s.generation,
-                        s.elite.fitness,
-                        s.elite.nodes,
-                        None,
-                        s.elite.predict(&v),
-                        s.elite.predict(&z),
-                    );
-                }
-            })?;
+            let _ = gsgp_run(
+                &x,
+                &y,
+                &cfg,
+                RunOptions::<GsgpTree>::new()
+                    .with_record_test(true)
+                    .with_observer(&mut |s, _| {
+                        record(
+                            s.generation,
+                            s.elite.fitness,
+                            s.elite.nodes,
+                            None,
+                            s.elite.predict(&v),
+                            s.elite.predict(&z),
+                        )
+                    }),
+            )?;
         }
         Method::Slim => {
             let cfg = SlimConfig {
@@ -328,24 +348,27 @@ fn run(
                 init_depth: 4,
                 seed: search_seed,
                 fitness_function: metric,
-                reconstruct: true,
                 test_elite: false,
                 log_level: LogLevel::None,
-                n_jobs: 1,
                 ..Default::default()
             };
-            slim_with_observer(&x, &y, None, None, &cfg, false, |s| {
-                if status.is_ok() {
-                    status = record(
-                        s.generation,
-                        s.elite.fitness,
-                        s.elite.nodes_count,
-                        s.elite.blocks.as_deref(),
-                        s.elite.predict(&v),
-                        s.elite.predict(&z),
-                    );
-                }
-            })?;
+            let _ = slim_run(
+                &x,
+                &y,
+                &cfg,
+                RunOptions::<SlimIndividual>::new()
+                    .with_record_test(false)
+                    .with_observer(&mut |s, _| {
+                        record(
+                            s.generation,
+                            s.elite.fitness,
+                            s.elite.nodes_count,
+                            s.elite.blocks.as_deref(),
+                            s.elite.predict(&v),
+                            s.elite.predict(&z),
+                        )
+                    }),
+            )?;
         }
     }
     status?;
@@ -493,16 +516,24 @@ mod tests {
             ..Default::default()
         };
         let mut expressions = Vec::new();
-        let pedigree = slim_gsgp::gp::gp_pedigree(&x, &y, &cfg, 0.0, |s| {
+        let pedigree = flora::gp::gp_pedigree(&x, &y, &cfg, 0.0, |s| {
             expressions.push(serde_json::to_value(&s.elite.expr).unwrap());
         })
         .unwrap();
-        gp_with_observer(&x, &y, None, None, &cfg, |s| {
-            assert_eq!(
-                expressions[s.generation],
-                serde_json::to_value(&s.elite.expr).unwrap()
-            );
-        })
+        let _ = gp_run(
+            &x,
+            &y,
+            &cfg,
+            RunOptions::<GpIndividual>::new()
+                .with_record_test(true)
+                .with_observer(&mut |s, _| {
+                    assert_eq!(
+                        expressions[s.generation],
+                        serde_json::to_value(&s.elite.expr).unwrap()
+                    );
+                    ControlFlow::Continue(())
+                }),
+        )
         .unwrap();
         let archive = run(
             Target::Difference,
@@ -544,7 +575,7 @@ mod tests {
                 log_level: LogLevel::None,
                 ..Default::default()
             };
-            slim_gsgp::slim::slim_block_limit(
+            flora::slim::slim_block_limit(
                 &x,
                 &y,
                 &cfg,

@@ -1,11 +1,13 @@
 //! Run-length compressed SLIM-GSGP elite trajectory recording.
 
 use super::location::blocks_exact_eq;
+use crate::algorithms::common::RunOptions;
 use crate::algorithms::slim::{
-    slim_with_observer, SlimBlock, SlimConfig, SlimGenerationSnapshot, SlimIndividual,
+    slim_run, SlimBlock, SlimConfig, SlimGenerationSnapshot, SlimIndividual,
 };
 use crate::types::{Matrix, Result, SlimError, SlimVersion};
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Structural transition between two consecutive elite states in a SLIM-GSGP run.
@@ -86,7 +88,7 @@ pub struct RunTrajectory {
 ///
 /// Returns [`SlimError::InvalidConfig`] if `config.reconstruct` is `false` or if any SLIM
 /// hyperparameter in `config` is invalid, and propagates input validation or evaluation errors
-/// from [`slim_with_observer`].
+/// from [`slim_run`](crate::algorithms::slim::slim_run).
 pub fn slim_with_trajectory(
     x_train: &Matrix,
     y_train: &[f64],
@@ -107,38 +109,40 @@ pub fn slim_with_trajectory(
     let mut events: Vec<TrajectoryEvent> = Vec::new();
     let mut total_generations = 0usize;
 
-    let elite = slim_with_observer(
+    let elite = slim_run(
         x_train,
         y_train,
-        x_test,
-        y_test,
         config,
-        record_test,
-        |snap: SlimGenerationSnapshot<'_>| {
-            total_generations += 1;
-            let blocks = snap.elite.blocks.as_deref().unwrap_or(&[]);
-            if let Some(last) = events.last_mut() {
-                if blocks_exact_eq(&last.blocks, blocks) {
-                    last.hold_len += 1;
-                    if last.test_fitness.is_none() {
-                        last.test_fitness = snap.elite_test_fitness;
+        RunOptions::<SlimIndividual>::new()
+            .with_optional_test(x_test, y_test)
+            .with_record_test(record_test)
+            .with_observer(&mut |snap: SlimGenerationSnapshot<'_>, _| {
+                total_generations += 1;
+                let blocks = snap.elite.blocks.as_deref().unwrap_or(&[]);
+                if let Some(last) = events.last_mut() {
+                    if blocks_exact_eq(&last.blocks, blocks) {
+                        last.hold_len += 1;
+                        if last.test_fitness.is_none() {
+                            last.test_fitness = snap.elite_test_fitness;
+                        }
+                        return ControlFlow::Continue(());
                     }
-                    return;
                 }
-            }
-            events.push(TrajectoryEvent {
-                first_gen: snap.generation,
-                hold_len: 1,
-                blocks: blocks.to_vec(),
-                size: snap.elite.size,
-                nodes_count: snap.elite.nodes_count,
-                depth: snap.elite.depth,
-                train_fitness: snap.elite.fitness.unwrap_or(f64::NAN),
-                test_fitness: snap.elite_test_fitness,
-                train_semantics: snap.elite.aggregated_train_semantics(),
-            });
-        },
-    )?;
+                events.push(TrajectoryEvent {
+                    first_gen: snap.generation,
+                    hold_len: 1,
+                    blocks: blocks.to_vec(),
+                    size: snap.elite.size,
+                    nodes_count: snap.elite.nodes_count,
+                    depth: snap.elite.depth,
+                    train_fitness: snap.elite.fitness.unwrap_or(f64::NAN),
+                    test_fitness: snap.elite_test_fitness,
+                    train_semantics: snap.elite.aggregated_train_semantics(),
+                });
+                ControlFlow::Continue(())
+            }),
+    )?
+    .model;
 
     let trajectory = RunTrajectory {
         run_label: run_label.into(),

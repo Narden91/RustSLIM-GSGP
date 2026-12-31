@@ -174,7 +174,9 @@ def short_group_label(group: str) -> str:
 
 
 def _block_formula_lines(block: dict[str, Any]) -> list[str]:
-    tight = lambda s: re.sub(r"\s+·\s+", "·", re.sub(r"\s+-\s+", "−", re.sub(r"\s+\+\s+", "+", s)))
+    def tight(s: str) -> str:
+        return re.sub(r"\s+·\s+", "·", re.sub(r"\s+-\s+", "−", re.sub(r"\s+\+\s+", "+", s)))
+
     kind, inner = block["kind"], block.get("inner_formulas") or []
     if kind == "Base":
         return [inner[0] if inner else block.get("formula", "")]

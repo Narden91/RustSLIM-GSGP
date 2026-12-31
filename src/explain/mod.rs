@@ -26,6 +26,7 @@ mod expr;
 mod gp;
 mod slim;
 
+use crate::fs_io::write_dot_escaped;
 use serde::{Deserialize, Serialize};
 
 pub use expr::{format_expr_infix, format_expr_latex, format_expr_tree, simplify_expr};
@@ -83,6 +84,6 @@ impl Default for FormatOptions<'_> {
 
 pub(super) fn escape_dot_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    crate::stn::export::write_dot_escaped(s, &mut out, true);
+    write_dot_escaped(s, &mut out, true);
     out
 }

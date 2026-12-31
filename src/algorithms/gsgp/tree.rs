@@ -1,19 +1,22 @@
-use super::operators::{crossover_size, one_tree_mutation_size, two_tree_mutation_size};
+use super::operators::{
+    apply_clamp, crossover_size, mix_crossover, one_tree_mutation_size, one_tree_step,
+    two_tree_mutation_size, two_tree_step,
+};
 #[cfg(target_arch = "x86_64")]
 use super::operators::{crossover_tile_avx2, one_tree_tile_avx2, two_tree_tile_avx2};
 use crate::algorithms::common::FxHasher;
 use crate::fitness::{evaluate_fitness, EVAL_TILE};
 use crate::fs_io::{load_json, opt_f64_serde, save_json_atomic};
+use crate::functions::sigmoid_slice_in_place;
 #[cfg(target_arch = "x86_64")]
-use crate::functions::sigmoid_slice_avx2_fma;
-use crate::functions::{has_avx2_fma, sigmoid_slice_in_place};
+use crate::functions::{has_avx2_fma, sigmoid_slice_avx2_fma};
 use crate::tree::{
     eval_compiled_slice_into_tile, eval_compiled_slice_readonly, AlignedTile, CompiledSlice,
     EvalScratch, ExprKey, ExprNode, RpnOp,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::tree::{eval_compiled_slice_into_tile_avx2, eval_compiled_slice_readonly_avx2};
-use crate::types::{FitnessMetric, Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
+use crate::types::{FitnessMetric, Matrix, Result, SlimError};
 use crate::utils::check_n_features;
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -841,17 +844,6 @@ fn compile_dag_program(
     Ok((compiled, num_slots, root_slot, peak_live, max_expr_slots))
 }
 
-#[inline(always)]
-fn mix_xo_scalar(p1: f64, p2: f64, r: f64) -> f64 {
-    if r == 0.0 {
-        p2
-    } else if r == 1.0 {
-        p1
-    } else {
-        p1 * r + (1.0 - r) * p2
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn eval_dag_range_scalar(
     compiled: &[CompiledDagOp],
@@ -881,12 +873,8 @@ fn eval_dag_range_scalar(
                     }
                     let r_slice = &expr_stack[0].0[..len];
                     for (i, &rv) in r_slice.iter().enumerate() {
-                        let v = mix_xo_scalar(dag_slots[p1].0[i], dag_slots[p2].0[i], rv);
-                        dag_slots[dst].0[i] = if clamped {
-                            v.clamp(CLAMP_MIN, CLAMP_MAX)
-                        } else {
-                            v
-                        };
+                        let v = mix_crossover(dag_slots[p1].0[i], dag_slots[p2].0[i], rv);
+                        dag_slots[dst].0[i] = apply_clamp(v, clamped);
                     }
                 }
                 CompiledDagOp::MutTwo {
@@ -911,11 +899,7 @@ fn eval_dag_range_scalar(
                             let diff = if s1v.is_finite() { 0.0 } else { f64::NAN };
                             let sc = ms * diff;
                             let v = if product { pv * (1.0 + sc) } else { pv + sc };
-                            dag_slots[dst].0[i] = if clamped {
-                                v.clamp(CLAMP_MIN, CLAMP_MAX)
-                            } else {
-                                v
-                            };
+                            dag_slots[dst].0[i] = apply_clamp(v, clamped);
                         }
                     } else {
                         let (slot0, rest) = expr_stack.split_at_mut(1);
@@ -926,14 +910,8 @@ fn eval_dag_range_scalar(
                         let s1 = &slot0[0].0[..len];
                         let s2 = &rest[0].0[..len];
                         for i in 0..len {
-                            let pv = dag_slots[p].0[i];
-                            let sc = ms * (s1[i] - s2[i]);
-                            let v = if product { pv * (1.0 + sc) } else { pv + sc };
-                            dag_slots[dst].0[i] = if clamped {
-                                v.clamp(CLAMP_MIN, CLAMP_MAX)
-                            } else {
-                                v
-                            };
+                            let v = two_tree_step(dag_slots[p].0[i], s1[i], s2[i], ms, product);
+                            dag_slots[dst].0[i] = apply_clamp(v, clamped);
                         }
                     }
                 }
@@ -946,14 +924,8 @@ fn eval_dag_range_scalar(
                 } => {
                     let s1 = eval_compiled_slice_readonly(r1, ops, x, start, len, expr_stack);
                     for (i, &s1v) in s1.iter().enumerate() {
-                        let pv = dag_slots[p].0[i];
-                        let sc = ms * (1.0 - 2.0 / (1.0 + s1v.abs()));
-                        let v = if product { pv * (1.0 + sc) } else { pv + sc };
-                        dag_slots[dst].0[i] = if clamped {
-                            v.clamp(CLAMP_MIN, CLAMP_MAX)
-                        } else {
-                            v
-                        };
+                        let v = one_tree_step(dag_slots[p].0[i], s1v, ms, product);
+                        dag_slots[dst].0[i] = apply_clamp(v, clamped);
                     }
                 }
             }
@@ -961,6 +933,18 @@ fn eval_dag_range_scalar(
         dst_out[offset..offset + len].copy_from_slice(&dag_slots[root_slot].0[..len]);
         offset += len;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! dispatch_prod_clamp {
+    ($product:expr, $clamped:expr, $f:ident, $($arg:expr),+ $(,)?) => {
+        match ($product, $clamped) {
+            (true, true) => $f::<true, true>($($arg),+),
+            (true, false) => $f::<true, false>($($arg),+),
+            (false, true) => $f::<false, true>($($arg),+),
+            (false, false) => $f::<false, false>($($arg),+),
+        }
+    };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1043,20 +1027,17 @@ unsafe fn eval_dag_range_avx2(
                     let slots_ptr = dag_slots.as_mut_ptr();
                     let p_ptr = std::ptr::addr_of!((*slots_ptr.add(p)).0) as *const f64;
                     let dst_ptr = std::ptr::addr_of_mut!((*slots_ptr.add(dst)).0) as *mut f64;
-                    match (product, clamped) {
-                        (true, true) => two_tree_tile_avx2::<true, true>(
-                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
-                        ),
-                        (true, false) => two_tree_tile_avx2::<true, false>(
-                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
-                        ),
-                        (false, true) => two_tree_tile_avx2::<false, true>(
-                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
-                        ),
-                        (false, false) => two_tree_tile_avx2::<false, false>(
-                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
-                        ),
-                    }
+                    dispatch_prod_clamp!(
+                        product,
+                        clamped,
+                        two_tree_tile_avx2,
+                        p_ptr,
+                        r1_ptr,
+                        r2_ptr,
+                        ms,
+                        dst_ptr,
+                        len,
+                    );
                 }
                 CompiledDagOp::MutOne {
                     p,
@@ -1069,20 +1050,16 @@ unsafe fn eval_dag_range_avx2(
                     let slots_ptr = dag_slots.as_mut_ptr();
                     let p_ptr = std::ptr::addr_of!((*slots_ptr.add(p)).0) as *const f64;
                     let dst_ptr = std::ptr::addr_of_mut!((*slots_ptr.add(dst)).0) as *mut f64;
-                    match (product, clamped) {
-                        (true, true) => {
-                            one_tree_tile_avx2::<true, true>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
-                        }
-                        (true, false) => {
-                            one_tree_tile_avx2::<true, false>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
-                        }
-                        (false, true) => {
-                            one_tree_tile_avx2::<false, true>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
-                        }
-                        (false, false) => {
-                            one_tree_tile_avx2::<false, false>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
-                        }
-                    }
+                    dispatch_prod_clamp!(
+                        product,
+                        clamped,
+                        one_tree_tile_avx2,
+                        p_ptr,
+                        s1.as_ptr(),
+                        ms,
+                        dst_ptr,
+                        len,
+                    );
                 }
             }
         }
@@ -1091,14 +1068,37 @@ unsafe fn eval_dag_range_avx2(
     }
 }
 
-#[cfg(test)]
-fn predict_dag_with_stats(
-    root: &Arc<GsgpNode>,
-    x: &Matrix,
-    scratch: &mut EvalScratch,
+#[allow(clippy::too_many_arguments)]
+fn eval_dag_range(
+    compiled: &[CompiledDagOp],
+    root_slot: usize,
     clamped: bool,
-) -> Result<(Vec<f64>, usize)> {
-    predict_dag_with_stats_pool(root, x, scratch, clamped, None)
+    ops: &[RpnOp],
+    x: &Matrix,
+    row_start: usize,
+    dst_out: &mut [f64],
+    dag_slots: &mut [AlignedTile],
+    expr_stack: &mut [AlignedTile],
+) {
+    assert!(
+        root_slot < dag_slots.len(),
+        "eval_dag_range: root_slot ({root_slot}) out of bounds for {} slots",
+        dag_slots.len()
+    );
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA, and `dag_slots` was
+        // allocated with `num_slots` covering every slot index produced by `compile_dag_program`.
+        unsafe {
+            eval_dag_range_avx2(
+                compiled, root_slot, clamped, ops, x, row_start, dst_out, dag_slots, expr_stack,
+            );
+        }
+        return;
+    }
+    eval_dag_range_scalar(
+        compiled, root_slot, clamped, ops, x, row_start, dst_out, dag_slots, expr_stack,
+    );
 }
 
 fn predict_dag_with_stats_pool(
@@ -1131,25 +1131,7 @@ fn predict_dag_with_stats_pool(
                     },
                     |(dag_slots, expr_stack), (chunk_idx, dst_chunk)| {
                         let row_start = chunk_idx * PARALLEL_PREDICT_CHUNK;
-                        #[cfg(target_arch = "x86_64")]
-                        if has_avx2_fma() {
-                            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-                            unsafe {
-                                eval_dag_range_avx2(
-                                    compiled_ref,
-                                    root_slot,
-                                    clamped,
-                                    ops,
-                                    x,
-                                    row_start,
-                                    dst_chunk,
-                                    dag_slots,
-                                    expr_stack,
-                                );
-                            }
-                            return;
-                        }
-                        eval_dag_range_scalar(
+                        eval_dag_range(
                             compiled_ref,
                             root_slot,
                             clamped,
@@ -1169,25 +1151,7 @@ fn predict_dag_with_stats_pool(
     scratch.ensure_tile_stack_pub(max_expr_slots);
     let (ops, expr_stack) = scratch.ops_and_stack();
     let mut dag_slots = vec![AlignedTile([0.0; TILE]); num_slots];
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
-        unsafe {
-            eval_dag_range_avx2(
-                &compiled,
-                root_slot,
-                clamped,
-                ops,
-                x,
-                0,
-                &mut out,
-                &mut dag_slots,
-                expr_stack,
-            );
-        }
-        return Ok((out, peak_live));
-    }
-    eval_dag_range_scalar(
+    eval_dag_range(
         &compiled,
         root_slot,
         clamped,
@@ -1396,6 +1360,15 @@ fn get_prior_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn predict_dag_with_stats(
+        root: &Arc<GsgpNode>,
+        x: &Matrix,
+        scratch: &mut EvalScratch,
+        clamped: bool,
+    ) -> Result<(Vec<f64>, usize)> {
+        predict_dag_with_stats_pool(root, x, scratch, clamped, None)
+    }
 
     fn approx_eq_slice(a: &[f64], b: &[f64], tol: f64) {
         assert_eq!(a.len(), b.len(), "slice length mismatch");
@@ -1719,7 +1692,7 @@ mod tests {
 
     #[test]
     fn predict_dag_matches_direct_eval_bit_exact_across_all_node_types() {
-        use super::super::operators::{
+        use super::super::operators::tests::{
             apply_one_tree_mutation, apply_two_tree_mutation, geometric_crossover_semantics,
         };
         use crate::types::FunctionOp;

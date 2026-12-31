@@ -4,8 +4,8 @@ pub(crate) mod common;
 pub(crate) mod memory;
 
 pub use common::{
-    split_train_validation, validate_early_stopping, EarlyStoppingConfig, GenerationStats,
-    RunStats, StopReason,
+    split_train_validation, validate_early_stopping, EarlyStoppingConfig, GenerationObserver,
+    GenerationSnapshot, GenerationStats, RunOptions, RunOutcome, RunStats, StopReason,
 };
 pub use memory::{estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, MemoryBreakdown};
 

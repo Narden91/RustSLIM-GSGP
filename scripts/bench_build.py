@@ -20,6 +20,11 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
+def embedded_datasets(root=ROOT):
+    source = (root / "src/datasets/benchmarks.rs").read_text(encoding="utf8")
+    return re.findall(r'include_str!\("\.\./\.\./(data/[^"]+)"\)', source)
+
+
 def change(root, file, before, after):
     path = root / "src" / file
     code = path.read_text(encoding="utf8")
@@ -75,7 +80,7 @@ fn count_scores(n: usize) {
             marker,
             marker
             + """
-            "evaluations": slim_gsgp::SCORES.load(std::sync::atomic::Ordering::Relaxed),""",
+            "evaluations": flora::SCORES.load(std::sync::atomic::Ordering::Relaxed),""",
         ),
         encoding="utf8",
     )
@@ -124,8 +129,7 @@ def build(out, reference, profiles):
         for file in ("Cargo.toml", "Cargo.lock", "README.md"):
             (root / file).parent.mkdir(exist_ok=True)
             shutil.copyfile(ROOT / file, root / file)
-        definitions = (root / "src/datasets/benchmarks.rs").read_text(encoding="utf8")
-        for name in re.findall(r'include_str!\("\.\./\.\./(data/[^"]+)"\)', definitions):
+        for name in embedded_datasets(root):
             dest = root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)

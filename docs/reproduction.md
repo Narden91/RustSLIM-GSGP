@@ -1,6 +1,6 @@
 # Reproduce the v0.2.0 release archive
 
-> Historical v0.2.0 kit: this procedure targets release commit `60b2eb1` against reference `266e580` (`configs/release.json`) and is not updated for `v0.6.0` HEAD. Check out the tagged `v0.2.0` commit before running these commands.
+> Historical v0.2.0 kit: this procedure targets release commit `60b2eb1` against reference `266e580` (`configs/release.json`) and is not updated for `v0.7.0` HEAD. Check out the tagged `v0.2.0` commit before running these commands.
 
 Use the Git checkout with revision `266e580d4900aa6198ad8a1d530187e97598eb8a` available locally. Run from the repository root. The full command needs Rust 1.94.1, Cargo, CPython 3.12.12 and cached locked crates. Python uses only its standard library. The measured system ran Windows x86-64 with AVX2 and FMA.
 

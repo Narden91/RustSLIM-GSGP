@@ -3,9 +3,12 @@ use crate::logger::{
     GenerationLogWriter, RunInfo,
 };
 use crate::selection::compare_best_first;
-use crate::tree::{ExprKey, ExprNode};
-use crate::types::{LogLevel, Matrix, Result, SlimError};
-use crate::utils::{check_matching_samples, std_dev, validate_binary_labels};
+use crate::tree::{ExprKey, ExprNode, TreeGrowOptions};
+use crate::types::{FitnessMetric, LogLevel, Matrix, Result, SlimError};
+use crate::utils::{
+    check_matching_samples, std_dev, validate_binary_labels, validate_common_inputs,
+    validate_fitness_direction, validate_fitness_targets, CommonValidation,
+};
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -14,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -85,6 +90,193 @@ impl Hasher for FxHasher {
 }
 
 type FxBuildHasher = BuildHasherDefault<FxHasher>;
+
+/// Deduplicates expression trees in deterministic first-seen order using `FxHash` + [`ExprKey`].
+///
+/// Returns `(unique_indices, tree_to_unique)` where `unique_indices[uid]` is the first index in
+/// `trees` with that AST and `tree_to_unique[i]` maps each input tree `i` to its unique index.
+pub(crate) fn dedup_exprs(trees: &[ExprNode]) -> (Vec<usize>, Vec<usize>) {
+    let mut seen: HashMap<&ExprKey, usize, FxBuildHasher> =
+        HashMap::with_capacity_and_hasher(trees.len(), FxBuildHasher::default());
+    let mut unique_indices: Vec<usize> = Vec::with_capacity(trees.len());
+    let mut tree_to_unique: Vec<usize> = Vec::with_capacity(trees.len());
+    for (i, expr) in trees.iter().enumerate() {
+        if let Some(&uid) = seen.get(ExprKey::from_ref(expr)) {
+            tree_to_unique.push(uid);
+        } else {
+            let uid = unique_indices.len();
+            seen.insert(ExprKey::from_ref(expr), uid);
+            unique_indices.push(i);
+            tree_to_unique.push(uid);
+        }
+    }
+    (unique_indices, tree_to_unique)
+}
+
+/// Returns the effective constant slice for input validation: a sentinel `[0.0]` when
+/// `tree_constants` is empty and continuous `erc_range` sampling is enabled.
+#[inline]
+pub(crate) fn effective_constants(tree_constants: &[f64], erc_range: Option<(f64, f64)>) -> &[f64] {
+    if tree_constants.is_empty() && erc_range.is_some() {
+        &[0.0]
+    } else {
+        tree_constants
+    }
+}
+
+/// Validates shared dataset/population inputs, algorithm-specific hyperparameter checks,
+/// fitness direction and target domain, grow/ERC options, and early-stopping feasibility.
+///
+/// Runs `validate_common_inputs` first, then `validate_specific`, then shared metric,
+/// grow/ERC, and early-stopping checks so input-shape errors and algorithm-specific
+/// [`SlimError::InvalidConfig`] checks precede target-domain and early-stopping validation.
+pub(crate) fn validate_algo_config(
+    common: &CommonValidation<'_>,
+    metric: &FitnessMetric,
+    minimization: bool,
+    grow_opts: TreeGrowOptions,
+    es: &EarlyStoppingConfig,
+    validate_specific: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    validate_common_inputs(common)?;
+    validate_specific()?;
+    validate_fitness_direction(metric, minimization)?;
+    validate_fitness_targets(metric, common.y_train, common.y_test)?;
+    grow_opts.validate()?;
+    validate_early_stopping(
+        es,
+        common.x_train.n_rows(),
+        common.y_train,
+        metric.is_binary_classification(),
+    )?;
+    Ok(())
+}
+
+/// Read-only per-generation best-individual snapshot passed to a [`GenerationObserver`].
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationSnapshot<'a, I> {
+    /// Generation index (`0` for initialization, `1..=n_iter` for evolution).
+    pub generation: usize,
+    /// Best individual in this generation.
+    pub elite: &'a I,
+    /// Test fitness evaluated for `elite` on this generation, if test evaluation is active.
+    pub elite_test_fitness: Option<f64>,
+    /// Clamped test predictions `P(x_test)` for `elite`, populated whenever test recording is active.
+    pub elite_test_predictions: Option<&'a [f64]>,
+    /// Total node count summed across all individuals in this generation's population.
+    pub pop_nodes: usize,
+    /// Number of individuals in this generation's population.
+    pub pop_size: usize,
+    /// Elapsed wall-clock time in seconds for this generation.
+    pub elapsed_secs: f64,
+}
+
+/// Per-generation callback receiving a [`GenerationSnapshot`] and [`GenerationStats`].
+///
+/// Returning [`ControlFlow::Break`] stops evolution after the current generation.
+pub type GenerationObserver<'a, I> =
+    &'a mut dyn FnMut(GenerationSnapshot<'_, I>, &GenerationStats) -> ControlFlow<()>;
+
+/// Optional validation, test, and per-generation observation hooks for [`gp_run`](crate::gp_run),
+/// [`gsgp_run`](crate::gsgp_run), and [`slim_run`](crate::slim_run).
+pub struct RunOptions<'a, I> {
+    /// Optional pre-split `(x_val, y_val)` validation dataset for early stopping and model selection.
+    pub validation: Option<(&'a Matrix, &'a [f64])>,
+    /// Optional test feature matrix evaluated on elites when `config.test_elite` is enabled.
+    pub x_test: Option<&'a Matrix>,
+    /// Optional test targets paired with [`Self::x_test`].
+    pub y_test: Option<&'a [f64]>,
+    /// Whether to record per-generation elite test fitness and predictions into [`GenerationSnapshot`].
+    pub record_test: bool,
+    /// Optional per-generation callback receiving [`GenerationSnapshot`] and [`GenerationStats`].
+    pub observer: Option<GenerationObserver<'a, I>>,
+}
+
+impl<I> fmt::Debug for RunOptions<'_, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("has_validation", &self.validation.is_some())
+            .field("has_x_test", &self.x_test.is_some())
+            .field("has_y_test", &self.y_test.is_some())
+            .field("record_test", &self.record_test)
+            .field("has_observer", &self.observer.is_some())
+            .finish()
+    }
+}
+
+impl<I> Default for RunOptions<'_, I> {
+    fn default() -> Self {
+        Self {
+            validation: None,
+            x_test: None,
+            y_test: None,
+            record_test: false,
+            observer: None,
+        }
+    }
+}
+
+impl<'a, I> RunOptions<'a, I> {
+    /// Creates default run options with no validation set, test set, test recording, or observer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets an explicit `(x, y)` validation dataset.
+    #[must_use]
+    pub fn with_validation(mut self, x: &'a Matrix, y: &'a [f64]) -> Self {
+        self.validation = Some((x, y));
+        self
+    }
+
+    /// Sets an optional explicit `(x, y)` validation dataset.
+    #[must_use]
+    pub fn with_optional_validation(mut self, val: Option<(&'a Matrix, &'a [f64])>) -> Self {
+        self.validation = val;
+        self
+    }
+
+    /// Sets both `(x, y)` test inputs.
+    #[must_use]
+    pub fn with_test(mut self, x: &'a Matrix, y: &'a [f64]) -> Self {
+        self.x_test = Some(x);
+        self.y_test = Some(y);
+        self
+    }
+
+    /// Sets optional `(x, y)` test inputs, preserving mismatched `Some`/`None` pairs for validation.
+    #[must_use]
+    pub fn with_optional_test(mut self, x: Option<&'a Matrix>, y: Option<&'a [f64]>) -> Self {
+        self.x_test = x;
+        self.y_test = y;
+        self
+    }
+
+    /// Controls whether per-generation elite test fitness and predictions are recorded for observers.
+    #[must_use]
+    pub fn with_record_test(mut self, record_test: bool) -> Self {
+        self.record_test = record_test;
+        self
+    }
+
+    /// Attaches a per-generation observer callback.
+    #[must_use]
+    pub fn with_observer(mut self, observer: GenerationObserver<'a, I>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
+
+/// Final evolved model and cumulative telemetry returned by [`gp_run`](crate::gp_run),
+/// [`gsgp_run`](crate::gsgp_run), and [`slim_run`](crate::slim_run).
+#[derive(Debug, Clone)]
+pub struct RunOutcome<I> {
+    /// Final selected elite individual.
+    pub model: I,
+    /// Per-generation and run-level telemetry.
+    pub stats: RunStats,
+}
 
 /// Bounded structural memoization table keyed by [`ExprKey`].
 ///
@@ -689,7 +881,7 @@ impl EarlyStoppingState {
     }
 }
 
-/// Cumulative run-level telemetry returned alongside the final elite by `*_with_stats` entrypoints.
+/// Cumulative run-level telemetry returned alongside the final elite in [`RunOutcome`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RunStats {
     /// Per-generation statistics covering every completed generation (`0..=stopped_gen`).
@@ -961,6 +1153,73 @@ where
     Ok(())
 }
 
+/// Per-generation outputs passed to [`emit_generation_and_observe`].
+pub(crate) struct GenerationEmit<'a, I> {
+    pub report: GenerationReport,
+    pub fits: &'a [f64],
+    pub snapshot: GenerationSnapshot<'a, I>,
+    pub stats: Option<GenerationStats>,
+    pub should_stop: bool,
+}
+
+/// Emits CSV/verbose reporting, records optional [`GenerationStats`], invokes any
+/// [`GenerationObserver`], and returns [`ControlFlow::Break`] if either early stopping or the
+/// observer requested termination.
+///
+/// Callers using validation early stopping with `record_test` must update cached test predictions
+/// only when a new best validation elite is accepted so observers never receive mismatched
+/// predictions paired with an earlier best validation elite.
+pub(crate) fn emit_generation_and_observe<I, FD, FN>(
+    cfg: &ReportConfig<'_>,
+    writer: Option<&mut GenerationLogWriter>,
+    run_stats: &mut RunStats,
+    observer: &mut Option<GenerationObserver<'_, I>>,
+    emit: GenerationEmit<'_, I>,
+    compute_diversity: FD,
+    collect_nodes: FN,
+) -> Result<ControlFlow<()>>
+where
+    FD: FnOnce(Option<&[usize]>) -> f64,
+    FN: FnOnce() -> Vec<usize>,
+{
+    report_generation(
+        cfg,
+        writer,
+        emit.report,
+        emit.fits,
+        compute_diversity,
+        collect_nodes,
+    )?;
+
+    let pushed_stats = if let Some(stats) = emit.stats {
+        run_stats.generations.push(stats);
+        true
+    } else {
+        false
+    };
+
+    let observer_flow = if let Some(obs) = observer.as_deref_mut() {
+        if pushed_stats {
+            let stats_ref = run_stats
+                .generations
+                .last()
+                .expect("generation stats just pushed");
+            obs(emit.snapshot, stats_ref)
+        } else {
+            let empty_stats = GenerationStats::default();
+            obs(emit.snapshot, &empty_stats)
+        }
+    } else {
+        ControlFlow::Continue(())
+    };
+
+    if emit.should_stop || observer_flow.is_break() {
+        Ok(ControlFlow::Break(()))
+    } else {
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
 /// Reusable per-worker scratch pool that persists allocations across generations.
 ///
 /// On single-threaded runs (`pool == None`), reuses `single` with zero locking.
@@ -997,24 +1256,6 @@ impl<S: Send> ScratchPool<S> {
             thread_slots: Vec::new(),
             overflow: Mutex::new(Vec::new()),
         }
-    }
-
-    /// Maps `items` sequentially or across `pool`, reusing warm `S` scratch states across calls.
-    #[cfg(test)]
-    pub(crate) fn try_map<T, U, Init, F>(
-        &mut self,
-        items: Vec<T>,
-        pool: Option<&rayon::ThreadPool>,
-        init: Init,
-        f: F,
-    ) -> Result<Vec<U>>
-    where
-        T: Send,
-        U: Send,
-        Init: Fn() -> S + Sync + Send,
-        F: Fn(&mut S, T) -> Result<U> + Sync + Send,
-    {
-        self.try_map_with_max_len(items, pool, None, init, f)
     }
 
     /// Maps `items` sequentially or across `pool` with an optional Rayon `with_max_len` chunk
@@ -1118,8 +1359,9 @@ mod tests {
         // Verify ScratchPool maps identically across sequential/parallel modes and reuses buffers.
         let mut sp = ScratchPool::<Vec<usize>>::new();
         let seq = sp
-            .try_map(
+            .try_map_with_max_len(
                 items.clone(),
+                None,
                 None,
                 || Vec::with_capacity(16),
                 |s, v| {
@@ -1130,9 +1372,10 @@ mod tests {
             )
             .unwrap();
         let par = sp
-            .try_map(
+            .try_map_with_max_len(
                 items.clone(),
                 pool.as_deref(),
+                None,
                 || Vec::with_capacity(16),
                 |s, v| {
                     s.clear();
@@ -1144,9 +1387,10 @@ mod tests {
         assert_eq!(seq, par);
 
         let mut unit_pool = ScratchPool::<()>::new();
-        let err_res: Result<Vec<usize>> = unit_pool.try_map(
+        let err_res: Result<Vec<usize>> = unit_pool.try_map_with_max_len(
             items,
             pool.as_deref(),
+            None,
             || (),
             |_, v| {
                 if v == 17 {
@@ -1157,6 +1401,44 @@ mod tests {
             },
         );
         assert!(err_res.is_err());
+
+        // Verify dedup_exprs preserves first-seen order and exact index mapping.
+        let trees = vec![
+            ExprNode::Terminal(0),
+            ExprNode::Constant(1.5),
+            ExprNode::Terminal(0),
+            ExprNode::Terminal(1),
+            ExprNode::Constant(1.5),
+        ];
+        let (unique, map) = dedup_exprs(&trees);
+        assert_eq!(unique, vec![0, 1, 3]);
+        assert_eq!(map, vec![0, 1, 0, 2, 1]);
+
+        // Verify effective_constants returns sentinel [0.0] only when empty with ERC range.
+        assert_eq!(effective_constants(&[], Some((-1.0, 1.0))), &[0.0]);
+        assert_eq!(effective_constants(&[], None), &[] as &[f64]);
+        assert_eq!(effective_constants(&[2.5], Some((-1.0, 1.0))), &[2.5]);
+
+        // Verify RunOptions builders preserve optional and mismatched test pairs.
+        let mut called = 0usize;
+        let check_opts = |opts: RunOptions<'_, ()>| {
+            assert!(opts.validation.is_some());
+            assert!(opts.x_test.is_some());
+            assert!(opts.y_test.is_none());
+            assert!(opts.record_test);
+            assert!(opts.observer.is_some());
+        };
+        check_opts(
+            RunOptions::<()>::new()
+                .with_validation(&x, &y)
+                .with_optional_test(Some(&x), None)
+                .with_record_test(true)
+                .with_observer(&mut |_snap, _stats| {
+                    called += 1;
+                    ControlFlow::Continue(())
+                }),
+        );
+        assert_eq!(called, 0);
     }
 
     #[test]

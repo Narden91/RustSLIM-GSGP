@@ -2,10 +2,10 @@ use super::config::{settings_record, GpConfig, ALGO_NAME};
 use super::individual::GpIndividual;
 use super::population::{gp_min_cache_entry_bytes, GpEvalCounts, GpEvalScratch, GpPopulation};
 use crate::algorithms::common::{
-    active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, EarlyStoppingState, GenerationReport,
-    GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
-    GP_FIT_CACHE_MIN_ROWS,
+    active_log_path, effective_elites, emit_generation_and_observe, resolve_test_pair,
+    write_settings_if_logged, BoundedExprCache, EarlyStoppingState, GenerationEmit,
+    GenerationObserver, GenerationReport, GenerationSnapshot, GenerationStats, ReportConfig,
+    ResolvedTrainingSplit, RunOptions, RunOutcome, RunStats, ScratchPool, GP_FIT_CACHE_MIN_ROWS,
 };
 use crate::diversity::niche_entropy;
 use crate::fitness::PreparedMetric;
@@ -33,24 +33,9 @@ const NICHE_ENTROPY_BINS: usize = 10;
 const MAX_OPERATOR_RETRIES: usize = 64;
 const FIT_CACHE_MAX_ENTRIES: usize = 32_768;
 
-/// Read-only per-generation best-individual snapshot passed to [`gp_with_observer`].
-#[derive(Debug, Clone, Copy)]
-pub struct GpGenerationSnapshot<'a> {
-    /// Generation index (`0` for initialization, `1..=n_iter` for evolution).
-    pub generation: usize,
-    /// Best individual in this generation.
-    pub elite: &'a GpIndividual,
-    /// Test fitness evaluated for `elite` on this generation, if test evaluation is active.
-    pub elite_test_fitness: Option<f64>,
-    /// Clamped test predictions `P(x_test)` for `elite`, populated whenever test evaluation is active.
-    pub elite_test_predictions: Option<&'a [f64]>,
-    /// Total node count summed across all individuals in this generation's population.
-    pub pop_nodes: usize,
-    /// Number of individuals in this generation's population.
-    pub pop_size: usize,
-    /// Elapsed wall-clock time in seconds for this generation.
-    pub elapsed_secs: f64,
-}
+/// Read-only per-generation best-individual snapshot passed to observers of [`gp_run`] and
+/// [`gp_pedigree`].
+pub type GpGenerationSnapshot<'a> = GenerationSnapshot<'a, GpIndividual>;
 
 struct RunContext<'a> {
     x_train: &'a Matrix,
@@ -163,10 +148,10 @@ pub fn gp_pedigree(
         config,
         false,
         false,
-        |snap, _| {
+        Some(&mut |snap, _| {
             observer(snap);
             ControlFlow::Continue(())
-        },
+        }),
         Some((penalty, &mut trace)),
     )?;
     Ok(trace)
@@ -213,7 +198,7 @@ fn build_gp_generation_stats(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gp_inner<F>(
+fn gp_inner(
     x_train: &Matrix,
     y_train: &[f64],
     validation_data: Option<(&Matrix, &[f64])>,
@@ -222,12 +207,9 @@ fn gp_inner<F>(
     config: &GpConfig,
     record_test: bool,
     collect_stats: bool,
-    mut observer: F,
+    mut observer: Option<GenerationObserver<'_, GpIndividual>>,
     mut study: Option<(f64, &mut Pedigree)>,
-) -> Result<(GpIndividual, RunStats)>
-where
-    F: FnMut(GpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
-{
+) -> Result<(GpIndividual, RunStats)> {
     config.validate(x_train, y_train, x_test, y_test)?;
     let is_cls = config.fitness_function.is_binary_classification();
     let training_split = ResolvedTrainingSplit::prepare(
@@ -276,7 +258,6 @@ where
         None => None,
     };
     let mut run_stats = RunStats::default();
-    let empty_stats = GenerationStats::default();
 
     let (mut population, init_elapsed, gen0_eval_counts) =
         initialize_population(&ctx, &mut fit_cache, &mut eval_scratch, &mut rng)?;
@@ -318,16 +299,8 @@ where
         let reported_elite = best_val_elite
             .as_ref()
             .unwrap_or(&population.individuals[best_idx]);
-        emit_generation_report(
-            0,
-            reported_elite,
-            &population,
-            init_elapsed,
-            &ctx,
-            log_writer.as_mut(),
-        )?;
-        let gen0_stats = if collect_stats {
-            let stats = build_gp_generation_stats(
+        let gen0_stats = collect_stats.then(|| {
+            build_gp_generation_stats(
                 0,
                 config.pop_size,
                 0,
@@ -338,29 +311,31 @@ where
                 population.nodes_count,
                 &fit_cache,
                 init_elapsed,
-            );
-            run_stats.generations.push(stats.clone());
-            Some(stats)
-        } else {
-            None
-        };
-        let gen0_snap = GpGenerationSnapshot {
-            generation: 0,
-            elite: reported_elite,
-            elite_test_fitness: reported_elite.test_fitness,
-            elite_test_predictions: gen0_has_test_preds.then_some(test_pred_buf.as_slice()),
-            pop_nodes: population.nodes_count,
-            pop_size: population.individuals.len(),
-            elapsed_secs: init_elapsed,
-        };
-        let flow = observer(gen0_snap, gen0_stats.as_ref().unwrap_or(&empty_stats));
+            )
+        });
+        let gen0_flow = emit_gp_generation(
+            &ctx,
+            log_writer.as_mut(),
+            &mut run_stats,
+            &mut observer,
+            &population,
+            build_gp_emit(
+                0,
+                reported_elite,
+                &population,
+                init_elapsed,
+                gen0_has_test_preds.then_some(test_pred_buf.as_slice()),
+                gen0_stats,
+                gen0_should_stop,
+            ),
+        )?;
 
         if let Some((_, trace)) = &mut study {
             trace.best.push(best_idx);
             trace.parents.push(Vec::new());
         }
 
-        if !gen0_should_stop && flow.is_continue() {
+        if gen0_flow.is_continue() {
             let extra_penalty = study.as_ref().map_or(0.0, |(p, _)| *p);
             let effective_parsimony = config.parsimony_coefficient + extra_penalty;
 
@@ -445,18 +420,10 @@ where
                 let reported_elite = best_val_elite
                     .as_ref()
                     .unwrap_or(&population.individuals[best_idx]);
-                emit_generation_report(
-                    generation,
-                    reported_elite,
-                    &population,
-                    gen_elapsed,
-                    &ctx,
-                    log_writer.as_mut(),
-                )?;
-                let gen_stats = if collect_stats {
+                let gen_stats = collect_stats.then(|| {
                     let nominal_slots = config.pop_size.saturating_sub(n_elites_copied);
                     let copies = n_elites_copied.saturating_add(breed_stats.fallbacks);
-                    let stats = build_gp_generation_stats(
+                    build_gp_generation_stats(
                         generation,
                         nominal_slots,
                         copies,
@@ -467,23 +434,25 @@ where
                         population.nodes_count,
                         &fit_cache,
                         gen_elapsed,
-                    );
-                    run_stats.generations.push(stats.clone());
-                    Some(stats)
-                } else {
-                    None
-                };
-                let snap = GpGenerationSnapshot {
-                    generation,
-                    elite: reported_elite,
-                    elite_test_fitness: reported_elite.test_fitness,
-                    elite_test_predictions: gen_has_test_preds.then_some(test_pred_buf.as_slice()),
-                    pop_nodes: population.nodes_count,
-                    pop_size: population.individuals.len(),
-                    elapsed_secs: gen_elapsed,
-                };
-                let step = observer(snap, gen_stats.as_ref().unwrap_or(&empty_stats));
-                if should_stop || step.is_break() {
+                    )
+                });
+                let step = emit_gp_generation(
+                    &ctx,
+                    log_writer.as_mut(),
+                    &mut run_stats,
+                    &mut observer,
+                    &population,
+                    build_gp_emit(
+                        generation,
+                        reported_elite,
+                        &population,
+                        gen_elapsed,
+                        gen_has_test_preds.then_some(test_pred_buf.as_slice()),
+                        gen_stats,
+                        should_stop,
+                    ),
+                )?;
+                if step.is_break() {
                     break;
                 }
             }
@@ -540,26 +509,19 @@ pub fn gp(
     config: &GpConfig,
 ) -> Result<GpIndividual> {
     gp_inner(
-        x_train,
-        y_train,
-        None,
-        x_test,
-        y_test,
-        config,
-        false,
-        false,
-        |_, _| ControlFlow::Continue(()),
-        None,
+        x_train, y_train, None, x_test, y_test, config, false, false, None, None,
     )
     .map(|(elite, _)| elite)
 }
 
-/// Runs Standard Genetic Programming and invokes `observer` sequentially after each generation `0..=n_iter`.
+/// Runs Standard Genetic Programming with configurable validation, test evaluation, and
+/// per-generation observation, returning the selected elite alongside cumulative [`RunStats`].
 ///
 /// Produces bit-identical evolution and final elite to [`gp`], including across `n_jobs = 1`
-/// and `n_jobs > 1`. When test evaluation is active (`config.test_elite && x_test.is_some() &&
-/// y_test.is_some()`), populates both [`GpGenerationSnapshot::elite_test_fitness`] and
-/// [`GpGenerationSnapshot::elite_test_predictions`] (bit-identical to `elite.predict(x_test)`).
+/// and `n_jobs > 1`. When test evaluation and recording are active (`opts.record_test &&
+/// config.test_elite && opts.x_test.is_some() && opts.y_test.is_some()`), populates both
+/// [`GenerationSnapshot::elite_test_fitness`] and [`GenerationSnapshot::elite_test_predictions`]
+/// (bit-identical to `elite.predict(x_test)`).
 ///
 /// # Errors
 ///
@@ -567,102 +529,25 @@ pub fn gp(
 /// shapes or values are invalid, [`crate::SlimError::InvalidConfig`] if `config` fails
 /// [`GpConfig::validate`], or [`crate::SlimError::Io`] / [`crate::SlimError::Serialization`] if
 /// logging fails.
-pub fn gp_with_observer<F>(
+pub fn gp_run(
     x_train: &Matrix,
     y_train: &[f64],
-    x_test: Option<&Matrix>,
-    y_test: Option<&[f64]>,
     config: &GpConfig,
-    mut observer: F,
-) -> Result<GpIndividual>
-where
-    F: FnMut(GpGenerationSnapshot<'_>),
-{
-    gp_inner(
+    opts: RunOptions<'_, GpIndividual>,
+) -> Result<RunOutcome<GpIndividual>> {
+    let (model, stats) = gp_inner(
         x_train,
         y_train,
-        None,
-        x_test,
-        y_test,
+        opts.validation,
+        opts.x_test,
+        opts.y_test,
         config,
+        opts.record_test,
         true,
-        false,
-        |snap, _| {
-            observer(snap);
-            ControlFlow::Continue(())
-        },
+        opts.observer,
         None,
-    )
-    .map(|(elite, _)| elite)
-}
-
-/// Runs Standard Genetic Programming and returns `(elite, RunStats)` covering all completed generations.
-pub fn gp_with_stats(
-    x_train: &Matrix,
-    y_train: &[f64],
-    x_test: Option<&Matrix>,
-    y_test: Option<&[f64]>,
-    config: &GpConfig,
-) -> Result<(GpIndividual, RunStats)> {
-    gp_inner(
-        x_train,
-        y_train,
-        None,
-        x_test,
-        y_test,
-        config,
-        false,
-        true,
-        |_, _| ControlFlow::Continue(()),
-        None,
-    )
-}
-
-/// Runs Standard Genetic Programming, invoking `observer` with both snapshot and [`GenerationStats`]
-/// after each generation `0..=n_iter` until completion or `ControlFlow::Break(())`.
-pub fn gp_with_observer_and_stats<F>(
-    x_train: &Matrix,
-    y_train: &[f64],
-    x_test: Option<&Matrix>,
-    y_test: Option<&[f64]>,
-    config: &GpConfig,
-    observer: F,
-) -> Result<(GpIndividual, RunStats)>
-where
-    F: FnMut(GpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
-{
-    gp_inner(
-        x_train, y_train, None, x_test, y_test, config, true, true, observer, None,
-    )
-}
-
-/// Runs Standard Genetic Programming with an optional pre-split validation set, invoking
-/// `observer` with both snapshot and [`GenerationStats`] after each generation until completion,
-/// early stopping, or `ControlFlow::Break(())`.
-pub fn gp_with_validation_and_observer_and_stats<F>(
-    x_train: &Matrix,
-    y_train: &[f64],
-    validation_data: Option<(&Matrix, &[f64])>,
-    x_test: Option<&Matrix>,
-    y_test: Option<&[f64]>,
-    config: &GpConfig,
-    observer: F,
-) -> Result<(GpIndividual, RunStats)>
-where
-    F: FnMut(GpGenerationSnapshot<'_>, &GenerationStats) -> ControlFlow<()>,
-{
-    gp_inner(
-        x_train,
-        y_train,
-        validation_data,
-        x_test,
-        y_test,
-        config,
-        true,
-        true,
-        observer,
-        None,
-    )
+    )?;
+    Ok(RunOutcome { model, stats })
 }
 
 fn initialize_population<R: Rng>(
@@ -1276,27 +1161,6 @@ fn perturb_kth_constant(expr: &ExprNode, target_k: usize, delta: f64) -> ExprNod
     values.pop().expect("perturbed root node")
 }
 
-#[cfg(test)]
-fn perform_mutation<R: Rng>(
-    parent: &GpIndividual,
-    init_depth: usize,
-    max_depth: Option<usize>,
-    spec: &TreeSpec<'_>,
-    rng: &mut R,
-) -> GpIndividual {
-    perform_mutation_counted(
-        parent,
-        init_depth,
-        max_depth,
-        spec,
-        TreeGrowOptions::default(),
-        0.0,
-        0.1,
-        rng,
-    )
-    .0
-}
-
 #[allow(clippy::too_many_arguments)]
 fn perform_mutation_counted<R: Rng>(
     parent: &GpIndividual,
@@ -1360,27 +1224,53 @@ fn population_node_counts(population: &GpPopulation) -> Vec<usize> {
         .collect()
 }
 
-fn emit_generation_report(
+fn build_gp_emit<'a>(
     generation: usize,
-    elite: &GpIndividual,
-    population: &GpPopulation,
-    timing: f64,
+    elite: &'a GpIndividual,
+    population: &'a GpPopulation,
+    elapsed_secs: f64,
+    elite_test_predictions: Option<&'a [f64]>,
+    stats: Option<GenerationStats>,
+    should_stop: bool,
+) -> GenerationEmit<'a, GpIndividual> {
+    GenerationEmit {
+        report: GenerationReport {
+            generation,
+            timing: elapsed_secs,
+            elite_fit: elite.fitness.unwrap_or(f64::NAN),
+            elite_test_fit: elite.test_fitness,
+            elite_nodes: elite.node_count,
+            pop_nodes: population.nodes_count,
+        },
+        fits: &population.fit,
+        snapshot: GpGenerationSnapshot {
+            generation,
+            elite,
+            elite_test_fitness: elite.test_fitness,
+            elite_test_predictions,
+            pop_nodes: population.nodes_count,
+            pop_size: population.individuals.len(),
+            elapsed_secs,
+        },
+        stats,
+        should_stop,
+    }
+}
+
+fn emit_gp_generation(
     ctx: &RunContext<'_>,
     writer: Option<&mut GenerationLogWriter>,
-) -> Result<()> {
-    let report = GenerationReport {
-        generation,
-        timing,
-        elite_fit: elite.fitness.unwrap_or(f64::NAN),
-        elite_test_fit: elite.test_fitness,
-        elite_nodes: elite.node_count,
-        pop_nodes: population.nodes_count,
-    };
-    report_generation(
+    run_stats: &mut RunStats,
+    observer: &mut Option<GenerationObserver<'_, GpIndividual>>,
+    population: &GpPopulation,
+    emit: GenerationEmit<'_, GpIndividual>,
+) -> Result<ControlFlow<()>> {
+    emit_generation_and_observe(
         &ctx.report_config(),
         writer,
-        report,
-        &population.fit,
+        run_stats,
+        observer,
+        emit,
         |cached_nodes| match cached_nodes {
             Some(nodes) => niche_entropy(nodes, NICHE_ENTROPY_BINS),
             None => niche_entropy(&population_node_counts(population), NICHE_ENTROPY_BINS),
@@ -1394,6 +1284,73 @@ mod tests {
     use super::*;
     use crate::tree::ExprNode;
     use crate::types::{FunctionOp, InitializerKind, SlimError};
+
+    fn perform_mutation<R: Rng>(
+        parent: &GpIndividual,
+        init_depth: usize,
+        max_depth: Option<usize>,
+        spec: &TreeSpec<'_>,
+        rng: &mut R,
+    ) -> GpIndividual {
+        perform_mutation_counted(
+            parent,
+            init_depth,
+            max_depth,
+            spec,
+            TreeGrowOptions::default(),
+            0.0,
+            0.1,
+            rng,
+        )
+        .0
+    }
+
+    #[test]
+    fn gp_run_supports_observer_break_record_test_and_mismatched_test_validation() {
+        let (x, y) = super::super::small_dataset();
+        let cfg = GpConfig {
+            pop_size: 8,
+            n_iter: 5,
+            init_depth: 3,
+            max_depth: Some(5),
+            seed: 42,
+            ..GpConfig::default()
+        };
+
+        let mut seen = Vec::new();
+        let outcome = gp_run(
+            &x,
+            &y,
+            &cfg,
+            RunOptions::<GpIndividual>::new()
+                .with_test(&x, &y)
+                .with_record_test(true)
+                .with_observer(&mut |snap, stats| {
+                    assert_eq!(snap.generation, stats.generation);
+                    assert!(snap.elite_test_fitness.is_some());
+                    assert_eq!(snap.elite_test_predictions.map(<[f64]>::len), Some(y.len()));
+                    seen.push(snap.generation);
+                    if snap.generation == 2 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }),
+        )
+        .unwrap();
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert_eq!(outcome.stats.generations.len(), 3);
+        assert!(outcome.model.test_fitness.is_some());
+
+        // Mismatched optional test pair flows into config.validate() with exact existing error.
+        let mismatched = gp_run(
+            &x,
+            &y,
+            &cfg,
+            RunOptions::new().with_optional_test(None, Some(&y)),
+        );
+        assert!(matches!(mismatched, Err(SlimError::InvalidInput(_))));
+    }
 
     #[test]
     fn tight_depth_and_tiny_pop_never_hang() {
@@ -1499,8 +1456,7 @@ mod tests {
         let x_test = Matrix::from_rows(&[vec![5.0, 6.0], vec![6.0, 7.0]]).unwrap();
         let y_test = vec![11.0, 13.0];
 
-        let dir =
-            std::env::temp_dir().join(format!("slim_gsgp_gp_lazy_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("flora_gp_lazy_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let log_path = dir.join("gp.csv");
 

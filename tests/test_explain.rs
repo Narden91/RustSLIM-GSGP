@@ -1,43 +1,25 @@
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
-use slim_gsgp::explain::{
+mod common;
+
+use common::{bin, temp_json_path};
+use flora::explain::{
     explain_gp, explain_gp_on_data, explain_slim, explain_slim_on_data, format_expr_infix,
     format_expr_latex, format_expr_tree, format_gp_formula, format_gp_latex, format_gp_tree,
     format_slim_formula, format_slim_latex, format_slim_tree, simplify_expr, simplify_slim_block,
     to_gp_dot, to_slim_dot, FeatureUsage, FormatOptions, GpDataExplanation, GpExplanation,
     SimplifyMode, SlimExplanation,
 };
-use slim_gsgp::fitness::evaluate_fitness;
-use slim_gsgp::functions::sigmoid;
-use slim_gsgp::gp::GpIndividual;
-use slim_gsgp::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
-use slim_gsgp::tree::{create_grow_random_tree, ExprNode, TreeSpec};
-use slim_gsgp::types::{
+use flora::fitness::evaluate_fitness;
+use flora::functions::sigmoid;
+use flora::gp::GpIndividual;
+use flora::slim::{slim, SlimBlock, SlimConfig, SlimIndividual};
+use flora::tree::{create_grow_random_tree, ExprNode, TreeSpec};
+use flora::types::{
     FitnessKind, FitnessMetric, FunctionOp, Matrix, SlimError, SlimOperator, SlimVersion,
     CLAMP_MAX, CLAMP_MIN,
 };
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEST_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_json_path(label: &str) -> PathBuf {
-    let seq = TEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "slim_gsgp_explain_test_{label}_{}_{}.json",
-        std::process::id(),
-        seq
-    ))
-}
-
-fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
-    ExprNode::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    }
-}
 
 fn assert_values_equal(actual: &[f64], expected: &[f64], ctx: &str) {
     assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
@@ -391,31 +373,18 @@ fn test_all_six_slim_variants_snapshots_and_numerical_wrapper_parity() {
     let t1_raw = t1.eval(&x).unwrap();
     let t2_raw = t2.eval(&x).unwrap();
 
-    // 1. SLIM+SIG2 (positive & negative ms)
-    let plus_sig2_block = SlimBlock::TwoTreeDelta {
-        tree1: t1.clone(),
-        tree2: t2.clone(),
-        ms: 0.5,
-        operator: SlimOperator::Sum,
-    };
-    let ind_plus_sig2 = SlimIndividual::try_from_blocks(
-        SlimVersion::PlusSig2,
-        vec![SlimBlock::Base(base_expr.clone()), plus_sig2_block.clone()],
+    // SLIM*SIG2 base-only must stay unparenthesized when blocks.len() == 1.
+    let mul_sig2_base_only = SlimIndividual::try_from_blocks(
+        SlimVersion::MulSig2,
+        vec![SlimBlock::Base(base_expr.clone())],
     )
     .unwrap();
     assert_eq!(
-        format_slim_formula(&ind_plus_sig2, &unicode_opts).unwrap(),
-        "x0 + 1 + 0.5 · (σ(x0 ⊘ x1) - σ(x1))"
-    );
-    assert_eq!(
-        format_slim_formula(&ind_plus_sig2, &ascii_opts).unwrap(),
-        "x0 + 1 + 0.5 * (sigmoid(pdiv(x0, x1)) - sigmoid(x1))"
-    );
-    assert_eq!(
-        format_slim_latex(&ind_plus_sig2, &named_opts).unwrap(),
-        "\\mathrm{Cement} + 1 + 0.5 \\cdot (\\sigma(\\mathrm{Cement} \\oslash \\mathrm{Water\\_Ratio}) - \\sigma(\\mathrm{Water\\_Ratio}))"
+        format_slim_formula(&mul_sig2_base_only, &unicode_opts).unwrap(),
+        "x0 + 1"
     );
 
+    // SLIM+SIG2 with negative ms must format with `- 0.25` instead of `+ -0.25`.
     let ind_plus_sig2_neg = SlimIndividual::try_from_blocks(
         SlimVersion::PlusSig2,
         vec![
@@ -437,194 +406,156 @@ fn test_all_six_slim_variants_snapshots_and_numerical_wrapper_parity() {
         "x_0 + 1 - 0.25 \\cdot (\\sigma(x_0 \\oslash x_1) - \\sigma(x_1))"
     );
 
-    // 2. SLIM*SIG2 (base parenthesized when blocks.len() > 1, unparenthesized when blocks.len() == 1)
-    let mul_sig2_base_only = SlimIndividual::try_from_blocks(
-        SlimVersion::MulSig2,
-        vec![SlimBlock::Base(base_expr.clone())],
-    )
-    .unwrap();
-    assert_eq!(
-        format_slim_formula(&mul_sig2_base_only, &unicode_opts).unwrap(),
-        "x0 + 1"
-    );
+    // Table-driven snapshot + numerical wrapper parity across all 6 SLIM variants.
+    struct VariantCase<'a> {
+        version: SlimVersion,
+        block: SlimBlock,
+        unicode: &'a str,
+        ascii: Option<&'a str>,
+        latex_opts: &'a FormatOptions<'a>,
+        latex: &'a str,
+        expected: Vec<f64>,
+    }
 
-    let mul_sig2_block = SlimBlock::TwoTreeDelta {
-        tree1: t1.clone(),
-        tree2: t2.clone(),
-        ms: -0.25,
-        operator: SlimOperator::Mul,
-    };
-    let ind_mul_sig2 = SlimIndividual::try_from_blocks(
-        SlimVersion::MulSig2,
-        vec![SlimBlock::Base(base_expr.clone()), mul_sig2_block.clone()],
-    )
-    .unwrap();
-    assert_eq!(
-        format_slim_formula(&ind_mul_sig2, &unicode_opts).unwrap(),
-        "(x0 + 1) · (1 - 0.25 · (σ(x0 ⊘ x1) - σ(x1)))"
-    );
-    assert_eq!(
-        format_slim_latex(&ind_mul_sig2, &unicode_opts).unwrap(),
-        "(x_0 + 1) \\cdot (1 - 0.25 \\cdot (\\sigma(x_0 \\oslash x_1) - \\sigma(x_1)))"
-    );
-
-    // 3. SLIM+SIG1
-    let plus_sig1_block = SlimBlock::OneTreeDelta {
-        tree: t1.clone(),
-        ms: 0.5,
-        operator: SlimOperator::Sum,
-        sigmoid: true,
-    };
-    let ind_plus_sig1 = SlimIndividual::try_from_blocks(
-        SlimVersion::PlusSig1,
-        vec![SlimBlock::Base(base_expr.clone()), plus_sig1_block.clone()],
-    )
-    .unwrap();
-    assert_eq!(
-        format_slim_formula(&ind_plus_sig1, &unicode_opts).unwrap(),
-        "x0 + 1 + 0.5 · (2·σ(x0 ⊘ x1) - 1)"
-    );
-    assert_eq!(
-        format_slim_formula(&ind_plus_sig1, &ascii_opts).unwrap(),
-        "x0 + 1 + 0.5 * (2*sigmoid(pdiv(x0, x1)) - 1)"
-    );
-    assert_eq!(
-        format_slim_latex(&ind_plus_sig1, &unicode_opts).unwrap(),
-        "x_0 + 1 + 0.5 \\cdot (2\\sigma(x_0 \\oslash x_1) - 1)"
-    );
-
-    // 4. SLIM*SIG1
-    let mul_sig1_block = SlimBlock::OneTreeDelta {
-        tree: t1.clone(),
-        ms: 0.5,
-        operator: SlimOperator::Mul,
-        sigmoid: true,
-    };
-    let ind_mul_sig1 = SlimIndividual::try_from_blocks(
-        SlimVersion::MulSig1,
-        vec![SlimBlock::Base(base_expr.clone()), mul_sig1_block.clone()],
-    )
-    .unwrap();
-    assert_eq!(
-        format_slim_formula(&ind_mul_sig1, &unicode_opts).unwrap(),
-        "(x0 + 1) · (1 + 0.5 · (2·σ(x0 ⊘ x1) - 1))"
-    );
-    assert_eq!(
-        format_slim_latex(&ind_mul_sig1, &unicode_opts).unwrap(),
-        "(x_0 + 1) \\cdot (1 + 0.5 \\cdot (2\\sigma(x_0 \\oslash x_1) - 1))"
-    );
-
-    // 5. SLIM+ABS (uses exact `/` for `2 / (1 + |T|)` while inner divide remains `⊘` / `pdiv`)
-    let plus_abs_block = SlimBlock::OneTreeDelta {
-        tree: t1.clone(),
-        ms: 0.5,
-        operator: SlimOperator::Sum,
-        sigmoid: false,
-    };
-    let ind_plus_abs = SlimIndividual::try_from_blocks(
-        SlimVersion::PlusAbs,
-        vec![SlimBlock::Base(base_expr.clone()), plus_abs_block.clone()],
-    )
-    .unwrap();
-    assert_eq!(
-        format_slim_formula(&ind_plus_abs, &unicode_opts).unwrap(),
-        "x0 + 1 + 0.5 · (1 - 2 / (1 + |x0 ⊘ x1|))"
-    );
-    assert_eq!(
-        format_slim_formula(&ind_plus_abs, &ascii_opts).unwrap(),
-        "x0 + 1 + 0.5 * (1 - 2 / (1 + |pdiv(x0, x1)|))"
-    );
-    assert_eq!(
-        format_slim_latex(&ind_plus_abs, &unicode_opts).unwrap(),
-        "x_0 + 1 + 0.5 \\cdot \\left(1 - \\frac{2}{1 + |x_0 \\oslash x_1|}\\right)"
-    );
-
-    // 6. SLIM*ABS
-    let mul_abs_block = SlimBlock::OneTreeDelta {
-        tree: t1,
-        ms: -0.25,
-        operator: SlimOperator::Mul,
-        sigmoid: false,
-    };
-    let ind_mul_abs = SlimIndividual::try_from_blocks(
-        SlimVersion::MulAbs,
-        vec![SlimBlock::Base(base_expr), mul_abs_block.clone()],
-    )
-    .unwrap();
-    assert_eq!(
-        format_slim_formula(&ind_mul_abs, &unicode_opts).unwrap(),
-        "(x0 + 1) · (1 - 0.25 · (1 - 2 / (1 + |x0 ⊘ x1|)))"
-    );
-    assert_eq!(
-        format_slim_latex(&ind_mul_abs, &unicode_opts).unwrap(),
-        "(x_0 + 1) \\cdot (1 - 0.25 \\cdot \\left(1 - \\frac{2}{1 + |x_0 \\oslash x_1|}\\right))"
-    );
-
-    // Numerical wrapper parity against SlimBlock::eval across all 6 variants + simplify_slim_block.
-    let cases: [(&str, SlimBlock, Vec<f64>); 6] = [
-        (
-            "SLIM+SIG2",
-            plus_sig2_block,
-            t1_raw
+    let cases = [
+        VariantCase {
+            version: SlimVersion::PlusSig2,
+            block: SlimBlock::TwoTreeDelta {
+                tree1: t1.clone(),
+                tree2: t2.clone(),
+                ms: 0.5,
+                operator: SlimOperator::Sum,
+            },
+            unicode: "x0 + 1 + 0.5 · (σ(x0 ⊘ x1) - σ(x1))",
+            ascii: Some("x0 + 1 + 0.5 * (sigmoid(pdiv(x0, x1)) - sigmoid(x1))"),
+            latex_opts: &named_opts,
+            latex: "\\mathrm{Cement} + 1 + 0.5 \\cdot (\\sigma(\\mathrm{Cement} \\oslash \\mathrm{Water\\_Ratio}) - \\sigma(\\mathrm{Water\\_Ratio}))",
+            expected: t1_raw
                 .iter()
                 .zip(t2_raw.iter())
                 .map(|(&a, &b)| 0.5 * (sigmoid(a) - sigmoid(b)))
                 .collect(),
-        ),
-        (
-            "SLIM*SIG2",
-            mul_sig2_block,
-            t1_raw
+        },
+        VariantCase {
+            version: SlimVersion::MulSig2,
+            block: SlimBlock::TwoTreeDelta {
+                tree1: t1.clone(),
+                tree2: t2,
+                ms: -0.25,
+                operator: SlimOperator::Mul,
+            },
+            unicode: "(x0 + 1) · (1 - 0.25 · (σ(x0 ⊘ x1) - σ(x1)))",
+            ascii: None,
+            latex_opts: &unicode_opts,
+            latex: "(x_0 + 1) \\cdot (1 - 0.25 \\cdot (\\sigma(x_0 \\oslash x_1) - \\sigma(x_1)))",
+            expected: t1_raw
                 .iter()
                 .zip(t2_raw.iter())
                 .map(|(&a, &b)| 1.0 - 0.25 * (sigmoid(a) - sigmoid(b)))
                 .collect(),
-        ),
-        (
-            "SLIM+SIG1",
-            plus_sig1_block,
-            t1_raw
-                .iter()
-                .map(|&a| 0.5 * (2.0 * sigmoid(a) - 1.0))
-                .collect(),
-        ),
-        (
-            "SLIM*SIG1",
-            mul_sig1_block,
-            t1_raw
+        },
+        VariantCase {
+            version: SlimVersion::PlusSig1,
+            block: SlimBlock::OneTreeDelta {
+                tree: t1.clone(),
+                ms: 0.5,
+                operator: SlimOperator::Sum,
+                sigmoid: true,
+            },
+            unicode: "x0 + 1 + 0.5 · (2·σ(x0 ⊘ x1) - 1)",
+            ascii: Some("x0 + 1 + 0.5 * (2*sigmoid(pdiv(x0, x1)) - 1)"),
+            latex_opts: &unicode_opts,
+            latex: "x_0 + 1 + 0.5 \\cdot (2\\sigma(x_0 \\oslash x_1) - 1)",
+            expected: t1_raw.iter().map(|&a| 0.5 * (2.0 * sigmoid(a) - 1.0)).collect(),
+        },
+        VariantCase {
+            version: SlimVersion::MulSig1,
+            block: SlimBlock::OneTreeDelta {
+                tree: t1.clone(),
+                ms: 0.5,
+                operator: SlimOperator::Mul,
+                sigmoid: true,
+            },
+            unicode: "(x0 + 1) · (1 + 0.5 · (2·σ(x0 ⊘ x1) - 1))",
+            ascii: None,
+            latex_opts: &unicode_opts,
+            latex: "(x_0 + 1) \\cdot (1 + 0.5 \\cdot (2\\sigma(x_0 \\oslash x_1) - 1))",
+            expected: t1_raw
                 .iter()
                 .map(|&a| 1.0 + 0.5 * (2.0 * sigmoid(a) - 1.0))
                 .collect(),
-        ),
-        (
-            "SLIM+ABS",
-            plus_abs_block,
-            t1_raw
+        },
+        VariantCase {
+            version: SlimVersion::PlusAbs,
+            block: SlimBlock::OneTreeDelta {
+                tree: t1.clone(),
+                ms: 0.5,
+                operator: SlimOperator::Sum,
+                sigmoid: false,
+            },
+            unicode: "x0 + 1 + 0.5 · (1 - 2 / (1 + |x0 ⊘ x1|))",
+            ascii: Some("x0 + 1 + 0.5 * (1 - 2 / (1 + |pdiv(x0, x1)|))"),
+            latex_opts: &unicode_opts,
+            latex: "x_0 + 1 + 0.5 \\cdot \\left(1 - \\frac{2}{1 + |x_0 \\oslash x_1|}\\right)",
+            expected: t1_raw
                 .iter()
                 .map(|&a| 0.5 * (1.0 - 2.0 / (1.0 + a.abs())))
                 .collect(),
-        ),
-        (
-            "SLIM*ABS",
-            mul_abs_block,
-            t1_raw
+        },
+        VariantCase {
+            version: SlimVersion::MulAbs,
+            block: SlimBlock::OneTreeDelta {
+                tree: t1,
+                ms: -0.25,
+                operator: SlimOperator::Mul,
+                sigmoid: false,
+            },
+            unicode: "(x0 + 1) · (1 - 0.25 · (1 - 2 / (1 + |x0 ⊘ x1|)))",
+            ascii: None,
+            latex_opts: &unicode_opts,
+            latex: "(x_0 + 1) \\cdot (1 - 0.25 \\cdot \\left(1 - \\frac{2}{1 + |x_0 \\oslash x_1|}\\right))",
+            expected: t1_raw
                 .iter()
                 .map(|&a| 1.0 - 0.25 * (1.0 - 2.0 / (1.0 + a.abs())))
                 .collect(),
-        ),
+        },
     ];
 
-    for (name, block, expected) in cases {
-        let actual = block.eval(&x).unwrap();
-        let simplified_eval = simplify_slim_block(&block, SimplifyMode::Algebraic)
+    for case in cases {
+        let name = case.version.as_str();
+        let ind = SlimIndividual::try_from_blocks(
+            case.version,
+            vec![SlimBlock::Base(base_expr.clone()), case.block.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            format_slim_formula(&ind, &unicode_opts).unwrap(),
+            case.unicode,
+            "{name} unicode snapshot"
+        );
+        if let Some(ascii) = case.ascii {
+            assert_eq!(
+                format_slim_formula(&ind, &ascii_opts).unwrap(),
+                ascii,
+                "{name} ascii snapshot"
+            );
+        }
+        assert_eq!(
+            format_slim_latex(&ind, case.latex_opts).unwrap(),
+            case.latex,
+            "{name} latex snapshot"
+        );
+
+        let actual = case.block.eval(&x).unwrap();
+        let simplified_eval = simplify_slim_block(&case.block, SimplifyMode::Algebraic)
             .eval(&x)
             .unwrap();
-        for i in 0..expected.len() {
+        for i in 0..case.expected.len() {
             assert!(
-                (actual[i] - expected[i]).abs() < 1e-12,
+                (actual[i] - case.expected[i]).abs() < 1e-12,
                 "{name} wrapper mismatch at row {i}: actual={}, expected={}",
                 actual[i],
-                expected[i]
+                case.expected[i]
             );
             assert_eq!(
                 simplified_eval[i].to_bits(),
@@ -1333,38 +1264,31 @@ fn test_explain_gp_on_data_and_error_handling() {
     // 2. With RMSE and R2 metrics: bit-exact fitness & correct direction metadata.
     let preds = tree.eval(&x).unwrap();
     let rmse_metric = FitnessMetric::from(FitnessKind::Rmse);
-    let exp_rmse = explain_gp_on_data(
-        &tree,
-        &x,
-        Some(&y),
-        Some(rmse_metric.clone()),
-        SimplifyMode::Algebraic,
-        &opts,
-    )
-    .unwrap();
-    assert_eq!(exp_rmse.metric_name.as_deref(), Some("rmse"));
-    assert_eq!(exp_rmse.minimization, Some(true));
-    assert_eq!(
-        exp_rmse.fitness.unwrap().to_bits(),
-        evaluate_fitness(&rmse_metric, &y, &preds).to_bits()
-    );
-
-    let r2_metric = FitnessMetric::from(FitnessKind::R2);
-    let exp_r2 = explain_gp_on_data(
-        &tree,
-        &x,
-        Some(&y),
-        Some(r2_metric.clone()),
-        SimplifyMode::Algebraic,
-        &opts,
-    )
-    .unwrap();
-    assert_eq!(exp_r2.metric_name.as_deref(), Some("r2"));
-    assert_eq!(exp_r2.minimization, Some(false));
-    assert_eq!(
-        exp_r2.fitness.unwrap().to_bits(),
-        evaluate_fitness(&r2_metric, &y, &preds).to_bits()
-    );
+    let mut exp_rmse_opt = None;
+    for (metric, expected_name, expected_min) in [
+        (rmse_metric.clone(), "rmse", true),
+        (FitnessMetric::from(FitnessKind::R2), "r2", false),
+    ] {
+        let exp = explain_gp_on_data(
+            &tree,
+            &x,
+            Some(&y),
+            Some(metric.clone()),
+            SimplifyMode::Algebraic,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(exp.metric_name.as_deref(), Some(expected_name));
+        assert_eq!(exp.minimization, Some(expected_min));
+        assert_eq!(
+            exp.fitness.unwrap().to_bits(),
+            evaluate_fitness(&metric, &y, &preds).to_bits()
+        );
+        if expected_name == "rmse" {
+            exp_rmse_opt = Some(exp);
+        }
+    }
+    let exp_rmse = exp_rmse_opt.unwrap();
 
     // Report and JSON roundtrip.
     let report = exp_rmse.format_report(false);

@@ -5,19 +5,19 @@
 Use Rust 1.80 or later. Run the following command from an application beside the repository. Adjust the path for your checkout.
 
 ```sh
-cargo add slim_gsgp --path ../RustSLIM-GSGP
+cargo add flora-gp --path ../flora-gp
 ```
 
 The default `datasets` feature embeds the benchmark files. Seven repository examples (`slim`, `gp`, `gsgp`, `experiment`, `real_fitness`, `study`, and `benchmark`) require it; `examples/grokking.rs` builds without it. If you supply your own data, you can omit those files. Use this entry under `[dependencies]` instead of the command above.
 
 ```toml
-slim_gsgp = { path = "../RustSLIM-GSGP", default-features = false }
+flora-gp = { path = "../flora-gp", default-features = false }
 ```
 
-Once version 0.6.0 is available on crates.io, you can install the library without a local checkout.
+Once version 0.7.0 is available on crates.io, you can install the library without a local checkout.
 
 ```sh
-cargo add slim_gsgp@0.6.0
+cargo add flora-gp@0.7.0
 ```
 
 The [Rust quick start](../README.md#fit-a-model-in-rust) works with either feature setting. Run it with `cargo run --release` in your application.
@@ -36,8 +36,8 @@ If you have a release archive, extract it and open the directory that contains `
 
 | System | Command |
 | --- | --- |
-| Linux x86-64 | `./slim_campaign config.json` |
-| Windows x64 (PowerShell) | `.\slim_campaign.exe config.json` |
+| Linux x86-64 | `./flora config.json` |
+| Windows x64 (PowerShell) | `.\flora.exe config.json` |
 
 The executable runs without Rust or Python. The [plot script](plotting.md) requires Python.
 

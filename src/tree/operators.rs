@@ -1,4 +1,4 @@
-use super::init::{create_grow_random_tree_with_options, random_leaf, random_leaf_with_options};
+use super::init::{create_grow_random_tree_with_options, random_leaf_with_options};
 use super::node::RECURSIVE_DEPTH_LIMIT;
 use super::{ExprNode, TreeGrowOptions, TreeSpec};
 use crate::types::FunctionOp;
@@ -86,127 +86,12 @@ pub fn mutate_tree_subtree_with_options<R: Rng>(
     tree.replace_subtree_at(idx, new_subtree)
 }
 
-/// Arity-preserving node mutation.
-///
-/// Executed iteratively so arbitrarily deep trees never overflow the call stack.
-/// When `max_depth <= 1` or `tree` is a leaf, returns a random terminal or constant. For a
-/// binary node, picks uniformly among `{0, 1, 2}`:
-/// - `0`: replaces the operator with a different same-arity operator (when available) and
-///   mutates both `left` and `right` with `max_depth - 1`.
-/// - `1`: preserves the operator and `right`, mutating `left` with `max_depth - 1`.
-/// - `2`: preserves the operator and `left`, mutating `right` with `max_depth - 1`.
-///
-/// # Panics
-///
-/// Panics if a leaf must be sampled and `spec.n_features == 0` with empty `spec.constants`.
-#[must_use]
-pub fn mutate_tree_node<R: Rng>(
-    tree: &ExprNode,
-    max_depth: usize,
-    spec: &TreeSpec<'_>,
-    rng: &mut R,
-) -> ExprNode {
-    enum Frame<'a> {
-        Visit(&'a ExprNode, usize),
-        Clone(&'a ExprNode),
-        Build(FunctionOp),
-    }
-
-    let mut frames = vec![Frame::Visit(tree, max_depth)];
-    let mut values: Vec<ExprNode> = Vec::new();
-
-    while let Some(frame) = frames.pop() {
-        match frame {
-            Frame::Clone(node) => values.push(node.clone()),
-            Frame::Build(op) => ExprNode::push_built_binary(&mut values, op),
-            Frame::Visit(node, depth_left) => {
-                let ExprNode::Binary { op, left, right } = node else {
-                    values.push(random_leaf(spec, rng));
-                    continue;
-                };
-                if depth_left <= 1 {
-                    values.push(random_leaf(spec, rng));
-                    continue;
-                }
-
-                let next_depth = depth_left - 1;
-                match rng.gen_range(0..3) {
-                    0 => {
-                        let new_op = mutate_op(*op, spec, rng);
-                        frames.push(Frame::Build(new_op));
-                        frames.push(Frame::Visit(right, next_depth));
-                        frames.push(Frame::Visit(left, next_depth));
-                    }
-                    1 => {
-                        frames.push(Frame::Build(*op));
-                        frames.push(Frame::Clone(right));
-                        frames.push(Frame::Visit(left, next_depth));
-                    }
-                    _ => {
-                        frames.push(Frame::Build(*op));
-                        frames.push(Frame::Visit(right, next_depth));
-                        frames.push(Frame::Clone(left));
-                    }
-                }
-            }
-        }
-    }
-
-    values.pop().expect("mutated root node")
-}
-
-/// Prunes all branches deeper than `target_depth` by replacing nodes at the cutoff with leaves.
-///
-/// Executed iteratively so arbitrarily deep trees never overflow the call stack.
-///
-/// # Panics
-///
-/// Panics if pruning replaces a binary node with a leaf while `spec.n_features == 0` and
-/// `spec.constants` is empty.
-#[must_use]
-pub fn prune_tree<R: Rng>(
-    tree: &ExprNode,
-    target_depth: usize,
-    spec: &TreeSpec<'_>,
-    rng: &mut R,
-) -> ExprNode {
-    enum Frame<'a> {
-        Visit(&'a ExprNode, usize),
-        Build(FunctionOp),
-    }
-
-    let mut frames = vec![Frame::Visit(tree, target_depth)];
-    let mut values: Vec<ExprNode> = Vec::new();
-
-    while let Some(frame) = frames.pop() {
-        match frame {
-            Frame::Build(op) => ExprNode::push_built_binary(&mut values, op),
-            Frame::Visit(node, depth_left) => match node {
-                ExprNode::Terminal(i) => values.push(ExprNode::Terminal(*i)),
-                ExprNode::Constant(c) => values.push(ExprNode::Constant(*c)),
-                ExprNode::Binary { op, left, right } => {
-                    if depth_left <= 1 {
-                        values.push(random_leaf(spec, rng));
-                    } else {
-                        let next_depth = depth_left - 1;
-                        frames.push(Frame::Build(*op));
-                        frames.push(Frame::Visit(right, next_depth));
-                        frames.push(Frame::Visit(left, next_depth));
-                    }
-                }
-            },
-        }
-    }
-
-    values.pop().expect("pruned root node")
-}
-
 /// Returns the 1-based depth of the node at preorder `target_idx` in a single iterative
 /// read-only traversal without cloning.
 ///
 /// Returns `0` if `target_idx` is out of bounds.
 #[must_use]
-pub(crate) fn preorder_node_depth(tree: &ExprNode, target_idx: usize) -> usize {
+fn preorder_node_depth(tree: &ExprNode, target_idx: usize) -> usize {
     let mut remaining = target_idx;
     let mut cur = tree;
     let mut cur_depth = 1usize;
@@ -246,11 +131,7 @@ pub(crate) fn preorder_node_depth(tree: &ExprNode, target_idx: usize) -> usize {
 /// Computes the exact depth of `tree` if the subtree at preorder `target_idx` were replaced
 /// by a subtree of depth `replacement_depth`, in a single iterative read-only pass.
 #[must_use]
-pub(crate) fn depth_if_replaced(
-    tree: &ExprNode,
-    target_idx: usize,
-    replacement_depth: usize,
-) -> usize {
+fn depth_if_replaced(tree: &ExprNode, target_idx: usize, replacement_depth: usize) -> usize {
     if target_idx == 0 {
         return replacement_depth;
     }
@@ -304,35 +185,15 @@ pub(crate) fn depth_if_replaced(
     }
 }
 
-/// Depth-bounded subtree crossover that checks exact resulting child depths before cloning.
+/// Depth-bounded subtree crossover returning `(result, extra_retries)` where `extra_retries`
+/// equals `attempts - 1` (`0` when `max_retries == 0`, either parent is a leaf, or the first
+/// sampled pair satisfies `max_depth`).
 ///
 /// Samples `(idx1, idx2)` identically to [`crossover_trees`] on each retry. Only clones `c1`
 /// when `d1 <= max_depth`, and only clones `c2` when `d2 <= max_depth` and either `need_second`
 /// is `true` or `c1` exceeded `max_depth`. Returns `None` if all `max_retries` fail.
 ///
-/// If either parent is a leaf, no subtree swap is possible: it skips the retries and returns
-/// clones of the parents that fit `max_depth` (`None` if neither fits or `max_retries == 0`).
-///
 /// `n1` and `n2` are the callers' cached node counts, passed in to skip a full tree walk.
-#[cfg(test)]
-#[must_use]
-#[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
-pub(crate) fn crossover_trees_bounded<R: Rng>(
-    p1: &ExprNode,
-    n1: usize,
-    p2: &ExprNode,
-    n2: usize,
-    max_depth: usize,
-    need_second: bool,
-    max_retries: usize,
-    rng: &mut R,
-) -> Option<(Option<TreeWithDepth>, Option<TreeWithDepth>)> {
-    crossover_trees_bounded_counted(p1, n1, p2, n2, max_depth, need_second, max_retries, rng).0
-}
-
-/// Depth-bounded subtree crossover returning `(result, extra_retries)` where `extra_retries`
-/// equals `attempts - 1` (`0` when `max_retries == 0`, either parent is a leaf, or the first
-/// sampled pair satisfies `max_depth`).
 #[must_use]
 #[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
 pub(crate) fn crossover_trees_bounded_counted<R: Rng>(
@@ -389,57 +250,6 @@ pub(crate) fn crossover_trees_bounded_counted<R: Rng>(
     }
 
     (None, attempts.saturating_sub(1))
-}
-
-/// Depth-bounded subtree mutation that budgets the replacement depth to the selected insertion
-/// site, emitting a random leaf when `rem == 1` (preventing no-op retries at `max_depth == 2`)
-/// and a grow tree of depth `init_depth.min(rem)` when `rem >= 2`.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn mutate_tree_subtree_bounded<R: Rng>(
-    parent: &ExprNode,
-    parent_nodes: usize,
-    init_depth: usize,
-    max_depth: usize,
-    spec: &TreeSpec<'_>,
-    max_retries: usize,
-    rng: &mut R,
-) -> Option<TreeWithDepth> {
-    mutate_tree_subtree_bounded_counted(
-        parent,
-        parent_nodes,
-        init_depth,
-        max_depth,
-        spec,
-        max_retries,
-        rng,
-    )
-    .0
-}
-
-/// Depth-bounded subtree mutation returning `(result, extra_retries)` where `extra_retries`
-/// equals `attempts - 1` (`0` when `max_retries == 0` or the first attempt satisfies `max_depth`).
-#[cfg(test)]
-#[must_use]
-pub(crate) fn mutate_tree_subtree_bounded_counted<R: Rng>(
-    parent: &ExprNode,
-    parent_nodes: usize,
-    init_depth: usize,
-    max_depth: usize,
-    spec: &TreeSpec<'_>,
-    max_retries: usize,
-    rng: &mut R,
-) -> (Option<TreeWithDepth>, usize) {
-    mutate_tree_subtree_bounded_counted_with_options(
-        parent,
-        parent_nodes,
-        init_depth,
-        max_depth,
-        spec,
-        TreeGrowOptions::default(),
-        max_retries,
-        rng,
-    )
 }
 
 /// Depth-bounded subtree mutation with [`TreeGrowOptions`], returning `(result, extra_retries)`
@@ -628,25 +438,6 @@ impl ExprNode {
     }
 }
 
-fn mutate_op<R: Rng>(current: FunctionOp, spec: &TreeSpec<'_>, rng: &mut R) -> FunctionOp {
-    let count = spec
-        .functions
-        .iter()
-        .filter(|&&f| f.arity() == current.arity() && f != current)
-        .count();
-    if count == 0 {
-        current
-    } else {
-        let pick = rng.gen_range(0..count);
-        spec.functions
-            .iter()
-            .copied()
-            .filter(|&f| f.arity() == current.arity() && f != current)
-            .nth(pick)
-            .expect("pick within candidate count")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +446,185 @@ mod tests {
     use crate::types::default_constants;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
+
+    #[allow(clippy::too_many_arguments)] // `#[expect]` needs Rust 1.81; MSRV is 1.80.
+    fn crossover_trees_bounded<R: Rng>(
+        p1: &ExprNode,
+        n1: usize,
+        p2: &ExprNode,
+        n2: usize,
+        max_depth: usize,
+        need_second: bool,
+        max_retries: usize,
+        rng: &mut R,
+    ) -> Option<(Option<TreeWithDepth>, Option<TreeWithDepth>)> {
+        crossover_trees_bounded_counted(p1, n1, p2, n2, max_depth, need_second, max_retries, rng).0
+    }
+
+    fn mutate_tree_subtree_bounded<R: Rng>(
+        parent: &ExprNode,
+        parent_nodes: usize,
+        init_depth: usize,
+        max_depth: usize,
+        spec: &TreeSpec<'_>,
+        max_retries: usize,
+        rng: &mut R,
+    ) -> Option<TreeWithDepth> {
+        mutate_tree_subtree_bounded_counted(
+            parent,
+            parent_nodes,
+            init_depth,
+            max_depth,
+            spec,
+            max_retries,
+            rng,
+        )
+        .0
+    }
+
+    fn mutate_tree_subtree_bounded_counted<R: Rng>(
+        parent: &ExprNode,
+        parent_nodes: usize,
+        init_depth: usize,
+        max_depth: usize,
+        spec: &TreeSpec<'_>,
+        max_retries: usize,
+        rng: &mut R,
+    ) -> (Option<TreeWithDepth>, usize) {
+        mutate_tree_subtree_bounded_counted_with_options(
+            parent,
+            parent_nodes,
+            init_depth,
+            max_depth,
+            spec,
+            TreeGrowOptions::default(),
+            max_retries,
+            rng,
+        )
+    }
+
+    fn mutate_op<R: Rng>(current: FunctionOp, spec: &TreeSpec<'_>, rng: &mut R) -> FunctionOp {
+        let count = spec
+            .functions
+            .iter()
+            .filter(|&&f| f.arity() == current.arity() && f != current)
+            .count();
+        if count == 0 {
+            current
+        } else {
+            let pick = rng.gen_range(0..count);
+            spec.functions
+                .iter()
+                .copied()
+                .filter(|&f| f.arity() == current.arity() && f != current)
+                .nth(pick)
+                .expect("pick within candidate count")
+        }
+    }
+
+    fn mutate_tree_node<R: Rng>(
+        tree: &ExprNode,
+        max_depth: usize,
+        spec: &TreeSpec<'_>,
+        rng: &mut R,
+    ) -> ExprNode {
+        enum Frame<'a> {
+            Visit(&'a ExprNode, usize),
+            Clone(&'a ExprNode),
+            Build(FunctionOp),
+        }
+
+        let mut frames = vec![Frame::Visit(tree, max_depth)];
+        let mut values: Vec<ExprNode> = Vec::new();
+
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Clone(node) => values.push(node.clone()),
+                Frame::Build(op) => ExprNode::push_built_binary(&mut values, op),
+                Frame::Visit(node, depth_left) => {
+                    let ExprNode::Binary { op, left, right } = node else {
+                        values.push(random_leaf_with_options(
+                            spec,
+                            TreeGrowOptions::default(),
+                            rng,
+                        ));
+                        continue;
+                    };
+                    if depth_left <= 1 {
+                        values.push(random_leaf_with_options(
+                            spec,
+                            TreeGrowOptions::default(),
+                            rng,
+                        ));
+                        continue;
+                    }
+
+                    let next_depth = depth_left - 1;
+                    match rng.gen_range(0..3) {
+                        0 => {
+                            let new_op = mutate_op(*op, spec, rng);
+                            frames.push(Frame::Build(new_op));
+                            frames.push(Frame::Visit(right, next_depth));
+                            frames.push(Frame::Visit(left, next_depth));
+                        }
+                        1 => {
+                            frames.push(Frame::Build(*op));
+                            frames.push(Frame::Clone(right));
+                            frames.push(Frame::Visit(left, next_depth));
+                        }
+                        _ => {
+                            frames.push(Frame::Build(*op));
+                            frames.push(Frame::Visit(right, next_depth));
+                            frames.push(Frame::Clone(left));
+                        }
+                    }
+                }
+            }
+        }
+
+        values.pop().expect("mutated root node")
+    }
+
+    fn prune_tree<R: Rng>(
+        tree: &ExprNode,
+        target_depth: usize,
+        spec: &TreeSpec<'_>,
+        rng: &mut R,
+    ) -> ExprNode {
+        enum Frame<'a> {
+            Visit(&'a ExprNode, usize),
+            Build(FunctionOp),
+        }
+
+        let mut frames = vec![Frame::Visit(tree, target_depth)];
+        let mut values: Vec<ExprNode> = Vec::new();
+
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Build(op) => ExprNode::push_built_binary(&mut values, op),
+                Frame::Visit(node, depth_left) => match node {
+                    ExprNode::Terminal(i) => values.push(ExprNode::Terminal(*i)),
+                    ExprNode::Constant(c) => values.push(ExprNode::Constant(*c)),
+                    ExprNode::Binary { op, left, right } => {
+                        if depth_left <= 1 {
+                            values.push(random_leaf_with_options(
+                                spec,
+                                TreeGrowOptions::default(),
+                                rng,
+                            ));
+                        } else {
+                            let next_depth = depth_left - 1;
+                            frames.push(Frame::Build(*op));
+                            frames.push(Frame::Visit(right, next_depth));
+                            frames.push(Frame::Visit(left, next_depth));
+                        }
+                    }
+                },
+            }
+        }
+
+        values.pop().expect("pruned root node")
+    }
 
     #[test]
     fn crossover_preserves_total_nodes_and_avoids_aliasing() {

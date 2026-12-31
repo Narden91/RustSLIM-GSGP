@@ -1,9 +1,9 @@
-fn main() -> slim_gsgp::Result<()> {
-    use slim_gsgp::datasets::load_ppb;
-    use slim_gsgp::fitness::rmse;
-    use slim_gsgp::slim::{slim, SlimConfig};
-    use slim_gsgp::types::SlimVersion;
-    use slim_gsgp::utils::train_test_split;
+fn main() -> flora::Result<()> {
+    use flora::datasets::load_ppb;
+    use flora::fitness::rmse;
+    use flora::slim::{slim, SlimConfig};
+    use flora::types::SlimVersion;
+    use flora::utils::train_test_split;
 
     // Load the PPB dataset.
     let dataset = load_ppb()?;

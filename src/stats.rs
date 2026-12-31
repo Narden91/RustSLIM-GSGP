@@ -427,19 +427,6 @@ pub fn friedman_test(blocks: &[Vec<f64>], higher_is_better: bool) -> Result<Frie
 
     let avg_devs: Vec<f64> = rank_dev_sums.iter().map(|&s| s / b_f).collect();
     let avg_ranks: Vec<f64> = avg_devs.iter().map(|&d| mean_rank + d).collect();
-    if !any_untied || ss_tot <= 0.0 {
-        return Ok(FriedmanResult {
-            n_blocks,
-            n_methods,
-            chi2_stat: 0.0,
-            iman_davenport_f: 0.0,
-            p_value_chi2: 1.0,
-            p_value_f: 1.0,
-            avg_ranks,
-            nemenyi_cd_05,
-        });
-    }
-
     let ss_treat: f64 = rank_dev_sums.iter().map(|&s| s * s).sum::<f64>() / b_f;
     let df1 = k_f - 1.0;
     let df2 = df1 * (b_f - 1.0);
@@ -447,7 +434,9 @@ pub fn friedman_test(blocks: &[Vec<f64>], higher_is_better: bool) -> Result<Frie
 
     // Algebraically identical to tie-corrected Friedman chi^2_F = 12*B*sum((R_j - r_bar)^2) / denom
     // since ss_tot = B*(k-1)/12 * denom, while remaining strictly bounded in [0, B*(k-1)].
-    let chi2_stat = if all_blocks_equal {
+    let chi2_stat = if !any_untied || ss_tot <= 0.0 {
+        0.0
+    } else if all_blocks_equal {
         max_chi2
     } else {
         (max_chi2 * (ss_treat / ss_tot)).clamp(0.0, max_chi2)
@@ -774,11 +763,7 @@ fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
     d = 1.0 / d;
     let mut h = d;
 
-    for m in 1..=MAX_IT {
-        let m_f = m as f64;
-        let m2 = 2.0 * m_f;
-
-        let aa = m_f * (b - m_f) * x / ((qam + m2) * (a + m2));
+    let mut step = |aa: f64| -> f64 {
         d = 1.0 + aa * d;
         if d.abs() < FPMIN {
             d = FPMIN;
@@ -788,20 +773,20 @@ fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
             c = FPMIN;
         }
         d = 1.0 / d;
-        h *= d * c;
-
-        let aa2 = -(a + m_f) * (qab + m_f) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa2 * d;
-        if d.abs() < FPMIN {
-            d = FPMIN;
-        }
-        c = 1.0 + aa2 / c;
-        if c.abs() < FPMIN {
-            c = FPMIN;
-        }
-        d = 1.0 / d;
         let del = d * c;
         h *= del;
+        del
+    };
+
+    for m in 1..=MAX_IT {
+        let m_f = m as f64;
+        let m2 = 2.0 * m_f;
+
+        let aa = m_f * (b - m_f) * x / ((qam + m2) * (a + m2));
+        step(aa);
+
+        let aa2 = -(a + m_f) * (qab + m_f) * x / ((a + m2) * (qap + m2));
+        let del = step(aa2);
         if (del - 1.0).abs() <= EPS {
             break;
         }

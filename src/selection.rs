@@ -2,7 +2,7 @@ use rand::Rng;
 use std::cmp::Ordering;
 
 /// Tolerance within which two fitness values are treated as tied for lexicographic parsimony.
-pub const LEXICOGRAPHIC_TIE_TOL: f64 = 1e-12;
+pub(crate) const LEXICOGRAPHIC_TIE_TOL: f64 = 1e-12;
 
 /// Orders fitness values best-first so `Ordering::Less` means `a` is better than `b`.
 /// `NaN` always compares worse than any non-`NaN` value, and `-0.0` compares equal to `+0.0`
@@ -29,7 +29,7 @@ pub(crate) fn compare_best_first(a: f64, b: f64, minimization: bool) -> Ordering
 /// finite with `|fit_a - fit_b| <= LEXICOGRAPHIC_TIE_TOL`, prefers strictly smaller `node_count`.
 #[inline]
 #[must_use]
-pub fn compare_best_first_lexicographic(
+pub(crate) fn compare_best_first_lexicographic(
     fit_a: f64,
     nodes_a: usize,
     fit_b: f64,
@@ -99,7 +99,7 @@ pub fn tournament_select_index<R: Rng>(
 ///
 /// Panics if `fitnesses` is empty, `fitnesses.len() != node_counts.len()`, or `pool_size == 0`.
 #[must_use]
-pub fn tournament_select_index_with_size<R: Rng>(
+pub(crate) fn tournament_select_index_with_size<R: Rng>(
     fitnesses: &[f64],
     node_counts: &[usize],
     pool_size: usize,
@@ -182,7 +182,7 @@ pub fn select_distinct_parents<R: Rng>(
 ///
 /// Panics if `fitnesses` is empty, `fitnesses.len() != node_counts.len()`, or `pool_size == 0`.
 #[must_use]
-pub fn select_distinct_parents_with_size<R: Rng>(
+pub(crate) fn select_distinct_parents_with_size<R: Rng>(
     fitnesses: &[f64],
     node_counts: &[usize],
     pool_size: usize,

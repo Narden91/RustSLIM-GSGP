@@ -1,4 +1,7 @@
-use slim_gsgp::classification::{
+mod common;
+
+use common::{bin, temp_dir};
+use flora::classification::{
     average_precision_score, balanced_sigmoid_rmse_scores, brier_score_scores, count_expr_features,
     count_gp_features, count_slim_features, derive_model_seed_31bit, encode_minority_as_one,
     evaluate_binary_classification, evaluate_binary_classification_allow_nonfinite,
@@ -9,36 +12,13 @@ use slim_gsgp::classification::{
     validate_run_metrics, BinaryMetrics, ClassificationDiagnostics, ConfusionMatrix,
     RegressionMetrics, RunValidationInput, SmoteConfig, StandardScaler, StratifiedSplit,
 };
-use slim_gsgp::functions::sigmoid;
-use slim_gsgp::utils::std_dev;
-use slim_gsgp::{
+use flora::functions::sigmoid;
+use flora::utils::std_dev;
+use flora::{
     slim, ExprNode, FunctionOp, GpIndividual, Matrix, SlimBlock, SlimConfig, SlimError,
     SlimIndividual, SlimOperator, SlimVersion,
 };
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_file(label: &str) -> PathBuf {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "slim_gsgp_test_classification_{label}_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    dir.join("split.json")
-}
-
-fn bin(op: FunctionOp, left: ExprNode, right: ExprNode) -> ExprNode {
-    ExprNode::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 1. SHA-256 & 31-bit Seed Derivation
@@ -337,99 +317,103 @@ fn validate_run_metrics_passes_valid_run_and_catches_all_six_failure_modes() {
     );
     assert!(ok_report.failures.is_empty());
 
+    let assert_fails = |input: RunValidationInput<'_>, needle: &str| {
+        let r = validate_run_metrics(&input);
+        assert!(!r.valid, "expected invalid report containing `{needle}`");
+        assert!(
+            r.failures.iter().any(|f| f.contains(needle)),
+            "expected `{needle}` in {:?}",
+            r.failures
+        );
+    };
+
     // Failure 1a: non-finite metric.
     let mut bad_m = metrics.clone();
     bad_m.roc_auc = f64::NAN;
-    let r1a = validate_run_metrics(&RunValidationInput {
-        metrics: &bad_m,
-        ..base_input
-    });
-    assert!(!r1a.valid);
-    assert!(r1a.failures.iter().any(|f| f.contains("roc_auc")));
+    assert_fails(
+        RunValidationInput {
+            metrics: &bad_m,
+            ..base_input
+        },
+        "roc_auc",
+    );
 
     // Failure 1b: non-finite raw score.
     let bad_scores = [-1.5, f64::INFINITY, 0.5, 2.0];
     let bad_score_preds = predict_binary_from_scores(&bad_scores);
-    let r1b = validate_run_metrics(&RunValidationInput {
-        raw_scores: &bad_scores,
-        saved_predictions: &bad_score_preds,
-        reloaded_predictions: Some(&bad_score_preds),
-        ..base_input
-    });
-    assert!(!r1b.valid);
-    assert!(r1b.failures.iter().any(|f| f.contains("raw_scores")));
+    assert_fails(
+        RunValidationInput {
+            raw_scores: &bad_scores,
+            saved_predictions: &bad_score_preds,
+            reloaded_predictions: Some(&bad_score_preds),
+            ..base_input
+        },
+        "raw_scores",
+    );
 
     // Failure 2: confusion.total() != n_test.
-    let r2 = validate_run_metrics(&RunValidationInput {
-        n_test: 5,
-        ..base_input
-    });
-    assert!(!r2.valid);
-    assert!(r2.failures.iter().any(|f| f.contains("confusion.total()")));
+    assert_fails(
+        RunValidationInput {
+            n_test: 5,
+            ..base_input
+        },
+        "confusion.total()",
+    );
 
     // Failure 3: |balanced_accuracy - 0.5 * (sensitivity + specificity)| > 1e-12.
     let mut bad_ba = metrics.clone();
     bad_ba.balanced_accuracy += 1e-11;
-    let r3 = validate_run_metrics(&RunValidationInput {
-        metrics: &bad_ba,
-        ..base_input
-    });
-    assert!(!r3.valid);
-    assert!(r3.failures.iter().any(|f| f.contains("balanced_accuracy")));
+    assert_fails(
+        RunValidationInput {
+            metrics: &bad_ba,
+            ..base_input
+        },
+        "balanced_accuracy",
+    );
 
     // Tolerance boundary <= 1e-12 passes.
     let mut tiny_drift_ba = metrics.clone();
     tiny_drift_ba.balanced_accuracy += 1e-13;
-    let r3_ok = validate_run_metrics(&RunValidationInput {
-        metrics: &tiny_drift_ba,
-        ..base_input
-    });
-    assert!(r3_ok.valid);
+    assert!(
+        validate_run_metrics(&RunValidationInput {
+            metrics: &tiny_drift_ba,
+            ..base_input
+        })
+        .valid
+    );
 
     // Failure 4: saved_predictions disagrees with strict score > 0.0 (exact 0.0 saved as 1).
     let wrong_preds = [0u8, 1u8, 1u8, 1u8];
-    let r4 = validate_run_metrics(&RunValidationInput {
-        saved_predictions: &wrong_preds,
-        reloaded_predictions: Some(&wrong_preds),
-        ..base_input
-    });
-    assert!(!r4.valid);
-    assert!(r4.failures.iter().any(|f| f.contains("saved_predictions")));
+    assert_fails(
+        RunValidationInput {
+            saved_predictions: &wrong_preds,
+            reloaded_predictions: Some(&wrong_preds),
+            ..base_input
+        },
+        "saved_predictions",
+    );
 
     // Failure 5: reloaded_predictions != saved_predictions.
     let drifted_reload = [0u8, 0u8, 0u8, 1u8];
-    let r5 = validate_run_metrics(&RunValidationInput {
-        reloaded_predictions: Some(&drifted_reload),
-        ..base_input
-    });
-    assert!(!r5.valid);
-    assert!(r5
-        .failures
-        .iter()
-        .any(|f| f.contains("reloaded_predictions")));
+    assert_fails(
+        RunValidationInput {
+            reloaded_predictions: Some(&drifted_reload),
+            ..base_input
+        },
+        "reloaded_predictions",
+    );
 
     // Failure 6: expected_generations != last_generation (mismatch and None).
-    let r6_mismatch = validate_run_metrics(&RunValidationInput {
-        last_generation: Some(49),
-        expected_generations: Some(50),
-        ..base_input
-    });
-    assert!(!r6_mismatch.valid);
-    assert!(r6_mismatch
-        .failures
-        .iter()
-        .any(|f| f.contains("last_generation")));
-
-    let r6_none = validate_run_metrics(&RunValidationInput {
-        last_generation: None,
-        expected_generations: Some(50),
-        ..base_input
-    });
-    assert!(!r6_none.valid);
-    assert!(r6_none
-        .failures
-        .iter()
-        .any(|f| f.contains("last_generation")));
+    for last_gen in [Some(49), None] {
+        assert_fails(
+            RunValidationInput {
+                last_generation: last_gen,
+                expected_generations: Some(50),
+                ..base_input
+            },
+            "last_generation",
+        );
+    }
 
     // Multiple simultaneous failures are all collected rather than short-circuiting.
     let r_multi = validate_run_metrics(&RunValidationInput {
@@ -555,19 +539,18 @@ fn evaluate_allow_nonfinite_and_validate_full_run_metrics_cover_invalid_metrics_
     );
     assert!(!full_bad.valid);
     assert_eq!(full_bad.failures.len(), 4);
-    assert!(full_bad
-        .failures
-        .iter()
-        .any(|f| f.contains("train_metrics 'ordinary_rmse'")));
-    assert!(full_bad.failures.iter().any(|f| f.contains("train_scores")));
-    assert!(full_bad
-        .failures
-        .iter()
-        .any(|f| f.contains("per_gen log contains non-finite")));
-    assert!(full_bad
-        .failures
-        .iter()
-        .any(|f| f.contains("per_gen_row_count")));
+    for needle in [
+        "train_metrics 'ordinary_rmse'",
+        "train_scores",
+        "per_gen log contains non-finite",
+        "per_gen_row_count",
+    ] {
+        assert!(
+            full_bad.failures.iter().any(|f| f.contains(needle)),
+            "missing `{needle}` in {:?}",
+            full_bad.failures
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,7 +644,7 @@ fn stratified_split_preserves_ratio_is_deterministic_and_roundtrips_json() {
     assert_eq!(tiny_train_pos, 1);
 
     // JSON save/load roundtrip.
-    let path = temp_file("stratified_roundtrip");
+    let path = temp_dir("stratified_roundtrip").join("split.json");
     split_a.save_to_file(&path).unwrap();
     let loaded = StratifiedSplit::load_from_file(&path).unwrap();
     assert_eq!(loaded, split_a);
@@ -709,7 +692,7 @@ fn stratified_split_preserves_ratio_is_deterministic_and_roundtrips_json() {
         Err(SlimError::InvalidInput(_))
     ));
 
-    let tamper_path = temp_file("stratified_tamper_hash");
+    let tamper_path = temp_dir("stratified_tamper_hash").join("split.json");
     fs::create_dir_all(tamper_path.parent().unwrap()).unwrap();
     fs::write(&tamper_path, serde_json::to_string(&bad_hash).unwrap()).unwrap();
     assert!(matches!(
@@ -1101,7 +1084,7 @@ fn random_train_test_split_is_deterministic_valid_clamped_and_roundtrips_json() 
     assert!(min_split.verify_split().is_ok());
 
     // JSON roundtrip via StratifiedSplit file helpers.
-    let path = temp_file("random_split_roundtrip");
+    let path = temp_dir("random_split_roundtrip").join("split.json");
     split_a.save_to_file(&path).unwrap();
     let loaded = StratifiedSplit::load_from_file(&path).unwrap();
     assert_eq!(loaded, split_a);
@@ -1169,22 +1152,17 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
     assert!(decoded.r2.is_nan());
 
     // Structural errors on inputs return Err(SlimError::InvalidInput).
-    assert!(matches!(
-        evaluate_regression_allow_nonfinite(&[], &[]),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        evaluate_regression_allow_nonfinite(&[1.0, 2.0], &[1.0]),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        evaluate_regression_allow_nonfinite(&[1.0, f64::NAN], &[1.0, 2.0]),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        evaluate_regression_allow_nonfinite(&[1.0, f64::INFINITY], &[1.0, 2.0]),
-        Err(SlimError::InvalidInput(_))
-    ));
+    for (yt, yp) in [
+        (&[][..], &[][..]),
+        (&[1.0, 2.0][..], &[1.0][..]),
+        (&[1.0, f64::NAN][..], &[1.0, 2.0][..]),
+        (&[1.0, f64::INFINITY][..], &[1.0, 2.0][..]),
+    ] {
+        assert!(matches!(
+            evaluate_regression_allow_nonfinite(yt, yp),
+            Err(SlimError::InvalidInput(_))
+        ));
+    }
 
     // Valid regression run passes validate_regression_run_metrics.
     let ok = validate_regression_run_metrics(
@@ -1257,33 +1235,23 @@ fn regression_metrics_evaluate_roundtrip_and_validate_cover_all_paths() {
         false,
     );
     assert!(!multi.valid);
-    assert!(multi.failures.iter().any(|f| f.contains("metric 'rmse'")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("train_metrics 'mae'")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("test_preds length")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("test_preds contains")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("train_preds contains")));
-    assert!(multi.failures.iter().any(|f| f.contains("reloaded_preds")));
-    assert!(multi.failures.iter().any(|f| f.contains("last_generation")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("per_gen log contains non-finite")));
-    assert!(multi
-        .failures
-        .iter()
-        .any(|f| f.contains("per_gen_row_count")));
+    for needle in [
+        "metric 'rmse'",
+        "train_metrics 'mae'",
+        "test_preds length",
+        "test_preds contains",
+        "train_preds contains",
+        "reloaded_preds",
+        "last_generation",
+        "per_gen log contains non-finite",
+        "per_gen_row_count",
+    ] {
+        assert!(
+            multi.failures.iter().any(|f| f.contains(needle)),
+            "missing `{needle}` in {:?}",
+            multi.failures
+        );
+    }
 }
 
 #[test]
@@ -1390,30 +1358,19 @@ fn optimal_threshold_youden_and_threshold_evaluator_preserve_strict_gt_and_beat_
     assert_eq!(thr_const, 0.5);
 
     // Preconditions: empty, length mismatch, single class, non-binary labels, non-finite scores/sigma/threshold.
-    assert!(matches!(
-        optimal_threshold_youden(&[], &[], 1.0),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        optimal_threshold_youden(&[0.0, 1.0], &[0.0], 1.0),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        optimal_threshold_youden(&[0.0, 0.0], &[0.1, 0.2], 1.0),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        optimal_threshold_youden(&[0.0, 0.5], &[0.1, 0.2], 1.0),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        optimal_threshold_youden(&[0.0, 1.0], &[0.1, f64::INFINITY], 1.0),
-        Err(SlimError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        optimal_threshold_youden(&[0.0, 1.0], &[0.1, 0.2], -1.0),
-        Err(SlimError::InvalidInput(_))
-    ));
+    for (yt, sc, sig) in [
+        (&[][..], &[][..], 1.0),
+        (&[0.0, 1.0][..], &[0.0][..], 1.0),
+        (&[0.0, 0.0][..], &[0.1, 0.2][..], 1.0),
+        (&[0.0, 0.5][..], &[0.1, 0.2][..], 1.0),
+        (&[0.0, 1.0][..], &[0.1, f64::INFINITY][..], 1.0),
+        (&[0.0, 1.0][..], &[0.1, 0.2][..], -1.0),
+    ] {
+        assert!(matches!(
+            optimal_threshold_youden(yt, sc, sig),
+            Err(SlimError::InvalidInput(_))
+        ));
+    }
     for bad_t in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
         assert!(matches!(
             evaluate_binary_classification_at_threshold(&y_edge, &s_edge, 1.0, bad_t),
@@ -1506,13 +1463,13 @@ fn validate_run_metrics_supports_early_stopped_runs_including_gen0() {
 
 #[test]
 fn log_loss_and_balanced_log_loss_fitness_calibration_invariance_and_optimization() {
-    use slim_gsgp::classification::{
+    use flora::classification::{
         predict_binary_from_scores_at_threshold, validate_full_run_metrics_at_threshold,
     };
-    use slim_gsgp::fitness::evaluate_fitness;
-    use slim_gsgp::gp::{gp, GpConfig};
-    use slim_gsgp::gsgp::{gsgp, GsgpConfig};
-    use slim_gsgp::FitnessMetric;
+    use flora::fitness::evaluate_fitness;
+    use flora::gp::{gp, GpConfig};
+    use flora::gsgp::{gsgp, GsgpConfig};
+    use flora::FitnessMetric;
 
     // 1. Validation rejects non-positive / non-finite sigma.
     for bad_sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {

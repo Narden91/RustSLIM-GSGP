@@ -1,20 +1,18 @@
 //! Human-readable formatting, Graphviz DOT export, and quantitative explainability for Standard GP models.
 
 use super::expr::{
-    expr_features, expr_node_label, feature_name, format_expr_infix, format_expr_infix_raw,
-    format_expr_latex, format_expr_latex_raw, format_expr_tree, format_float, simplify_expr,
+    expr_features, feature_name, format_expr_infix, format_expr_infix_raw, format_expr_latex,
+    format_expr_latex_raw, format_expr_tree, format_float, simplify_expr, write_dot_expr_subtree,
 };
-use super::{escape_dot_label, FormatOptions, SimplifyMode};
+use super::{FormatOptions, SimplifyMode};
 use crate::algorithms::gp::GpIndividual;
 use crate::fitness::evaluate_fitness;
-use crate::fs_io::save_json_atomic;
 use crate::tree::ExprNode;
 use crate::types::{FitnessMetric, Matrix, Result, SlimError};
-use crate::utils::{check_matching_samples, std_dev, validate_fitness_direction};
+use crate::utils::{check_matching_samples, rms_slice, std_dev, validate_fitness_direction};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::path::Path;
 
 /// Structural complexity summary of a Standard GP [`ExprNode`] tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,28 +134,9 @@ impl GpExplanation {
         }
         out
     }
-
-    /// Serializes this explanation as a pretty-printed JSON string.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`] if JSON serialization fails.
-    pub fn to_json_pretty(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
-    }
-
-    /// Atomically writes this explanation as pretty-printed JSON to `path`.
-    ///
-    /// Parent directories are created automatically if needed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`] if encoding fails or [`SlimError::Io`] on
-    /// filesystem errors.
-    pub fn save_json(&self, path: &Path) -> Result<()> {
-        save_json_atomic(path, self)
-    }
 }
+
+crate::fs_io::impl_json_export!(GpExplanation, "explanation");
 
 impl GpDataExplanation {
     /// Renders a concise multi-line structural and prediction summary report.
@@ -188,28 +167,9 @@ impl GpDataExplanation {
         }
         out
     }
-
-    /// Serializes this data explanation as a pretty-printed JSON string.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`] if JSON serialization fails.
-    pub fn to_json_pretty(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
-    }
-
-    /// Atomically writes this data explanation as pretty-printed JSON to `path`.
-    ///
-    /// Parent directories are created automatically if needed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlimError::Serialization`] if encoding fails or [`SlimError::Io`] on
-    /// filesystem errors.
-    pub fn save_json(&self, path: &Path) -> Result<()> {
-        save_json_atomic(path, self)
-    }
 }
+
+crate::fs_io::impl_json_export!(GpDataExplanation, "data explanation");
 
 /// Formats a [`GpIndividual`]'s expression tree as a human-readable infix formula.
 ///
@@ -253,37 +213,7 @@ pub fn to_gp_dot(node: &ExprNode, opts: &FormatOptions<'_>) -> String {
     let _ = writeln!(out, "digraph gp_tree {{");
     let _ = writeln!(out, "  rankdir=TB;");
     let _ = writeln!(out, "  node [fontname=\"Helvetica\"];");
-
-    let mut next_id = 0usize;
-    let root_id = format!("n{next_id}");
-    next_id += 1;
-
-    let mut stack: Vec<(String, &ExprNode)> = Vec::with_capacity(64);
-    stack.push((root_id, simplified.as_ref()));
-
-    while let Some((node_id, cur)) = stack.pop() {
-        let label = escape_dot_label(&expr_node_label(cur, opts));
-        let fill = match cur {
-            ExprNode::Terminal(_) => "#E6F2F6",
-            ExprNode::Constant(_) => "#F5F5F5",
-            ExprNode::Binary { .. } => "#FFFFFF",
-        };
-        let _ = writeln!(
-            out,
-            "  {node_id} [label=\"{label}\", shape=ellipse, style=filled, fillcolor=\"{fill}\"];",
-        );
-        if let ExprNode::Binary { left, right, .. } = cur {
-            let left_id = format!("n{next_id}");
-            next_id += 1;
-            let right_id = format!("n{next_id}");
-            next_id += 1;
-            let _ = writeln!(out, "  {node_id} -> {left_id};");
-            let _ = writeln!(out, "  {node_id} -> {right_id};");
-            stack.push((right_id, right));
-            stack.push((left_id, left));
-        }
-    }
-
+    let _ = write_dot_expr_subtree(&mut out, "", simplified.as_ref(), opts);
     let _ = write!(out, "}}");
     out
 }
@@ -423,23 +353,7 @@ fn summarize_predictions(preds: &[f64]) -> (f64, f64, f64, f64, f64) {
     let sum: f64 = preds.iter().sum();
     let mean = sum / n;
     let std = std_dev(preds);
-
-    let max_abs = preds.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let rms = if !preds.iter().all(|v| v.is_finite()) {
-        let sum_sq: f64 = preds.iter().map(|&v| v * v).sum();
-        (sum_sq / n).sqrt()
-    } else if max_abs == 0.0 {
-        0.0
-    } else {
-        let scaled_sum_sq: f64 = preds
-            .iter()
-            .map(|&v| {
-                let r = v / max_abs;
-                r * r
-            })
-            .sum();
-        max_abs * (scaled_sum_sq / n).sqrt()
-    };
+    let rms = rms_slice(preds);
 
     let mut min_val = first;
     let mut max_val = first;

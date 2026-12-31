@@ -1,9 +1,9 @@
-//! Scalar and vectorized mathematical primitives used by GP, GSGP, and SLIM-GSGP.
+//! Logistic activation function and internal vectorized arithmetic primitives.
 
 use crate::types::{FunctionOp, CLAMP_MAX, CLAMP_MIN};
 
 /// Denominator magnitude threshold below which protected division returns `1.0`.
-pub const PROTECTED_DIV_THRESHOLD: f64 = 0.001;
+pub(crate) const PROTECTED_DIV_THRESHOLD: f64 = 0.001;
 
 /// Returns `true` when protected division divides by `x2` instead of returning `1.0`.
 ///
@@ -18,7 +18,7 @@ pub(crate) fn is_safe_divisor(x2: f64) -> bool {
 /// Returns `x1 / x2` when `|x2| > 0.001`, otherwise `1.0` (including when `x2` is `NaN`).
 #[inline]
 #[must_use]
-pub fn protected_div_scalar(x1: f64, x2: f64) -> f64 {
+pub(crate) fn protected_div_scalar(x1: f64, x2: f64) -> f64 {
     let ok = is_safe_divisor(x2);
     let num = if ok { x1 } else { 1.0 };
     let den = if ok { x2 } else { 1.0 };
@@ -28,7 +28,7 @@ pub fn protected_div_scalar(x1: f64, x2: f64) -> f64 {
 /// Applies a binary GP operator to two scalars without clamping.
 #[inline]
 #[must_use]
-pub fn apply_op_scalar(op: FunctionOp, x1: f64, x2: f64) -> f64 {
+pub(crate) fn apply_op_scalar(op: FunctionOp, x1: f64, x2: f64) -> f64 {
     match op {
         FunctionOp::Add => x1 + x2,
         FunctionOp::Subtract => x1 - x2,
@@ -40,7 +40,7 @@ pub fn apply_op_scalar(op: FunctionOp, x1: f64, x2: f64) -> f64 {
 /// Applies a binary GP operator to two scalars and clamps like `ExprNode::eval`.
 #[inline]
 pub(crate) fn apply_op_scalar_clamped(op: FunctionOp, x1: f64, x2: f64) -> f64 {
-    apply_op_scalar(op, x1, x2).clamp(CLAMP_MIN, CLAMP_MAX)
+    bound_value(apply_op_scalar(op, x1, x2), CLAMP_MIN, CLAMP_MAX)
 }
 
 /// Clamps a scalar value to `[lower, upper]`, propagating `NaN`.
@@ -50,21 +50,15 @@ pub(crate) fn apply_op_scalar_clamped(op: FunctionOp, x1: f64, x2: f64) -> f64 {
 /// Panics if `lower > upper` or if either bound is `NaN`.
 #[inline]
 #[must_use]
-pub fn bound_value(val: f64, lower: f64, upper: f64) -> f64 {
+pub(crate) fn bound_value(val: f64, lower: f64, upper: f64) -> f64 {
     val.clamp(lower, upper)
 }
 
 /// Returns `true` on `x86_64` CPUs supporting both AVX2 and FMA3 at runtime.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
 }
 
 /// Bit-exact IEEE-754 clamp on 4 `f64` lanes (`x.clamp(lo, hi)`).
@@ -125,7 +119,7 @@ pub(crate) unsafe fn clamp_slice_in_place_avx2(vals: &mut [f64], lower: f64, upp
 ///
 /// Panics if `lower > upper` or if either bound is `NaN`.
 #[inline]
-pub fn clamp_slice_in_place(vals: &mut [f64], lower: f64, upper: f64) {
+pub(crate) fn clamp_slice_in_place(vals: &mut [f64], lower: f64, upper: f64) {
     assert!(
         lower <= upper,
         "clamp bounds must satisfy lower <= upper and not be NaN (got {lower}, {upper})"
@@ -175,7 +169,7 @@ pub fn sigmoid(x: f64) -> f64 {
 /// It can differ by a few ulp between CPUs with and without AVX2+FMA, because the fallback is
 /// the scalar [`sigmoid`].
 #[inline]
-pub fn sigmoid_slice_in_place(vals: &mut [f64]) {
+pub(crate) fn sigmoid_slice_in_place(vals: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma() {
@@ -403,28 +397,6 @@ pub(crate) unsafe fn scaled_sigmoid_clamped_into_avx2<const CLAMP: bool>(
     }
 }
 
-/// Elementwise arithmetic mean `(x1[i] + x2[i]) / 2.0`.
-///
-/// Computes `a * 0.5 + b * 0.5` to avoid intermediate overflow when `|a + b| > f64::MAX`.
-///
-/// # Panics
-///
-/// Panics if `x1.len() != x2.len()`.
-#[must_use]
-pub fn mean_slice(x1: &[f64], x2: &[f64]) -> Vec<f64> {
-    assert_eq!(
-        x1.len(),
-        x2.len(),
-        "mean_slice requires equal slice lengths ({} != {})",
-        x1.len(),
-        x2.len()
-    );
-    x1.iter()
-        .zip(x2.iter())
-        .map(|(&a, &b)| a * 0.5 + b * 0.5)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,19 +569,6 @@ mod tests {
         let mut zeros = [0.0, -0.0, 0.0, 0.0];
         sigmoid_slice_in_place(&mut zeros);
         assert_eq!(zeros, [0.5, 0.5, 0.5, 0.5]);
-    }
-
-    #[test]
-    fn mean_slice_computes_elementwise_average_without_overflow() {
-        assert_eq!(
-            mean_slice(&[1.0, -4.0, 10.0], &[3.0, 4.0, 0.0]),
-            vec![2.0, 0.0, 5.0]
-        );
-        assert!(mean_slice(&[], &[]).is_empty());
-        assert_eq!(
-            mean_slice(&[1e308, -1e308], &[1e308, -1e308]),
-            vec![1e308, -1e308]
-        );
     }
 
     #[test]

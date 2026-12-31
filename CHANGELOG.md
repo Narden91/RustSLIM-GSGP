@@ -7,7 +7,7 @@ earlier names `slim_gsgp` (crate) and `slim_campaign` (CLI).
 
 | Version | Date | Focus | Highlights |
 | --- | --- | --- | --- |
-| **0.7.0** | Unreleased | FLORA rename, 32-bit search, and a smaller Rust API | The crate `slim_gsgp` becomes `flora-gp` (imported as `flora`), and the CLI `slim_campaign` becomes `flora`. `Precision::F32` adds optional 32-bit search. `gp_run`, `gsgp_run`, and `slim_run` with `RunOptions` replace the `*_with_*` solver functions, and internal helpers are no longer public. |
+| **0.7.0** | 2026-12-31 | FLORA rename, 32-bit search, and a smaller Rust API | The crate `slim_gsgp` becomes `flora-gp` (imported as `flora`), and the CLI `slim_campaign` becomes `flora`. `Precision::F32` adds optional 32-bit search. `gp_run`, `gsgp_run`, and `slim_run` with `RunOptions` replace the `*_with_*` solver functions, and internal helpers are no longer public. |
 | **0.6.0** | 2026-12-28 | Campaign, scaling, and numerical fixes | Filtered and parallel campaign runs keep correct rows, early-stopping thresholds and training objectives use original target units, scalers treat rounding noise as constant, oversized settings return errors, and a results revision in `execution_params_hash` stops the reuse of older runs. |
 | **0.5.0** | 2026-12-27 | Algorithmic search upgrades, cross-entropy objectives, and multi-dataset rank tests | Dimension-invariant `Grow` sampling (`TreeGrowOptions::grow_terminal_prob`), continuous ERCs (`erc_range`), `LogLoss` / `BalancedLogLoss` fitness objectives, leakage-free max-margin Youden thresholding (`ThresholdStrategy::Youden`), pure-Rust `friedman_test` + `split_aggregated_pairwise` + `per_dataset` campaign analysis, additive SLIM bounded least-squares step fitting + block replacement (`SlimStepStrategy`) + `informed_deflate`, GP covariant parsimony (`covariant_parsimony`) and Gaussian constant mutation (`p_const_mutate`), and trimmed integration test suite. |
 | **0.4.0** | 2026-12-26 | Empirical campaign fixes, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, updated sweep configs/templates, and `results*` ignore rules. |
@@ -17,7 +17,7 @@ earlier names `slim_gsgp` (crate) and `slim_campaign` (CLI).
 
 ---
 
-## [0.7.0] - Unreleased
+## [0.7.0] - 2026-12-31
 
 This release renames the project, adds optional 32-bit search, and replaces the `*_with_*` solver functions with one run function per algorithm. It adds no Cargo dependencies and still supports Rust 1.80. JSON configurations from 0.6.0 still work. Runs with the default `f64` precision keep their run IDs, and you can resume 0.6.0 campaigns.
 

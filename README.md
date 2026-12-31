@@ -12,7 +12,7 @@
 
 **FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis** (crate and repository `flora-gp`). Includes the JSON experiment runner (`flora`) for symbolic regression and binary classification with Standard GP, Standard GSGP, and all six SLIM-GSGP variants.
 
-[Installation](#installation) · [Rust API](#fit-a-model-in-rust) · [Command Line](#run-an-experiment) · [Datasets](#datasets) · [Documentation](#documentation) · [Citation](#citation)
+[Installation](#installation) · [Rust API](#fit-a-model-in-rust) · [Command Line](#run-an-experiment) · [Datasets](#datasets) · [Documentation](#documentation) · [Authors](#authors) · [Citation](#citation)
 
 ## Highlights
 
@@ -246,13 +246,19 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 | Third-party dataset attributions and redistribution terms | [docs/redistribution.md](docs/redistribution.md) |
 | Contributing and engine invariants | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
+## Authors
+
+- **Emanuele Nardone** ([ORCID 0009-0005-8718-5435](https://orcid.org/0009-0005-8718-5435), [emanuele.nardone@uef.fi](mailto:emanuele.nardone@uef.fi)): Department of Physics and Mathematics, University of Eastern Finland, Joensuu, Finland
+- **F. Fontanella** ([fontanella@unicas.it](mailto:fontanella@unicas.it)): Dipartimento di Ingegneria Elettrica e dell'Informazione, Università di Cassino e del Lazio Meridionale, Cassino, Italy; EUT+, European University of Technology, Italy
+- **L. Vanneschi** (corresponding author, [vanneschi@novaims.unl.pt](mailto:vanneschi@novaims.unl.pt)): NOVA Information Management School (NOVA IMS), Universidade Nova de Lisboa, Lisboa, Portugal
+
 ## Citation
 
 If you use FLORA (crate `flora-gp`) in academic work, cite the software and accompanying manuscript (update the venue and DOI once published):
 
 ```bibtex
 @software{nardone2026flora,
-  author  = {Nardone, Emanuele},
+  author  = {Nardone, Emanuele and Fontanella, F. and Vanneschi, L.},
   title   = {FLORA: A Fast, Low-Memory Rust Library for Genetic Programming and Search Analysis},
   year    = {2026},
   version = {0.7.0},
@@ -262,4 +268,4 @@ If you use FLORA (crate `flora-gp`) in academic work, cite the software and acco
 
 ## License
 
-Dual-notice [MIT License](LICENSE) (Copyright (c) 2026 Emanuele Nardone; Copyright (c) 2024 DALabNOVA). Benchmark datasets carry separate upstream terms documented in [docs/redistribution.md](docs/redistribution.md).
+[MIT License](LICENSE) (Copyright (c) 2026 Emanuele Nardone). Benchmark datasets carry separate upstream terms documented in [docs/redistribution.md](docs/redistribution.md).

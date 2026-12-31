@@ -1,6 +1,6 @@
 # Code and data rights
 
-Keep the [MIT notice](../LICENSE) with copies of the software. The [upstream license](https://github.com/DALabNOVA/slim/blob/main/LICENSE) names DALabNOVA, 2024. The [upstream data table](https://github.com/DALabNOVA/slim#license) lists separate terms for the benchmark files.
+Keep the [MIT notice](../LICENSE) with copies of the software. It covers the FLORA code, not the benchmark files. The [data table of the DALabNOVA `slim` repository](https://github.com/DALabNOVA/slim#license), called "upstream" below, lists separate terms for those files.
 
 **Keep the full crate and evidence archive local.** The crate embeds all 16 files, even when a run uses only one. The table records source terms. It does not establish permission for every derivative. Before redistribution, verify each transformation and retain the original author credit, source, license and change notice.
 

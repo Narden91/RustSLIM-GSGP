@@ -14,12 +14,13 @@ use crate::selection::{
     get_best_indices, select_distinct_parents, select_distinct_parents_with_size,
     tournament_select_index, tournament_select_index_with_size,
 };
+use crate::tree::f32_eval::MatrixF32;
 use crate::tree::{
     crossover_trees, crossover_trees_bounded_counted, initialize_trees_with_options,
     mutate_tree_subtree_bounded_counted_with_options, mutate_tree_subtree_with_options,
     EvalScratch, ExprKey, ExprNode, TreeGrowOptions, TreeSpec,
 };
-use crate::types::{FunctionOp, Matrix, Result, CLAMP_MAX, CLAMP_MIN};
+use crate::types::{FunctionOp, Matrix, Precision, Result, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::{cached_thread_pool, new_run_id};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -30,7 +31,7 @@ use std::time::Instant;
 
 const NICHE_ENTROPY_BINS: usize = 10;
 const MAX_OPERATOR_RETRIES: usize = 64;
-const FIT_CACHE_MAX_ENTRIES: usize = 8_192;
+const FIT_CACHE_MAX_ENTRIES: usize = 32_768;
 
 /// Read-only per-generation best-individual snapshot passed to [`gp_with_observer`].
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +54,7 @@ pub struct GpGenerationSnapshot<'a> {
 
 struct RunContext<'a> {
     x_train: &'a Matrix,
+    x_train_f32: Option<MatrixF32>,
     y_train: &'a [f64],
     test_pair: Option<(&'a Matrix, &'a [f64])>,
     train_metric: PreparedMetric<'a>,
@@ -97,9 +99,12 @@ impl<'a> RunContext<'a> {
             test_pair.is_some() && (config.verbose || log_path.is_some() || record_test);
         let collect_test_preds = test_pair.is_some() && record_test;
         let pool = cached_thread_pool(config.n_jobs)?;
+        let x_train_f32 =
+            (config.precision == Precision::F32).then(|| MatrixF32::from_f64(x_train));
 
         Ok(Self {
             x_train,
+            x_train_f32,
             y_train,
             test_pair,
             train_metric,
@@ -681,9 +686,10 @@ fn initialize_population<R: Rng>(
             .map(GpIndividual::from_expr)
             .collect(),
     );
-    let counts = population.evaluate_cached(
+    let counts = population.evaluate_cached_with_f32(
         &ctx.train_metric,
         ctx.x_train,
+        ctx.x_train_f32.as_ref(),
         ctx.y_train,
         ctx.pool.as_deref(),
         fit_cache,
@@ -757,9 +763,10 @@ fn evolve_generation<R: Rng>(
         rng,
         parents,
     );
-    let eval_counts = next_pop.evaluate_cached(
+    let eval_counts = next_pop.evaluate_cached_with_f32(
         &ctx.train_metric,
         ctx.x_train,
+        ctx.x_train_f32.as_ref(),
         ctx.y_train,
         ctx.pool.as_deref(),
         fit_cache,
@@ -1178,9 +1185,9 @@ fn push_crossover_children<R: Rng>(
     }
 
     // Fall back to parents (both satisfy depth <= limit) so crossover cannot infinite-loop.
-    offspring.push(GpIndividual::from_expr(p1.expr.clone()));
+    offspring.push(p1.clone_preserving_fitness());
     if need_second {
-        offspring.push(GpIndividual::from_expr(p2.expr.clone()));
+        offspring.push(p2.clone_preserving_fitness());
     }
     (false, retries, 1 + usize::from(need_second))
 }
@@ -1342,7 +1349,7 @@ fn perform_mutation_counted<R: Rng>(
         return (GpIndividual::from_expr(candidate), retries, 0);
     }
 
-    (GpIndividual::from_expr(parent.expr.clone()), retries, 1)
+    (parent.clone_preserving_fitness(), retries, 1)
 }
 
 fn population_node_counts(population: &GpPopulation) -> Vec<usize> {

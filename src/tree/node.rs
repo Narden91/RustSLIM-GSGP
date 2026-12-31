@@ -1,46 +1,78 @@
-use crate::fitness::{PreparedMetric, TiledFitnessAcc};
-use crate::functions::{apply_op_scalar_clamped, is_safe_divisor, sigmoid_slice_in_place};
+use crate::fitness::{PreparedMetric, TiledFitnessAcc, EVAL_TILE};
+use crate::functions::{
+    apply_op_scalar_clamped, has_avx2_fma, is_safe_divisor, sigmoid_slice_in_place,
+};
 use crate::types::{FunctionOp, Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
-const TILE: usize = 256;
+const TILE: usize = EVAL_TILE;
+
+/// 64-byte cache-line aligned L1 tile buffer (`2048 B`, zero split-line loads/stores).
+#[repr(C, align(64))]
+#[derive(Debug, Clone)]
+pub(crate) struct AlignedTile(pub(crate) [f64; TILE]);
+
+impl AlignedTile {
+    const ZERO: Self = Self([0.0; TILE]);
+}
 
 /// Sigmoid of one value through the slice kernel, so a constant tree gives exactly the value a
 /// non-constant tree gives for the same input.
-fn kernel_sigmoid(x: f64) -> f64 {
+#[inline]
+pub(crate) fn kernel_sigmoid(x: f64) -> f64 {
     let mut v = [x];
     sigmoid_slice_in_place(&mut v);
     v[0]
 }
+
+/// Returns `Some(1.0 / b)` when `b` is a safe exact IEEE-754 power of two whose reciprocal is
+/// normal (`±2^k`, e.g., `2.0`, `4.0`, `-1.0` — 60% of default constants).
+///
+/// Multiplication by an exact normal power of two is bit-for-bit identical (0 ULP) to IEEE-754
+/// division across all normals, subnormals, signed zeros, infinities, and `NaN`, replacing
+/// `vdivpd` with `vmulpd`.
+#[inline(always)]
+fn try_pow2_recip(b: f64) -> Option<f64> {
+    if is_safe_divisor(b) && b.is_finite() && (b.to_bits() & ((1u64 << 52) - 1)) == 0 {
+        let r = 1.0 / b;
+        if r.is_normal() {
+            return Some(r);
+        }
+    }
+    None
+}
+
 /// Recursion depth after which tree walkers switch to an explicit heap stack.
 pub(super) const RECURSIVE_DEPTH_LIMIT: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
-enum FastEval {
+pub(crate) enum FastEval {
     Const(f64),
-    Col(usize),
-    ColCol(FunctionOp, usize, usize),
-    ColConst(FunctionOp, usize, f64),
-    ConstCol(FunctionOp, f64, usize),
+    Col(u32),
+    ColCol(FunctionOp, u32, u32),
+    ColConst(FunctionOp, u32, f64),
+    ConstCol(FunctionOp, f64, u32),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum RpnOp {
-    ColCol(FunctionOp, usize, usize),
-    ColConst(FunctionOp, usize, f64),
-    ConstCol(FunctionOp, f64, usize),
-    BinColR(FunctionOp, usize),
-    BinColL(FunctionOp, usize),
+pub(crate) enum RpnOp {
+    ColCol(FunctionOp, u32, u32),
+    ColConst(FunctionOp, u32, f64),
+    ConstCol(FunctionOp, f64, u32),
+    BinColR(FunctionOp, u32),
+    BinColL(FunctionOp, u32),
     BinConstR(FunctionOp, f64),
     BinConstL(FunctionOp, f64),
     Bin(FunctionOp),
 }
 
+const _: () = assert!(std::mem::size_of::<RpnOp>() == 16);
+
 #[derive(Debug, Clone, Copy)]
 enum CompileVal {
     Const(f64),
-    Col(usize),
+    Col(u32),
     Stack { ops_start: usize },
 }
 
@@ -53,8 +85,34 @@ enum CompileStep<'a> {
 #[derive(Debug, Clone, Copy)]
 enum CompiledPlan {
     Const(f64),
-    Col(usize),
+    Col(u32),
     Program { max_stack: usize },
+}
+
+/// Handle to one compiled tree stored inside an [`EvalScratch`]'s shared `ops` buffer,
+/// enabling zero-allocation multi-tree compilation for fused L1-tiled SLIM/GSGP evaluation
+/// and GP X-tile batching.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CompiledSlice {
+    Const(f64),
+    Col(u32),
+    Fast(FastEval),
+    Ops {
+        start: usize,
+        end: usize,
+        max_stack: usize,
+    },
+}
+
+impl CompiledSlice {
+    /// Minimum number of `AlignedTile` stack slots needed to evaluate this compiled slice.
+    #[inline]
+    pub(crate) fn stack_slots(self) -> usize {
+        match self {
+            Self::Const(_) | Self::Col(_) | Self::Fast(_) => 1,
+            Self::Ops { max_stack, .. } => max_stack.max(1),
+        }
+    }
 }
 
 /// Reusable per-worker scratch workspace for iterative, L1-tiled expression evaluation.
@@ -67,7 +125,7 @@ enum CompiledPlan {
 pub struct EvalScratch {
     ops: Vec<RpnOp>,
     compile_vals: Vec<CompileVal>,
-    tile_stack: Vec<[f64; TILE]>,
+    tile_stack: Vec<AlignedTile>,
 }
 
 impl EvalScratch {
@@ -89,11 +147,82 @@ impl EvalScratch {
         }
     }
 
+    /// Estimated heap bytes held by one warm `EvalScratch` for trees of `avg_nodes` nodes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn estimated_bytes(avg_nodes: usize) -> usize {
+        let est_stack_slots = avg_nodes.max(1).div_ceil(2).clamp(2, 16);
+        let tile_stack_bytes = est_stack_slots.saturating_mul(std::mem::size_of::<AlignedTile>());
+        let ops_bytes = avg_nodes.saturating_mul(std::mem::size_of::<RpnOp>());
+        tile_stack_bytes.saturating_add(ops_bytes)
+    }
+
     #[inline]
     fn ensure_tile_stack(&mut self, slots: usize) {
         if self.tile_stack.len() < slots {
-            self.tile_stack.resize(slots, [0.0; TILE]);
+            self.tile_stack.resize(slots, AlignedTile::ZERO);
         }
+    }
+
+    #[inline]
+    pub(crate) fn clear_ops(&mut self) {
+        self.ops.clear();
+    }
+
+    #[inline]
+    pub(crate) fn ensure_tile_stack_pub(&mut self, slots: usize) {
+        self.ensure_tile_stack(slots);
+    }
+
+    /// Appends `root`'s compiled instructions onto `self.ops`, returning a lightweight
+    /// [`CompiledSlice`] handle. When `logistic_const` is `true`, constant outputs are
+    /// pre-transformed through [`kernel_sigmoid`] once before the tile loop.
+    pub(crate) fn compile_append(
+        &mut self,
+        root: &ExprNode,
+        n_cols: usize,
+        logistic_const: bool,
+    ) -> Result<CompiledSlice> {
+        if let Some(fast) = try_fast_eval(root, n_cols)? {
+            return Ok(match fast {
+                FastEval::Const(c) => {
+                    CompiledSlice::Const(if logistic_const { kernel_sigmoid(c) } else { c })
+                }
+                FastEval::Col(c) => CompiledSlice::Col(c),
+                other => CompiledSlice::Fast(other),
+            });
+        }
+        let start = self.ops.len();
+        let root_val =
+            compile_node_bounded(root, n_cols, 0, &mut self.ops, &mut self.compile_vals)?;
+        match root_val {
+            CompileVal::Const(c) => {
+                self.ops.truncate(start);
+                Ok(CompiledSlice::Const(if logistic_const {
+                    kernel_sigmoid(c)
+                } else {
+                    c
+                }))
+            }
+            CompileVal::Col(c) => {
+                self.ops.truncate(start);
+                Ok(CompiledSlice::Col(c))
+            }
+            CompileVal::Stack { .. } => {
+                let end = self.ops.len();
+                let max_stack = compute_max_stack(&self.ops[start..end]);
+                Ok(CompiledSlice::Ops {
+                    start,
+                    end,
+                    max_stack,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ops_and_stack(&mut self) -> (&[RpnOp], &mut [AlignedTile]) {
+        (&self.ops, &mut self.tile_stack)
     }
 }
 
@@ -471,10 +600,18 @@ impl ExprNode {
                 }
                 FastEval::Col(col) => {
                     out.clear();
-                    out.extend_from_slice(x.col(col));
+                    out.extend_from_slice(x.col(col as usize));
                 }
                 FastEval::ColCol(..) | FastEval::ColConst(..) | FastEval::ConstCol(..) => {
                     out.clear();
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2_fma() {
+                        // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                        unsafe {
+                            eval_fast_extend_range_avx2(fast, x, 0, n, out);
+                        }
+                        return Ok(());
+                    }
                     eval_fast_extend_range(fast, x, 0, n, out);
                 }
             }
@@ -488,17 +625,25 @@ impl ExprNode {
             }
             CompiledPlan::Col(col) => {
                 out.clear();
-                out.extend_from_slice(x.col(col));
+                out.extend_from_slice(x.col(col as usize));
             }
             CompiledPlan::Program { max_stack } => {
                 scratch.ensure_tile_stack(max_stack);
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma() {
+                    // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                    unsafe {
+                        eval_program_into_avx2(&scratch.ops, x, n, &mut scratch.tile_stack, out);
+                    }
+                    return Ok(());
+                }
                 out.clear();
                 out.reserve(n);
                 let mut start = 0;
                 while start < n {
                     let len = (n - start).min(TILE);
                     eval_tile(&scratch.ops, x, start, len, &mut scratch.tile_stack);
-                    out.extend_from_slice(&scratch.tile_stack[0][..len]);
+                    out.extend_from_slice(&scratch.tile_stack[0].0[..len]);
                     start += len;
                 }
             }
@@ -512,6 +657,96 @@ impl ExprNode {
         let mut out = Vec::new();
         self.eval_into(x, scratch, &mut out)?;
         Ok(out)
+    }
+
+    /// Evaluates the tree into `out` AND accumulates `metric` against `y_true` in a single
+    /// L1-tiled pass (used by SLIM/GSGP Gen-0 initialization to avoid a second DRAM read).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_into_and_score(
+        &self,
+        x: &Matrix,
+        y_true: &[f64],
+        metric: &PreparedMetric<'_>,
+        clamp_score: bool,
+        scratch: &mut EvalScratch,
+        out: &mut Vec<f64>,
+        clamp_buf: &mut Vec<f64>,
+    ) -> Result<f64> {
+        let n = x.n_rows();
+        if y_true.len() != n {
+            return Err(SlimError::ShapeMismatch {
+                expected: format!("y length {n} matching x rows"),
+                actual: format!("y length {}", y_true.len()),
+            });
+        }
+        if !metric.supports_tiled_eval() {
+            self.eval_into(x, scratch, out)?;
+            return if clamp_score {
+                clamp_buf.clear();
+                clamp_buf.extend(out.iter().map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX)));
+                Ok(metric.evaluate(y_true, clamp_buf))
+            } else {
+                Ok(metric.evaluate(y_true, out))
+            };
+        }
+
+        scratch.clear_ops();
+        let compiled = scratch.compile_append(self, x.n_cols(), false)?;
+        let slots = compiled.stack_slots();
+        scratch.ensure_tile_stack(slots);
+        out.clear();
+        out.reserve(n);
+
+        let mut acc = TiledFitnessAcc::new(metric);
+        #[cfg(target_arch = "x86_64")]
+        let used_avx2 = if has_avx2_fma() {
+            let (ops, stack) = (&scratch.ops, &mut scratch.tile_stack);
+            // SAFETY: Runtime feature check confirmed AVX2+FMA.
+            unsafe {
+                if clamp_score {
+                    eval_slice_into_and_score_avx2::<true>(
+                        compiled, ops, x, y_true, &mut acc, stack, out,
+                    );
+                } else {
+                    eval_slice_into_and_score_avx2::<false>(
+                        compiled, ops, x, y_true, &mut acc, stack, out,
+                    );
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used_avx2 = false;
+
+        if !used_avx2 {
+            let (ops, stack) = (&scratch.ops, &mut scratch.tile_stack);
+            let mut start = 0;
+            while start < n {
+                let len = (n - start).min(TILE);
+                let end = start + len;
+                let tile = eval_compiled_slice_readonly(compiled, ops, x, start, len, stack);
+                out.extend_from_slice(tile);
+                if clamp_score {
+                    acc.push_clamped_tile(&y_true[start..end], tile);
+                } else {
+                    acc.push_tile(&y_true[start..end], tile);
+                }
+                start = end;
+            }
+        }
+
+        if let Some(score) = acc.finish(n) {
+            return Ok(score);
+        }
+        if clamp_score {
+            clamp_buf.clear();
+            clamp_buf.extend(out.iter().map(|&v| v.clamp(CLAMP_MIN, CLAMP_MAX)));
+            Ok(metric.evaluate(y_true, clamp_buf))
+        } else {
+            Ok(metric.evaluate(y_true, out))
+        }
     }
 
     /// Evaluates the tree using `scratch`, applies the logistic sigmoid elementwise per L1
@@ -531,10 +766,18 @@ impl ExprNode {
                 }
                 FastEval::Col(col) => {
                     out.clear();
-                    out.extend_from_slice(x.col(col));
+                    out.extend_from_slice(x.col(col as usize));
                     sigmoid_slice_in_place(out);
                 }
                 FastEval::ColCol(..) | FastEval::ColConst(..) | FastEval::ConstCol(..) => {
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2_fma() {
+                        // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                        unsafe {
+                            eval_fast_logistic_into_avx2(fast, x, n, out);
+                        }
+                        return Ok(());
+                    }
                     out.clear();
                     out.reserve(n);
                     let mut start = 0;
@@ -558,18 +801,32 @@ impl ExprNode {
             }
             CompiledPlan::Col(col) => {
                 out.clear();
-                out.extend_from_slice(x.col(col));
+                out.extend_from_slice(x.col(col as usize));
                 sigmoid_slice_in_place(out);
             }
             CompiledPlan::Program { max_stack } => {
                 scratch.ensure_tile_stack(max_stack);
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma() {
+                    // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                    unsafe {
+                        eval_program_logistic_into_avx2(
+                            &scratch.ops,
+                            x,
+                            n,
+                            &mut scratch.tile_stack,
+                            out,
+                        );
+                    }
+                    return Ok(());
+                }
                 out.clear();
                 out.reserve(n);
                 let mut start = 0;
                 while start < n {
                     let len = (n - start).min(TILE);
                     eval_tile(&scratch.ops, x, start, len, &mut scratch.tile_stack);
-                    let tile = &mut scratch.tile_stack[0][..len];
+                    let tile = &mut scratch.tile_stack[0].0[..len];
                     sigmoid_slice_in_place(tile);
                     out.extend_from_slice(tile);
                     start += len;
@@ -621,18 +878,40 @@ impl ExprNode {
 
         if let Some(fast) = try_fast_eval(self, x.n_cols())? {
             return match fast {
-                FastEval::Col(col) => Ok(metric.evaluate(y_true, x.col(col))),
+                FastEval::Col(col) => Ok(metric.evaluate(y_true, x.col(col as usize))),
                 FastEval::Const(c) => Ok(eval_const_prepared_fitness(
                     c, y_true, metric, scratch, pred_buf,
                 )),
                 FastEval::ColCol(..) | FastEval::ColConst(..) | FastEval::ConstCol(..) => {
                     scratch.ensure_tile_stack(1);
                     let mut acc = TiledFitnessAcc::new(metric);
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2_fma() {
+                        // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                        unsafe {
+                            eval_fast_prepared_fitness_avx2(
+                                fast,
+                                x,
+                                y_true,
+                                &mut acc,
+                                &mut scratch.tile_stack[0].0,
+                            );
+                        }
+                        if let Some(score) = acc.finish(n) {
+                            return Ok(score);
+                        }
+                        pred_buf.clear();
+                        // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                        unsafe {
+                            eval_fast_extend_range_avx2(fast, x, 0, n, pred_buf);
+                        }
+                        return Ok(metric.evaluate(y_true, pred_buf));
+                    }
                     let mut start = 0;
                     while start < n {
                         let len = (n - start).min(TILE);
                         let end = start + len;
-                        let dst = &mut scratch.tile_stack[0][..len];
+                        let dst = &mut scratch.tile_stack[0].0[..len];
                         eval_fast_into_tile(fast, x, start, end, dst);
                         acc.push_tile(&y_true[start..end], dst);
                         start = end;
@@ -648,18 +927,46 @@ impl ExprNode {
         }
 
         match compile_program(self, x.n_cols(), scratch)? {
-            CompiledPlan::Col(col) => Ok(metric.evaluate(y_true, x.col(col))),
+            CompiledPlan::Col(col) => Ok(metric.evaluate(y_true, x.col(col as usize))),
             CompiledPlan::Const(c) => Ok(eval_const_prepared_fitness(
                 c, y_true, metric, scratch, pred_buf,
             )),
             CompiledPlan::Program { max_stack } => {
                 scratch.ensure_tile_stack(max_stack);
                 let mut acc = TiledFitnessAcc::new(metric);
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma() {
+                    // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                    unsafe {
+                        eval_program_prepared_fitness_avx2(
+                            &scratch.ops,
+                            x,
+                            y_true,
+                            &mut acc,
+                            &mut scratch.tile_stack,
+                        );
+                    }
+                    if let Some(score) = acc.finish(n) {
+                        return Ok(score);
+                    }
+                    // Overflow fallback: materialize already-compiled program for scaled evaluation.
+                    // SAFETY: Runtime feature check confirmed AVX2+FMA.
+                    unsafe {
+                        eval_program_into_avx2(
+                            &scratch.ops,
+                            x,
+                            n,
+                            &mut scratch.tile_stack,
+                            pred_buf,
+                        );
+                    }
+                    return Ok(metric.evaluate(y_true, pred_buf));
+                }
                 let mut start = 0;
                 while start < n {
                     let len = (n - start).min(TILE);
                     eval_tile(&scratch.ops, x, start, len, &mut scratch.tile_stack);
-                    acc.push_tile(&y_true[start..start + len], &scratch.tile_stack[0][..len]);
+                    acc.push_tile(&y_true[start..start + len], &scratch.tile_stack[0].0[..len]);
                     start += len;
                 }
                 if let Some(score) = acc.finish(n) {
@@ -672,7 +979,7 @@ impl ExprNode {
                 while start < n {
                     let len = (n - start).min(TILE);
                     eval_tile(&scratch.ops, x, start, len, &mut scratch.tile_stack);
-                    pred_buf.extend_from_slice(&scratch.tile_stack[0][..len]);
+                    pred_buf.extend_from_slice(&scratch.tile_stack[0].0[..len]);
                     start += len;
                 }
                 Ok(metric.evaluate(y_true, pred_buf))
@@ -857,13 +1164,14 @@ fn push_compound_children(node: &mut ExprNode, stack: &mut Vec<ExprNode>) {
 }
 
 #[inline]
-fn validate_terminal(idx: usize, n_cols: usize) -> Result<()> {
+fn validate_terminal(idx: usize, n_cols: usize) -> Result<u32> {
     if idx >= n_cols {
         return Err(SlimError::InvalidInput(format!(
             "terminal index x{idx} out of bounds for matrix with {n_cols} columns"
         )));
     }
-    Ok(())
+    u32::try_from(idx)
+        .map_err(|_| SlimError::InvalidInput(format!("terminal index x{idx} exceeds u32::MAX")))
 }
 
 #[inline]
@@ -871,29 +1179,33 @@ fn try_fast_eval(node: &ExprNode, n_cols: usize) -> Result<Option<FastEval>> {
     match node {
         ExprNode::Constant(c) => Ok(Some(FastEval::Const(*c))),
         ExprNode::Terminal(idx) => {
-            validate_terminal(*idx, n_cols)?;
-            Ok(Some(FastEval::Col(*idx)))
+            let c = validate_terminal(*idx, n_cols)?;
+            Ok(Some(FastEval::Col(c)))
         }
         ExprNode::Binary { op, left, right } => match (left.as_ref(), right.as_ref()) {
             (ExprNode::Constant(a), ExprNode::Constant(b)) => {
                 Ok(Some(FastEval::Const(apply_op_scalar_clamped(*op, *a, *b))))
             }
-            (ExprNode::Terminal(c), ExprNode::Constant(b)) => {
-                validate_terminal(*c, n_cols)?;
-                if *op == FunctionOp::Divide && !is_safe_divisor(*b) {
-                    Ok(Some(FastEval::Const(1.0)))
-                } else {
-                    Ok(Some(FastEval::ColConst(*op, *c, *b)))
+            (ExprNode::Terminal(idx), ExprNode::Constant(b)) => {
+                let c = validate_terminal(*idx, n_cols)?;
+                if *op == FunctionOp::Divide {
+                    if !is_safe_divisor(*b) {
+                        return Ok(Some(FastEval::Const(1.0)));
+                    }
+                    if let Some(recip) = try_pow2_recip(*b) {
+                        return Ok(Some(FastEval::ColConst(FunctionOp::Multiply, c, recip)));
+                    }
                 }
+                Ok(Some(FastEval::ColConst(*op, c, *b)))
             }
-            (ExprNode::Constant(a), ExprNode::Terminal(c)) => {
-                validate_terminal(*c, n_cols)?;
-                Ok(Some(FastEval::ConstCol(*op, *a, *c)))
+            (ExprNode::Constant(a), ExprNode::Terminal(idx)) => {
+                let c = validate_terminal(*idx, n_cols)?;
+                Ok(Some(FastEval::ConstCol(*op, *a, c)))
             }
-            (ExprNode::Terminal(c1), ExprNode::Terminal(c2)) => {
-                validate_terminal(*c1, n_cols)?;
-                validate_terminal(*c2, n_cols)?;
-                Ok(Some(FastEval::ColCol(*op, *c1, *c2)))
+            (ExprNode::Terminal(i1), ExprNode::Terminal(i2)) => {
+                let c1 = validate_terminal(*i1, n_cols)?;
+                let c2 = validate_terminal(*i2, n_cols)?;
+                Ok(Some(FastEval::ColCol(*op, c1, c2)))
             }
             _ => Ok(None),
         },
@@ -910,20 +1222,20 @@ fn eval_fast_extend_range(
 ) {
     match fast {
         FastEval::ColCol(op, c1, c2) => {
-            let a = &x.col(c1)[start..end];
-            let b = &x.col(c2)[start..end];
+            let a = &x.col(c1 as usize)[start..end];
+            let b = &x.col(c2 as usize)[start..end];
             extend_slice_slice(op, a, b, out);
         }
         FastEval::ColConst(op, c, val) => {
-            let a = &x.col(c)[start..end];
+            let a = &x.col(c as usize)[start..end];
             extend_slice_scalar(op, a, val, out);
         }
         FastEval::ConstCol(op, val, c) => {
-            let b = &x.col(c)[start..end];
+            let b = &x.col(c as usize)[start..end];
             extend_scalar_slice(op, val, b, out);
         }
         FastEval::Const(c) => out.resize(out.len() + (end - start), c),
-        FastEval::Col(col) => out.extend_from_slice(&x.col(col)[start..end]),
+        FastEval::Col(col) => out.extend_from_slice(&x.col(col as usize)[start..end]),
     }
 }
 
@@ -931,16 +1243,21 @@ fn eval_fast_extend_range(
 fn eval_fast_into_tile(fast: FastEval, x: &Matrix, start: usize, end: usize, dst: &mut [f64]) {
     match fast {
         FastEval::ColCol(op, c1, c2) => {
-            apply_slice_slice_into(op, &x.col(c1)[start..end], &x.col(c2)[start..end], dst);
+            apply_slice_slice_into(
+                op,
+                &x.col(c1 as usize)[start..end],
+                &x.col(c2 as usize)[start..end],
+                dst,
+            );
         }
         FastEval::ColConst(op, c, val) => {
-            apply_slice_scalar_into(op, &x.col(c)[start..end], val, dst);
+            apply_slice_scalar_into(op, &x.col(c as usize)[start..end], val, dst);
         }
         FastEval::ConstCol(op, val, c) => {
-            apply_scalar_slice_into(op, val, &x.col(c)[start..end], dst);
+            apply_scalar_slice_into(op, val, &x.col(c as usize)[start..end], dst);
         }
         FastEval::Const(c) => dst.fill(c),
-        FastEval::Col(col) => dst.copy_from_slice(&x.col(col)[start..end]),
+        FastEval::Col(col) => dst.copy_from_slice(&x.col(col as usize)[start..end]),
     }
 }
 
@@ -954,10 +1271,23 @@ fn eval_const_prepared_fitness(
     let n = y_true.len();
     scratch.ensure_tile_stack(1);
     let fill_len = n.min(TILE);
-    scratch.tile_stack[0][..fill_len].fill(c);
-    let const_tile = &scratch.tile_stack[0][..fill_len];
+    scratch.tile_stack[0].0[..fill_len].fill(c);
+    let const_tile = &scratch.tile_stack[0].0[..fill_len];
 
     let mut acc = TiledFitnessAcc::new(metric);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime feature check confirmed AVX2+FMA.
+        unsafe {
+            eval_const_tile_acc_avx2(y_true, const_tile, &mut acc);
+        }
+        if let Some(score) = acc.finish(n) {
+            return score;
+        }
+        pred_buf.clear();
+        pred_buf.resize(n, c);
+        return metric.evaluate(y_true, pred_buf);
+    }
     let mut start = 0;
     while start < n {
         let len = (n - start).min(TILE);
@@ -972,6 +1302,18 @@ fn eval_const_prepared_fitness(
     metric.evaluate(y_true, pred_buf)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_const_tile_acc_avx2(y_true: &[f64], const_tile: &[f64], acc: &mut TiledFitnessAcc) {
+    let n = y_true.len();
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        acc.push_tile_avx2::<false>(&y_true[start..start + len], &const_tile[..len]);
+        start += len;
+    }
+}
+
 fn compile_program(
     root: &ExprNode,
     n_cols: usize,
@@ -980,8 +1322,8 @@ fn compile_program(
     match root {
         ExprNode::Constant(c) => return Ok(CompiledPlan::Const(*c)),
         ExprNode::Terminal(idx) => {
-            validate_terminal(*idx, n_cols)?;
-            return Ok(CompiledPlan::Col(*idx));
+            let c = validate_terminal(*idx, n_cols)?;
+            return Ok(CompiledPlan::Col(c));
         }
         ExprNode::Binary { .. } => {}
     }
@@ -1009,8 +1351,8 @@ fn compile_node_bounded(
     match node {
         ExprNode::Constant(c) => Ok(CompileVal::Const(*c)),
         ExprNode::Terminal(idx) => {
-            validate_terminal(*idx, n_cols)?;
-            Ok(CompileVal::Col(*idx))
+            let c = validate_terminal(*idx, n_cols)?;
+            Ok(CompileVal::Col(c))
         }
         ExprNode::Binary { op, left, right } => {
             if depth >= RECURSIVE_DEPTH_LIMIT {
@@ -1040,8 +1382,8 @@ fn compile_node_iterative(
             CompileStep::Visit(node) => match node {
                 ExprNode::Constant(c) => compile_vals.push(CompileVal::Const(*c)),
                 ExprNode::Terminal(idx) => {
-                    validate_terminal(*idx, n_cols)?;
-                    compile_vals.push(CompileVal::Col(*idx));
+                    let c = validate_terminal(*idx, n_cols)?;
+                    compile_vals.push(CompileVal::Col(c));
                 }
                 ExprNode::Binary { op, left, right } => {
                     steps.push(CompileStep::Combine(*op));
@@ -1072,8 +1414,15 @@ fn combine_compiled(
             CompileVal::Const(apply_op_scalar_clamped(op, a, b))
         }
         (CompileVal::Col(c), CompileVal::Const(b)) => {
-            if op == FunctionOp::Divide && !is_safe_divisor(b) {
-                return CompileVal::Const(1.0);
+            if op == FunctionOp::Divide {
+                if !is_safe_divisor(b) {
+                    return CompileVal::Const(1.0);
+                }
+                if let Some(recip) = try_pow2_recip(b) {
+                    let ops_start = ops.len();
+                    ops.push(RpnOp::ColConst(FunctionOp::Multiply, c, recip));
+                    return CompileVal::Stack { ops_start };
+                }
             }
             let ops_start = ops.len();
             ops.push(RpnOp::ColConst(op, c, b));
@@ -1090,14 +1439,30 @@ fn combine_compiled(
             CompileVal::Stack { ops_start }
         }
         (CompileVal::Stack { ops_start }, CompileVal::Const(b)) => {
-            if op == FunctionOp::Divide && !is_safe_divisor(b) {
-                ops.truncate(ops_start);
-                return CompileVal::Const(1.0);
+            if op == FunctionOp::Divide {
+                if !is_safe_divisor(b) {
+                    ops.truncate(ops_start);
+                    return CompileVal::Const(1.0);
+                }
+                if b == 1.0 {
+                    // Stack value is already clamped to [-1e12, 1e12]; `x / 1.0` preserves NaN and -0.0.
+                    return CompileVal::Stack { ops_start };
+                }
+                if let Some(recip) = try_pow2_recip(b) {
+                    ops.push(RpnOp::BinConstR(FunctionOp::Multiply, recip));
+                    return CompileVal::Stack { ops_start };
+                }
+            } else if op == FunctionOp::Multiply && b == 1.0 {
+                // Stack value is already clamped; `x * 1.0` preserves NaN and -0.0 bit-identically.
+                return CompileVal::Stack { ops_start };
             }
             ops.push(RpnOp::BinConstR(op, b));
             CompileVal::Stack { ops_start }
         }
         (CompileVal::Const(a), CompileVal::Stack { ops_start }) => {
+            if op == FunctionOp::Multiply && a == 1.0 {
+                return CompileVal::Stack { ops_start };
+            }
             ops.push(RpnOp::BinConstL(op, a));
             CompileVal::Stack { ops_start }
         }
@@ -1141,7 +1506,7 @@ fn compute_max_stack(ops: &[RpnOp]) -> usize {
     max_stack
 }
 
-fn eval_tile(ops: &[RpnOp], x: &Matrix, start: usize, len: usize, tile_stack: &mut [[f64; TILE]]) {
+fn eval_tile(ops: &[RpnOp], x: &Matrix, start: usize, len: usize, tile_stack: &mut [AlignedTile]) {
     debug_assert!(len <= TILE);
     let end = start + len;
     let mut sp = 0usize;
@@ -1149,52 +1514,777 @@ fn eval_tile(ops: &[RpnOp], x: &Matrix, start: usize, len: usize, tile_stack: &m
     for &inst in ops {
         match inst {
             RpnOp::ColCol(op, c1, c2) => {
-                let a = &x.col(c1)[start..end];
-                let b = &x.col(c2)[start..end];
-                let dst = &mut tile_stack[sp][..len];
+                let a = &x.col(c1 as usize)[start..end];
+                let b = &x.col(c2 as usize)[start..end];
+                let dst = &mut tile_stack[sp].0[..len];
                 apply_slice_slice_into(op, a, b, dst);
                 sp += 1;
             }
             RpnOp::ColConst(op, c, val) => {
-                let a = &x.col(c)[start..end];
-                let dst = &mut tile_stack[sp][..len];
+                let a = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp].0[..len];
                 apply_slice_scalar_into(op, a, val, dst);
                 sp += 1;
             }
             RpnOp::ConstCol(op, val, c) => {
-                let b = &x.col(c)[start..end];
-                let dst = &mut tile_stack[sp][..len];
+                let b = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp].0[..len];
                 apply_scalar_slice_into(op, val, b, dst);
                 sp += 1;
             }
             RpnOp::BinColR(op, c) => {
-                let b = &x.col(c)[start..end];
-                let dst = &mut tile_stack[sp - 1][..len];
+                let b = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp - 1].0[..len];
                 apply_lhs_mut_rhs_slice(op, dst, b);
             }
             RpnOp::BinColL(op, c) => {
-                let a = &x.col(c)[start..end];
-                let dst = &mut tile_stack[sp - 1][..len];
+                let a = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp - 1].0[..len];
                 apply_lhs_slice_rhs_mut(op, a, dst);
             }
             RpnOp::BinConstR(op, val) => {
-                let dst = &mut tile_stack[sp - 1][..len];
+                let dst = &mut tile_stack[sp - 1].0[..len];
                 apply_vec_scalar_mut(op, dst, val);
             }
             RpnOp::BinConstL(op, val) => {
-                let dst = &mut tile_stack[sp - 1][..len];
+                let dst = &mut tile_stack[sp - 1].0[..len];
                 apply_scalar_vec_mut(op, val, dst);
             }
             RpnOp::Bin(op) => {
                 sp -= 1;
                 let (below, top_and_rest) = tile_stack.split_at_mut(sp);
-                let lhs = &mut below[sp - 1][..len];
-                let rhs = &top_and_rest[0][..len];
+                let lhs = &mut below[sp - 1].0[..len];
+                let rhs = &top_and_rest[0].0[..len];
                 apply_lhs_mut_rhs_slice(op, lhs, rhs);
             }
         }
     }
     debug_assert_eq!(sp, 1);
+}
+
+/// Evaluates `slice` into `tile_stack[0].0[..len]` (scalar path), ready for in-place transforms.
+#[inline]
+pub(crate) fn eval_compiled_slice_into_tile<'a>(
+    slice: CompiledSlice,
+    ops: &[RpnOp],
+    x: &Matrix,
+    start: usize,
+    len: usize,
+    tile_stack: &'a mut [AlignedTile],
+) -> &'a mut [f64] {
+    let end = start + len;
+    match slice {
+        CompiledSlice::Const(c) => tile_stack[0].0[..len].fill(c),
+        CompiledSlice::Col(c) => {
+            tile_stack[0].0[..len].copy_from_slice(&x.col(c as usize)[start..end])
+        }
+        CompiledSlice::Fast(fast) => {
+            eval_fast_into_tile(fast, x, start, end, &mut tile_stack[0].0[..len])
+        }
+        CompiledSlice::Ops {
+            start: os, end: oe, ..
+        } => {
+            eval_tile(&ops[os..oe], x, start, len, tile_stack);
+        }
+    }
+    &mut tile_stack[0].0[..len]
+}
+
+/// Evaluates `slice` and returns a read-only slice (zero-copy when `CompiledSlice::Col`).
+#[inline]
+pub(crate) fn eval_compiled_slice_readonly<'a>(
+    slice: CompiledSlice,
+    ops: &[RpnOp],
+    x: &'a Matrix,
+    start: usize,
+    len: usize,
+    tile_stack: &'a mut [AlignedTile],
+) -> &'a [f64] {
+    if let CompiledSlice::Col(c) = slice {
+        return &x.col(c as usize)[start..start + len];
+    }
+    eval_compiled_slice_into_tile(slice, ops, x, start, len, tile_stack)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn div_slice_2x_avx2(a: *const f64, b: *const f64, dst: *mut f64, len: usize) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_andnot_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd,
+        _mm256_set1_pd, _mm256_storeu_pd, _CMP_GT_OQ,
+    };
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+    let thresh = _mm256_set1_pd(crate::functions::PROTECTED_DIV_THRESHOLD);
+    let one = _mm256_set1_pd(1.0);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let a0 = _mm256_loadu_pd(a.add(i));
+        let b0 = _mm256_loadu_pd(b.add(i));
+        let a1 = _mm256_loadu_pd(a.add(i + 4));
+        let b1 = _mm256_loadu_pd(b.add(i + 4));
+        let ok0 = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_andnot_pd(sign_mask, b0), thresh);
+        let ok1 = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_andnot_pd(sign_mask, b1), thresh);
+        let q0 = _mm256_div_pd(
+            _mm256_blendv_pd(one, a0, ok0),
+            _mm256_blendv_pd(one, b0, ok0),
+        );
+        let q1 = _mm256_div_pd(
+            _mm256_blendv_pd(one, a1, ok1),
+            _mm256_blendv_pd(one, b1, ok1),
+        );
+        _mm256_storeu_pd(dst.add(i), clamp_vec_avx2(q0, lo, hi));
+        _mm256_storeu_pd(dst.add(i + 4), clamp_vec_avx2(q1, lo, hi));
+        i += 8;
+    }
+    while i + 4 <= len {
+        let a0 = _mm256_loadu_pd(a.add(i));
+        let b0 = _mm256_loadu_pd(b.add(i));
+        let ok0 = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_andnot_pd(sign_mask, b0), thresh);
+        let q0 = _mm256_div_pd(
+            _mm256_blendv_pd(one, a0, ok0),
+            _mm256_blendv_pd(one, b0, ok0),
+        );
+        _mm256_storeu_pd(dst.add(i), clamp_vec_avx2(q0, lo, hi));
+        i += 4;
+    }
+    while i < len {
+        *dst.add(i) = clamp_div(*a.add(i), *b.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn div_scalar_slice_2x_avx2(a_val: f64, b: *const f64, dst: *mut f64, len: usize) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_andnot_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd,
+        _mm256_set1_pd, _mm256_storeu_pd, _CMP_GT_OQ,
+    };
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+    let thresh = _mm256_set1_pd(crate::functions::PROTECTED_DIV_THRESHOLD);
+    let one = _mm256_set1_pd(1.0);
+    let va = _mm256_set1_pd(a_val);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let b0 = _mm256_loadu_pd(b.add(i));
+        let b1 = _mm256_loadu_pd(b.add(i + 4));
+        let ok0 = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_andnot_pd(sign_mask, b0), thresh);
+        let ok1 = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_andnot_pd(sign_mask, b1), thresh);
+        let q0 = _mm256_div_pd(
+            _mm256_blendv_pd(one, va, ok0),
+            _mm256_blendv_pd(one, b0, ok0),
+        );
+        let q1 = _mm256_div_pd(
+            _mm256_blendv_pd(one, va, ok1),
+            _mm256_blendv_pd(one, b1, ok1),
+        );
+        _mm256_storeu_pd(dst.add(i), clamp_vec_avx2(q0, lo, hi));
+        _mm256_storeu_pd(dst.add(i + 4), clamp_vec_avx2(q1, lo, hi));
+        i += 8;
+    }
+    while i + 4 <= len {
+        let b0 = _mm256_loadu_pd(b.add(i));
+        let ok0 = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_andnot_pd(sign_mask, b0), thresh);
+        let q0 = _mm256_div_pd(
+            _mm256_blendv_pd(one, va, ok0),
+            _mm256_blendv_pd(one, b0, ok0),
+        );
+        _mm256_storeu_pd(dst.add(i), clamp_vec_avx2(q0, lo, hi));
+        i += 4;
+    }
+    while i < len {
+        *dst.add(i) = clamp_div(a_val, *b.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn div_slice_valid_scalar_2x_avx2(a: *const f64, b_val: f64, dst: *mut f64, len: usize) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{_mm256_div_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    debug_assert!(is_safe_divisor(b_val));
+    let vb = _mm256_set1_pd(b_val);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let q0 = _mm256_div_pd(_mm256_loadu_pd(a.add(i)), vb);
+        let q1 = _mm256_div_pd(_mm256_loadu_pd(a.add(i + 4)), vb);
+        _mm256_storeu_pd(dst.add(i), clamp_vec_avx2(q0, lo, hi));
+        _mm256_storeu_pd(dst.add(i + 4), clamp_vec_avx2(q1, lo, hi));
+        i += 8;
+    }
+    while i + 4 <= len {
+        let q0 = _mm256_div_pd(_mm256_loadu_pd(a.add(i)), vb);
+        _mm256_storeu_pd(dst.add(i), clamp_vec_avx2(q0, lo, hi));
+        i += 4;
+    }
+    while i < len {
+        *dst.add(i) = clamp_div_valid_rhs(*a.add(i), b_val);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_fast_into_tile_avx2(
+    fast: FastEval,
+    x: &Matrix,
+    start: usize,
+    end: usize,
+    dst: &mut [f64],
+) {
+    let len = end - start;
+    match fast {
+        FastEval::ColCol(FunctionOp::Divide, c1, c2) => {
+            div_slice_2x_avx2(
+                x.col(c1 as usize)[start..end].as_ptr(),
+                x.col(c2 as usize)[start..end].as_ptr(),
+                dst.as_mut_ptr(),
+                len,
+            );
+        }
+        FastEval::ColConst(FunctionOp::Divide, c, val) => {
+            div_slice_valid_scalar_2x_avx2(
+                x.col(c as usize)[start..end].as_ptr(),
+                val,
+                dst.as_mut_ptr(),
+                len,
+            );
+        }
+        FastEval::ConstCol(FunctionOp::Divide, val, c) => {
+            div_scalar_slice_2x_avx2(
+                val,
+                x.col(c as usize)[start..end].as_ptr(),
+                dst.as_mut_ptr(),
+                len,
+            );
+        }
+        FastEval::ColCol(op, c1, c2) => {
+            apply_slice_slice_into_inline(
+                op,
+                &x.col(c1 as usize)[start..end],
+                &x.col(c2 as usize)[start..end],
+                dst,
+            );
+        }
+        FastEval::ColConst(op, c, val) => {
+            apply_slice_scalar_into_inline(op, &x.col(c as usize)[start..end], val, dst);
+        }
+        FastEval::ConstCol(op, val, c) => {
+            apply_scalar_slice_into_inline(op, val, &x.col(c as usize)[start..end], dst);
+        }
+        FastEval::Const(c) => dst.fill(c),
+        FastEval::Col(col) => dst.copy_from_slice(&x.col(col as usize)[start..end]),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_fast_extend_range_avx2(
+    fast: FastEval,
+    x: &Matrix,
+    start: usize,
+    end: usize,
+    out: &mut Vec<f64>,
+) {
+    let len = end - start;
+    out.reserve(len);
+    let base = out.len();
+    let dst_ptr = out.as_mut_ptr().add(base);
+    match fast {
+        FastEval::ColCol(FunctionOp::Divide, c1, c2) => {
+            div_slice_2x_avx2(
+                x.col(c1 as usize)[start..end].as_ptr(),
+                x.col(c2 as usize)[start..end].as_ptr(),
+                dst_ptr,
+                len,
+            );
+        }
+        FastEval::ColConst(FunctionOp::Divide, c, val) => {
+            div_slice_valid_scalar_2x_avx2(
+                x.col(c as usize)[start..end].as_ptr(),
+                val,
+                dst_ptr,
+                len,
+            );
+        }
+        FastEval::ConstCol(FunctionOp::Divide, val, c) => {
+            div_scalar_slice_2x_avx2(val, x.col(c as usize)[start..end].as_ptr(), dst_ptr, len);
+        }
+        FastEval::ColCol(op, c1, c2) => {
+            let a = &x.col(c1 as usize)[start..end];
+            let b = &x.col(c2 as usize)[start..end];
+            write_slice_slice_inline(op, a, b, dst_ptr, len);
+        }
+        FastEval::ColConst(op, c, val) => {
+            let a = &x.col(c as usize)[start..end];
+            write_slice_scalar_inline(op, a, val, dst_ptr, len);
+        }
+        FastEval::ConstCol(op, val, c) => {
+            let b = &x.col(c as usize)[start..end];
+            write_scalar_slice_inline(op, val, b, dst_ptr, len);
+        }
+        FastEval::Const(c) => {
+            for i in 0..len {
+                dst_ptr.add(i).write(c);
+            }
+        }
+        FastEval::Col(col) => {
+            std::ptr::copy_nonoverlapping(x.col(col as usize)[start..end].as_ptr(), dst_ptr, len);
+        }
+    }
+    out.set_len(base + len);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_fast_logistic_into_avx2(fast: FastEval, x: &Matrix, n: usize, out: &mut Vec<f64>) {
+    use crate::functions::sigmoid_slice_avx2_fma;
+    out.clear();
+    out.reserve(n);
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        let end = start + len;
+        let base = out.len();
+        eval_fast_extend_range_avx2(fast, x, start, end, out);
+        sigmoid_slice_avx2_fma(&mut out[base..base + len]);
+        start = end;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_fast_prepared_fitness_avx2(
+    fast: FastEval,
+    x: &Matrix,
+    y_true: &[f64],
+    acc: &mut TiledFitnessAcc,
+    tile: &mut [f64; TILE],
+) {
+    let n = x.n_rows();
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        let end = start + len;
+        let dst = &mut tile[..len];
+        eval_fast_into_tile_avx2(fast, x, start, end, dst);
+        acc.push_tile_avx2::<false>(&y_true[start..end], dst);
+        start = end;
+    }
+}
+
+/// Evaluates one `len <= TILE` tile inside an already-dispatched AVX2+FMA region.
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn eval_tile_avx2(
+    ops: &[RpnOp],
+    x: &Matrix,
+    start: usize,
+    len: usize,
+    tile_stack: &mut [AlignedTile],
+) {
+    debug_assert!(len <= TILE);
+    let end = start + len;
+    let mut sp = 0usize;
+
+    for &inst in ops {
+        match inst {
+            RpnOp::ColCol(FunctionOp::Divide, c1, c2) => {
+                div_slice_2x_avx2(
+                    x.col(c1 as usize)[start..end].as_ptr(),
+                    x.col(c2 as usize)[start..end].as_ptr(),
+                    tile_stack[sp].0.as_mut_ptr(),
+                    len,
+                );
+                sp += 1;
+            }
+            RpnOp::ColCol(op, c1, c2) => {
+                let a = &x.col(c1 as usize)[start..end];
+                let b = &x.col(c2 as usize)[start..end];
+                let dst = &mut tile_stack[sp].0[..len];
+                apply_slice_slice_into_inline(op, a, b, dst);
+                sp += 1;
+            }
+            RpnOp::ColConst(FunctionOp::Divide, c, val) => {
+                div_slice_valid_scalar_2x_avx2(
+                    x.col(c as usize)[start..end].as_ptr(),
+                    val,
+                    tile_stack[sp].0.as_mut_ptr(),
+                    len,
+                );
+                sp += 1;
+            }
+            RpnOp::ColConst(op, c, val) => {
+                let a = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp].0[..len];
+                apply_slice_scalar_into_inline(op, a, val, dst);
+                sp += 1;
+            }
+            RpnOp::ConstCol(FunctionOp::Divide, val, c) => {
+                div_scalar_slice_2x_avx2(
+                    val,
+                    x.col(c as usize)[start..end].as_ptr(),
+                    tile_stack[sp].0.as_mut_ptr(),
+                    len,
+                );
+                sp += 1;
+            }
+            RpnOp::ConstCol(op, val, c) => {
+                let b = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp].0[..len];
+                apply_scalar_slice_into_inline(op, val, b, dst);
+                sp += 1;
+            }
+            RpnOp::BinColR(FunctionOp::Divide, c) => {
+                let dst_ptr = tile_stack[sp - 1].0.as_mut_ptr();
+                div_slice_2x_avx2(
+                    dst_ptr,
+                    x.col(c as usize)[start..end].as_ptr(),
+                    dst_ptr,
+                    len,
+                );
+            }
+            RpnOp::BinColR(op, c) => {
+                let b = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp - 1].0[..len];
+                apply_lhs_mut_rhs_slice_inline(op, dst, b);
+            }
+            RpnOp::BinColL(FunctionOp::Divide, c) => {
+                let dst_ptr = tile_stack[sp - 1].0.as_mut_ptr();
+                div_slice_2x_avx2(
+                    x.col(c as usize)[start..end].as_ptr(),
+                    dst_ptr,
+                    dst_ptr,
+                    len,
+                );
+            }
+            RpnOp::BinColL(op, c) => {
+                let a = &x.col(c as usize)[start..end];
+                let dst = &mut tile_stack[sp - 1].0[..len];
+                apply_lhs_slice_rhs_mut_inline(op, a, dst);
+            }
+            RpnOp::BinConstR(FunctionOp::Divide, val) => {
+                let dst_ptr = tile_stack[sp - 1].0.as_mut_ptr();
+                div_slice_valid_scalar_2x_avx2(dst_ptr, val, dst_ptr, len);
+            }
+            RpnOp::BinConstR(op, val) => {
+                let dst = &mut tile_stack[sp - 1].0[..len];
+                apply_vec_scalar_mut_inline(op, dst, val);
+            }
+            RpnOp::BinConstL(FunctionOp::Divide, val) => {
+                let dst_ptr = tile_stack[sp - 1].0.as_mut_ptr();
+                div_scalar_slice_2x_avx2(val, dst_ptr, dst_ptr, len);
+            }
+            RpnOp::BinConstL(op, val) => {
+                let dst = &mut tile_stack[sp - 1].0[..len];
+                apply_scalar_vec_mut_inline(op, val, dst);
+            }
+            RpnOp::Bin(FunctionOp::Divide) => {
+                sp -= 1;
+                let (below, top_and_rest) = tile_stack.split_at_mut(sp);
+                let lhs_ptr = below[sp - 1].0.as_mut_ptr();
+                let rhs_ptr = top_and_rest[0].0.as_ptr();
+                div_slice_2x_avx2(lhs_ptr, rhs_ptr, lhs_ptr, len);
+            }
+            RpnOp::Bin(op) => {
+                sp -= 1;
+                let (below, top_and_rest) = tile_stack.split_at_mut(sp);
+                let lhs = &mut below[sp - 1].0[..len];
+                let rhs = &top_and_rest[0].0[..len];
+                apply_lhs_mut_rhs_slice_inline(op, lhs, rhs);
+            }
+        }
+    }
+    debug_assert_eq!(sp, 1);
+}
+
+/// Evaluates `slice` into `tile_stack[0].0[..len]` inside an already-dispatched AVX2+FMA region.
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn eval_compiled_slice_into_tile_avx2<'a>(
+    slice: CompiledSlice,
+    ops: &[RpnOp],
+    x: &Matrix,
+    start: usize,
+    len: usize,
+    tile_stack: &'a mut [AlignedTile],
+) -> &'a mut [f64] {
+    let end = start + len;
+    match slice {
+        CompiledSlice::Const(c) => tile_stack[0].0[..len].fill(c),
+        CompiledSlice::Col(c) => {
+            tile_stack[0].0[..len].copy_from_slice(&x.col(c as usize)[start..end])
+        }
+        CompiledSlice::Fast(fast) => {
+            eval_fast_into_tile_avx2(fast, x, start, end, &mut tile_stack[0].0[..len]);
+        }
+        CompiledSlice::Ops {
+            start: os, end: oe, ..
+        } => {
+            eval_tile_avx2(&ops[os..oe], x, start, len, tile_stack);
+        }
+    }
+    &mut tile_stack[0].0[..len]
+}
+
+/// Evaluates `slice` inside an AVX2+FMA region and returns a read-only slice (zero-copy for `Col`).
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn eval_compiled_slice_readonly_avx2<'a>(
+    slice: CompiledSlice,
+    ops: &[RpnOp],
+    x: &'a Matrix,
+    start: usize,
+    len: usize,
+    tile_stack: &'a mut [AlignedTile],
+) -> &'a [f64] {
+    if let CompiledSlice::Col(c) = slice {
+        return &x.col(c as usize)[start..start + len];
+    }
+    eval_compiled_slice_into_tile_avx2(slice, ops, x, start, len, tile_stack)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_program_into_avx2(
+    ops: &[RpnOp],
+    x: &Matrix,
+    n: usize,
+    tile_stack: &mut [AlignedTile],
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    out.reserve(n);
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        eval_tile_avx2(ops, x, start, len, tile_stack);
+        out.extend_from_slice(&tile_stack[0].0[..len]);
+        start += len;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_program_logistic_into_avx2(
+    ops: &[RpnOp],
+    x: &Matrix,
+    n: usize,
+    tile_stack: &mut [AlignedTile],
+    out: &mut Vec<f64>,
+) {
+    use crate::functions::sigmoid_slice_avx2_fma;
+    out.clear();
+    out.reserve(n);
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        eval_tile_avx2(ops, x, start, len, tile_stack);
+        let tile = &mut tile_stack[0].0[..len];
+        sigmoid_slice_avx2_fma(tile);
+        out.extend_from_slice(tile);
+        start += len;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_program_prepared_fitness_avx2(
+    ops: &[RpnOp],
+    x: &Matrix,
+    y_true: &[f64],
+    acc: &mut TiledFitnessAcc,
+    tile_stack: &mut [AlignedTile],
+) {
+    let n = x.n_rows();
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        eval_tile_avx2(ops, x, start, len, tile_stack);
+        acc.push_tile_avx2::<false>(&y_true[start..start + len], &tile_stack[0].0[..len]);
+        start += len;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_slice_into_and_score_avx2<const CLAMP: bool>(
+    slice: CompiledSlice,
+    ops: &[RpnOp],
+    x: &Matrix,
+    y_true: &[f64],
+    acc: &mut TiledFitnessAcc,
+    tile_stack: &mut [AlignedTile],
+    out: &mut Vec<f64>,
+) {
+    let n = x.n_rows();
+    let mut start = 0;
+    while start < n {
+        let len = (n - start).min(TILE);
+        let end = start + len;
+        let tile = eval_compiled_slice_readonly_avx2(slice, ops, x, start, len, tile_stack);
+        out.extend_from_slice(tile);
+        acc.push_tile_avx2::<CLAMP>(&y_true[start..end], tile);
+        start = end;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_batch_prepared_fitness_avx2(
+    compiled: &[CompiledSlice],
+    ops: &[RpnOp],
+    x: &Matrix,
+    y_true: &[f64],
+    batch_rows: usize,
+    accs: &mut [TiledFitnessAcc],
+    tile_stack: &mut [AlignedTile],
+) {
+    let n = x.n_rows();
+    let mut block_start = 0usize;
+    while block_start < n {
+        let block_end = (block_start + batch_rows).min(n);
+        for (&slice, acc) in compiled.iter().zip(accs.iter_mut()) {
+            let mut tile_start = block_start;
+            while tile_start < block_end {
+                let len = (block_end - tile_start).min(TILE);
+                let pred =
+                    eval_compiled_slice_readonly_avx2(slice, ops, x, tile_start, len, tile_stack);
+                acc.push_tile_avx2::<false>(&y_true[tile_start..tile_start + len], pred);
+                tile_start += len;
+            }
+        }
+        block_start = block_end;
+    }
+}
+
+/// Evaluates a batch of GP expression trees sharing L1/L2-resident `X` and `y_true` row blocks.
+///
+/// Bit-exact (`0.0` ULP) to calling [`ExprNode::eval_prepared_fitness`] on each tree independently,
+/// while cutting `X`/`y` DRAM/L3 reads by `K`x (up to 32x on sequential runs and 3-7x on parallel).
+pub(crate) fn eval_batch_prepared_fitness(
+    trees: &[&ExprNode],
+    x: &Matrix,
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    scratch: &mut EvalScratch,
+    pred_buf: &mut Vec<f64>,
+) -> Result<Vec<f64>> {
+    let n = x.n_rows();
+    if y_true.len() != n {
+        return Err(SlimError::ShapeMismatch {
+            expected: format!("y length {n} matching x rows"),
+            actual: format!("y length {}", y_true.len()),
+        });
+    }
+    if trees.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !metric.supports_tiled_eval() || trees.len() == 1 {
+        let mut out = Vec::with_capacity(trees.len());
+        for &tree in trees {
+            out.push(tree.eval_prepared_fitness(x, y_true, metric, scratch, pred_buf)?);
+        }
+        return Ok(out);
+    }
+
+    let n_cols = x.n_cols();
+    scratch.clear_ops();
+    let mut compiled = Vec::with_capacity(trees.len());
+    let mut max_slots = 1usize;
+    for &tree in trees {
+        let slice = scratch.compile_append(tree, n_cols, false)?;
+        max_slots = max_slots.max(slice.stack_slots());
+        compiled.push(slice);
+    }
+    scratch.ensure_tile_stack(max_slots);
+
+    // Adaptive row-block width (always a multiple of TILE = 256):
+    // - d <= 16: 256 rows -> <= 34 KiB (L1d resident across all K trees)
+    // - 16 < d <= 128: 1024 rows -> <= 1 MiB (L2 resident with long sequential bursts)
+    // - d > 128: 256 rows -> keeps even d = 500 (~1 MiB) cleanly inside L2
+    let batch_rows = if n_cols <= 16 || n_cols > 128 {
+        TILE
+    } else {
+        4 * TILE
+    };
+
+    let mut accs: Vec<TiledFitnessAcc> = (0..trees.len())
+        .map(|_| TiledFitnessAcc::new(metric))
+        .collect();
+    {
+        let (ops, tile_stack) = scratch.ops_and_stack();
+        #[cfg(target_arch = "x86_64")]
+        let done_avx2 = if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+            unsafe {
+                eval_batch_prepared_fitness_avx2(
+                    &compiled, ops, x, y_true, batch_rows, &mut accs, tile_stack,
+                );
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done_avx2 = false;
+
+        if !done_avx2 {
+            let mut block_start = 0usize;
+            while block_start < n {
+                let block_end = (block_start + batch_rows).min(n);
+                for (&slice, acc) in compiled.iter().zip(accs.iter_mut()) {
+                    let mut tile_start = block_start;
+                    while tile_start < block_end {
+                        let len = (block_end - tile_start).min(TILE);
+                        let pred = eval_compiled_slice_readonly(
+                            slice, ops, x, tile_start, len, tile_stack,
+                        );
+                        acc.push_tile(&y_true[tile_start..tile_start + len], pred);
+                        tile_start += len;
+                    }
+                }
+                block_start = block_end;
+            }
+        }
+    }
+
+    let mut scores = Vec::with_capacity(trees.len());
+    for (acc, &tree) in accs.into_iter().zip(trees.iter()) {
+        match acc.finish(n) {
+            Some(score) => scores.push(score),
+            None => scores.push(tree.eval_prepared_fitness(x, y_true, metric, scratch, pred_buf)?),
+        }
+    }
+    Ok(scores)
 }
 
 #[inline(always)]
@@ -1275,7 +2365,8 @@ fn map_slice_into(src: &[f64], out: &mut [f64], f: impl Fn(f64) -> f64) {
     }
 }
 
-fn apply_lhs_mut_rhs_slice(op: FunctionOp, lhs: &mut [f64], rhs: &[f64]) {
+#[inline(always)]
+fn apply_lhs_mut_rhs_slice_inline(op: FunctionOp, lhs: &mut [f64], rhs: &[f64]) {
     match op {
         FunctionOp::Add => map_lhs_mut_rhs_slice(lhs, rhs, clamp_add),
         FunctionOp::Subtract => map_lhs_mut_rhs_slice(lhs, rhs, clamp_sub),
@@ -1284,7 +2375,8 @@ fn apply_lhs_mut_rhs_slice(op: FunctionOp, lhs: &mut [f64], rhs: &[f64]) {
     }
 }
 
-fn apply_lhs_slice_rhs_mut(op: FunctionOp, lhs: &[f64], rhs: &mut [f64]) {
+#[inline(always)]
+fn apply_lhs_slice_rhs_mut_inline(op: FunctionOp, lhs: &[f64], rhs: &mut [f64]) {
     match op {
         FunctionOp::Add => map_lhs_slice_rhs_mut(lhs, rhs, clamp_add),
         FunctionOp::Subtract => map_lhs_slice_rhs_mut(lhs, rhs, clamp_sub),
@@ -1293,7 +2385,8 @@ fn apply_lhs_slice_rhs_mut(op: FunctionOp, lhs: &[f64], rhs: &mut [f64]) {
     }
 }
 
-fn apply_slice_slice_into(op: FunctionOp, lhs: &[f64], rhs: &[f64], out: &mut [f64]) {
+#[inline(always)]
+fn apply_slice_slice_into_inline(op: FunctionOp, lhs: &[f64], rhs: &[f64], out: &mut [f64]) {
     match op {
         FunctionOp::Add => map_slice_slice_into(lhs, rhs, out, clamp_add),
         FunctionOp::Subtract => map_slice_slice_into(lhs, rhs, out, clamp_sub),
@@ -1302,7 +2395,8 @@ fn apply_slice_slice_into(op: FunctionOp, lhs: &[f64], rhs: &[f64], out: &mut [f
     }
 }
 
-fn apply_vec_scalar_mut(op: FunctionOp, lhs: &mut [f64], rhs: f64) {
+#[inline(always)]
+fn apply_vec_scalar_mut_inline(op: FunctionOp, lhs: &mut [f64], rhs: f64) {
     match op {
         FunctionOp::Add => map_slice_mut(lhs, |a| clamp_add(a, rhs)),
         FunctionOp::Subtract => map_slice_mut(lhs, |a| clamp_sub(a, rhs)),
@@ -1311,7 +2405,8 @@ fn apply_vec_scalar_mut(op: FunctionOp, lhs: &mut [f64], rhs: f64) {
     }
 }
 
-fn apply_scalar_vec_mut(op: FunctionOp, lhs: f64, rhs: &mut [f64]) {
+#[inline(always)]
+fn apply_scalar_vec_mut_inline(op: FunctionOp, lhs: f64, rhs: &mut [f64]) {
     match op {
         FunctionOp::Add => map_slice_mut(rhs, |b| clamp_add(lhs, b)),
         FunctionOp::Subtract => map_slice_mut(rhs, |b| clamp_sub(lhs, b)),
@@ -1320,7 +2415,8 @@ fn apply_scalar_vec_mut(op: FunctionOp, lhs: f64, rhs: &mut [f64]) {
     }
 }
 
-fn apply_slice_scalar_into(op: FunctionOp, lhs: &[f64], rhs: f64, out: &mut [f64]) {
+#[inline(always)]
+fn apply_slice_scalar_into_inline(op: FunctionOp, lhs: &[f64], rhs: f64, out: &mut [f64]) {
     match op {
         FunctionOp::Add => map_slice_into(lhs, out, |a| clamp_add(a, rhs)),
         FunctionOp::Subtract => map_slice_into(lhs, out, |a| clamp_sub(a, rhs)),
@@ -1329,13 +2425,145 @@ fn apply_slice_scalar_into(op: FunctionOp, lhs: &[f64], rhs: f64, out: &mut [f64
     }
 }
 
-fn apply_scalar_slice_into(op: FunctionOp, lhs: f64, rhs: &[f64], out: &mut [f64]) {
+#[inline(always)]
+fn apply_scalar_slice_into_inline(op: FunctionOp, lhs: f64, rhs: &[f64], out: &mut [f64]) {
     match op {
         FunctionOp::Add => map_slice_into(rhs, out, |b| clamp_add(lhs, b)),
         FunctionOp::Subtract => map_slice_into(rhs, out, |b| clamp_sub(lhs, b)),
         FunctionOp::Multiply => map_slice_into(rhs, out, |b| clamp_mul(lhs, b)),
         FunctionOp::Divide => map_slice_into(rhs, out, |b| clamp_div(lhs, b)),
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn write_slice_slice_inline(
+    op: FunctionOp,
+    lhs: &[f64],
+    rhs: &[f64],
+    dst: *mut f64,
+    len: usize,
+) {
+    let a = &lhs[..len];
+    let b = &rhs[..len];
+    match op {
+        FunctionOp::Add => {
+            for i in 0..len {
+                dst.add(i).write(clamp_add(a[i], b[i]));
+            }
+        }
+        FunctionOp::Subtract => {
+            for i in 0..len {
+                dst.add(i).write(clamp_sub(a[i], b[i]));
+            }
+        }
+        FunctionOp::Multiply => {
+            for i in 0..len {
+                dst.add(i).write(clamp_mul(a[i], b[i]));
+            }
+        }
+        FunctionOp::Divide => {
+            for i in 0..len {
+                dst.add(i).write(clamp_div(a[i], b[i]));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn write_slice_scalar_inline(
+    op: FunctionOp,
+    lhs: &[f64],
+    rhs: f64,
+    dst: *mut f64,
+    len: usize,
+) {
+    let a = &lhs[..len];
+    match op {
+        FunctionOp::Add => {
+            for (i, &av) in a.iter().enumerate() {
+                dst.add(i).write(clamp_add(av, rhs));
+            }
+        }
+        FunctionOp::Subtract => {
+            for (i, &av) in a.iter().enumerate() {
+                dst.add(i).write(clamp_sub(av, rhs));
+            }
+        }
+        FunctionOp::Multiply => {
+            for (i, &av) in a.iter().enumerate() {
+                dst.add(i).write(clamp_mul(av, rhs));
+            }
+        }
+        FunctionOp::Divide => {
+            for (i, &av) in a.iter().enumerate() {
+                dst.add(i).write(clamp_div_valid_rhs(av, rhs));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn write_scalar_slice_inline(
+    op: FunctionOp,
+    lhs: f64,
+    rhs: &[f64],
+    dst: *mut f64,
+    len: usize,
+) {
+    let b = &rhs[..len];
+    match op {
+        FunctionOp::Add => {
+            for (i, &bv) in b.iter().enumerate() {
+                dst.add(i).write(clamp_add(lhs, bv));
+            }
+        }
+        FunctionOp::Subtract => {
+            for (i, &bv) in b.iter().enumerate() {
+                dst.add(i).write(clamp_sub(lhs, bv));
+            }
+        }
+        FunctionOp::Multiply => {
+            for (i, &bv) in b.iter().enumerate() {
+                dst.add(i).write(clamp_mul(lhs, bv));
+            }
+        }
+        FunctionOp::Divide => {
+            for (i, &bv) in b.iter().enumerate() {
+                dst.add(i).write(clamp_div(lhs, bv));
+            }
+        }
+    }
+}
+
+fn apply_lhs_mut_rhs_slice(op: FunctionOp, lhs: &mut [f64], rhs: &[f64]) {
+    apply_lhs_mut_rhs_slice_inline(op, lhs, rhs);
+}
+
+fn apply_lhs_slice_rhs_mut(op: FunctionOp, lhs: &[f64], rhs: &mut [f64]) {
+    apply_lhs_slice_rhs_mut_inline(op, lhs, rhs);
+}
+
+fn apply_slice_slice_into(op: FunctionOp, lhs: &[f64], rhs: &[f64], out: &mut [f64]) {
+    apply_slice_slice_into_inline(op, lhs, rhs, out);
+}
+
+fn apply_vec_scalar_mut(op: FunctionOp, lhs: &mut [f64], rhs: f64) {
+    apply_vec_scalar_mut_inline(op, lhs, rhs);
+}
+
+fn apply_scalar_vec_mut(op: FunctionOp, lhs: f64, rhs: &mut [f64]) {
+    apply_scalar_vec_mut_inline(op, lhs, rhs);
+}
+
+fn apply_slice_scalar_into(op: FunctionOp, lhs: &[f64], rhs: f64, out: &mut [f64]) {
+    apply_slice_scalar_into_inline(op, lhs, rhs, out);
+}
+
+fn apply_scalar_slice_into(op: FunctionOp, lhs: f64, rhs: &[f64], out: &mut [f64]) {
+    apply_scalar_slice_into_inline(op, lhs, rhs, out);
 }
 
 #[inline(always)]

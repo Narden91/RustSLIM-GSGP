@@ -4,7 +4,7 @@ use crate::logger::CommonSettingsRecord;
 use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
-    Result, SlimError, SlimOperator, SlimVersion,
+    Precision, Result, SlimError, SlimOperator, SlimVersion,
 };
 use crate::utils::{
     validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
@@ -100,6 +100,8 @@ pub struct SlimConfig {
     pub grow_terminal_prob: Option<f64>,
     /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs).
     pub erc_range: Option<(f64, f64)>,
+    /// Working numerical precision used during evolutionary search (default: [`Precision::F64`]).
+    pub precision: Precision,
 }
 
 impl Default for SlimConfig {
@@ -137,6 +139,7 @@ impl Default for SlimConfig {
             informed_deflate: false,
             grow_terminal_prob: None,
             erc_range: None,
+            precision: Precision::F64,
         }
     }
 }
@@ -167,6 +170,8 @@ pub(super) struct SlimSettingsExtra {
     pub(super) grow_terminal_prob: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) erc_range: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Precision::is_default")]
+    pub(super) precision: Precision,
 }
 
 impl SlimConfig {
@@ -301,6 +306,7 @@ impl SlimConfig {
                 informed_deflate: self.informed_deflate,
                 grow_terminal_prob: self.grow_terminal_prob,
                 erc_range: self.erc_range,
+                precision: self.precision,
             },
         }
     }

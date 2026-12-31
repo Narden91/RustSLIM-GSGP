@@ -1,7 +1,16 @@
-use crate::fitness::{PreparedMetric, TiledFitnessAcc};
-use crate::types::{CLAMP_MAX, CLAMP_MIN};
+use crate::fitness::{PreparedMetric, TiledFitnessAcc, EVAL_TILE};
+#[cfg(target_arch = "x86_64")]
+use crate::functions::{clamp_vec_avx2, sigmoid_slice_avx2_fma};
+use crate::functions::{has_avx2_fma, sigmoid_slice_in_place};
+#[cfg(target_arch = "x86_64")]
+use crate::tree::eval_compiled_slice_into_tile_avx2;
+use crate::tree::{
+    eval_compiled_slice_into_tile, AlignedTile, CompiledSlice, EvalScratch, ExprKey, ExprNode,
+    RpnOp,
+};
+use crate::types::{Matrix, Result, CLAMP_MAX, CLAMP_MIN};
 
-const FUSED_TILE: usize = 256;
+const FUSED_TILE: usize = EVAL_TILE;
 
 #[inline(always)]
 fn maybe_clamp<const CLAMP: bool>(v: f64) -> f64 {
@@ -50,6 +59,1607 @@ fn prod_one_tree_step(p: f64, r: f64, ms: f64) -> f64 {
     p * (1.0 + ms * (1.0 - 2.0 / (1.0 + r.abs())))
 }
 
+/// Bit-exact branchless AVX2 geometric crossover: `r == 0.0 => p2`, `r == 1.0 => p1`,
+/// else `p1 * r + (1.0 - r) * p2` (non-FMA for 0.0 ULP parity with scalar `mix_crossover`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn mix_crossover_vec_avx2(
+    p1: std::arch::x86_64::__m256d,
+    p2: std::arch::x86_64::__m256d,
+    r: std::arch::x86_64::__m256d,
+    zero: std::arch::x86_64::__m256d,
+    one: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_mul_pd, _mm256_sub_pd, _CMP_EQ_OQ,
+    };
+    let is_r0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(r, zero);
+    let is_r1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(r, one);
+    let mixed = _mm256_add_pd(
+        _mm256_mul_pd(p1, r),
+        _mm256_mul_pd(_mm256_sub_pd(one, r), p2),
+    );
+    _mm256_blendv_pd(_mm256_blendv_pd(mixed, p2, is_r0), p1, is_r1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(super) unsafe fn crossover_tile_avx2<const CLAMP: bool>(
+    p1: *const f64,
+    p2: *const f64,
+    r: *const f64,
+    dst: *mut f64,
+    len: usize,
+) {
+    use std::arch::x86_64::{_mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let mut v = mix_crossover_vec_avx2(
+            _mm256_loadu_pd(p1.add(i)),
+            _mm256_loadu_pd(p2.add(i)),
+            _mm256_loadu_pd(r.add(i)),
+            zero,
+            one,
+        );
+        if CLAMP {
+            v = clamp_vec_avx2(v, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v);
+        i += 4;
+    }
+    while i < len {
+        dst.add(i).write(maybe_clamp::<CLAMP>(mix_crossover(
+            *p1.add(i),
+            *p2.add(i),
+            *r.add(i),
+        )));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn crossover_tile_sq_diff_avx2<const CLAMP: bool>(
+    p1: *const f64,
+    p2: *const f64,
+    r: *const f64,
+    y: *const f64,
+    dst: *mut f64,
+    len: usize,
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut va = _mm256_loadu_pd(acc.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let mut v = mix_crossover_vec_avx2(
+            _mm256_loadu_pd(p1.add(i)),
+            _mm256_loadu_pd(p2.add(i)),
+            _mm256_loadu_pd(r.add(i)),
+            zero,
+            one,
+        );
+        if CLAMP {
+            v = clamp_vec_avx2(v, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v);
+        let d = _mm256_sub_pd(_mm256_loadu_pd(y.add(i)), v);
+        va = _mm256_add_pd(va, _mm256_mul_pd(d, d));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.as_mut_ptr(), va);
+    while i < len {
+        let v = maybe_clamp::<CLAMP>(mix_crossover(*p1.add(i), *p2.add(i), *r.add(i)));
+        dst.add(i).write(v);
+        let d = *y.add(i) - v;
+        *tail += d * d;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(super) unsafe fn two_tree_tile_avx2<const PRODUCT: bool, const CLAMP: bool>(
+    p: *const f64,
+    r1: *const f64,
+    r2: *const f64,
+    ms: f64,
+    dst: *mut f64,
+    len: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
+        _mm256_sub_pd,
+    };
+    let vms = _mm256_set1_pd(ms);
+    let one = _mm256_set1_pd(1.0);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let vp = _mm256_loadu_pd(p.add(i));
+        let scaled = _mm256_mul_pd(
+            vms,
+            _mm256_sub_pd(_mm256_loadu_pd(r1.add(i)), _mm256_loadu_pd(r2.add(i))),
+        );
+        let mut v = if PRODUCT {
+            _mm256_mul_pd(vp, _mm256_add_pd(one, scaled))
+        } else {
+            _mm256_add_pd(vp, scaled)
+        };
+        if CLAMP {
+            v = clamp_vec_avx2(v, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v);
+        i += 4;
+    }
+    while i < len {
+        let raw = if PRODUCT {
+            prod_two_tree_step(*p.add(i), *r1.add(i), *r2.add(i), ms)
+        } else {
+            std_two_tree_step(*p.add(i), *r1.add(i), *r2.add(i), ms)
+        };
+        dst.add(i).write(maybe_clamp::<CLAMP>(raw));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn two_tree_tile_sq_diff_avx2<const PRODUCT: bool, const CLAMP: bool>(
+    p: *const f64,
+    r1: *const f64,
+    r2: *const f64,
+    y: *const f64,
+    ms: f64,
+    dst: *mut f64,
+    len: usize,
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
+        _mm256_sub_pd,
+    };
+    let vms = _mm256_set1_pd(ms);
+    let one = _mm256_set1_pd(1.0);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut va = _mm256_loadu_pd(acc.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let vp = _mm256_loadu_pd(p.add(i));
+        let scaled = _mm256_mul_pd(
+            vms,
+            _mm256_sub_pd(_mm256_loadu_pd(r1.add(i)), _mm256_loadu_pd(r2.add(i))),
+        );
+        let mut v = if PRODUCT {
+            _mm256_mul_pd(vp, _mm256_add_pd(one, scaled))
+        } else {
+            _mm256_add_pd(vp, scaled)
+        };
+        if CLAMP {
+            v = clamp_vec_avx2(v, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v);
+        let d = _mm256_sub_pd(_mm256_loadu_pd(y.add(i)), v);
+        va = _mm256_add_pd(va, _mm256_mul_pd(d, d));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.as_mut_ptr(), va);
+    while i < len {
+        let raw = if PRODUCT {
+            prod_two_tree_step(*p.add(i), *r1.add(i), *r2.add(i), ms)
+        } else {
+            std_two_tree_step(*p.add(i), *r1.add(i), *r2.add(i), ms)
+        };
+        let v = maybe_clamp::<CLAMP>(raw);
+        dst.add(i).write(v);
+        let d = *y.add(i) - v;
+        *tail += d * d;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(super) unsafe fn one_tree_tile_avx2<const PRODUCT: bool, const CLAMP: bool>(
+    p: *const f64,
+    r1: *const f64,
+    ms: f64,
+    dst: *mut f64,
+    len: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_andnot_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd,
+        _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let sign = _mm256_set1_pd(-0.0_f64);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let vms = _mm256_set1_pd(ms);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let a0 = _mm256_andnot_pd(sign, _mm256_loadu_pd(r1.add(i)));
+        let a1 = _mm256_andnot_pd(sign, _mm256_loadu_pd(r1.add(i + 4)));
+        let q0 = _mm256_div_pd(two, _mm256_add_pd(one, a0));
+        let q1 = _mm256_div_pd(two, _mm256_add_pd(one, a1));
+        let s0 = _mm256_mul_pd(vms, _mm256_sub_pd(one, q0));
+        let s1 = _mm256_mul_pd(vms, _mm256_sub_pd(one, q1));
+        let vp0 = _mm256_loadu_pd(p.add(i));
+        let vp1 = _mm256_loadu_pd(p.add(i + 4));
+        let mut v0 = if PRODUCT {
+            _mm256_mul_pd(vp0, _mm256_add_pd(one, s0))
+        } else {
+            _mm256_add_pd(vp0, s0)
+        };
+        let mut v1 = if PRODUCT {
+            _mm256_mul_pd(vp1, _mm256_add_pd(one, s1))
+        } else {
+            _mm256_add_pd(vp1, s1)
+        };
+        if CLAMP {
+            v0 = clamp_vec_avx2(v0, lo, hi);
+            v1 = clamp_vec_avx2(v1, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v0);
+        _mm256_storeu_pd(dst.add(i + 4), v1);
+        i += 8;
+    }
+    while i + 4 <= len {
+        let a0 = _mm256_andnot_pd(sign, _mm256_loadu_pd(r1.add(i)));
+        let q0 = _mm256_div_pd(two, _mm256_add_pd(one, a0));
+        let s0 = _mm256_mul_pd(vms, _mm256_sub_pd(one, q0));
+        let vp0 = _mm256_loadu_pd(p.add(i));
+        let mut v0 = if PRODUCT {
+            _mm256_mul_pd(vp0, _mm256_add_pd(one, s0))
+        } else {
+            _mm256_add_pd(vp0, s0)
+        };
+        if CLAMP {
+            v0 = clamp_vec_avx2(v0, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v0);
+        i += 4;
+    }
+    while i < len {
+        let raw = if PRODUCT {
+            prod_one_tree_step(*p.add(i), *r1.add(i), ms)
+        } else {
+            std_one_tree_step(*p.add(i), *r1.add(i), ms)
+        };
+        dst.add(i).write(maybe_clamp::<CLAMP>(raw));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn one_tree_tile_sq_diff_avx2<const PRODUCT: bool, const CLAMP: bool>(
+    p: *const f64,
+    r1: *const f64,
+    y: *const f64,
+    ms: f64,
+    dst: *mut f64,
+    len: usize,
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_andnot_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd,
+        _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let sign = _mm256_set1_pd(-0.0_f64);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let vms = _mm256_set1_pd(ms);
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut va = _mm256_loadu_pd(acc.as_ptr());
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let a0 = _mm256_andnot_pd(sign, _mm256_loadu_pd(r1.add(i)));
+        let a1 = _mm256_andnot_pd(sign, _mm256_loadu_pd(r1.add(i + 4)));
+        let q0 = _mm256_div_pd(two, _mm256_add_pd(one, a0));
+        let q1 = _mm256_div_pd(two, _mm256_add_pd(one, a1));
+        let s0 = _mm256_mul_pd(vms, _mm256_sub_pd(one, q0));
+        let s1 = _mm256_mul_pd(vms, _mm256_sub_pd(one, q1));
+        let vp0 = _mm256_loadu_pd(p.add(i));
+        let vp1 = _mm256_loadu_pd(p.add(i + 4));
+        let mut v0 = if PRODUCT {
+            _mm256_mul_pd(vp0, _mm256_add_pd(one, s0))
+        } else {
+            _mm256_add_pd(vp0, s0)
+        };
+        let mut v1 = if PRODUCT {
+            _mm256_mul_pd(vp1, _mm256_add_pd(one, s1))
+        } else {
+            _mm256_add_pd(vp1, s1)
+        };
+        if CLAMP {
+            v0 = clamp_vec_avx2(v0, lo, hi);
+            v1 = clamp_vec_avx2(v1, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v0);
+        _mm256_storeu_pd(dst.add(i + 4), v1);
+        let d0 = _mm256_sub_pd(_mm256_loadu_pd(y.add(i)), v0);
+        let d1 = _mm256_sub_pd(_mm256_loadu_pd(y.add(i + 4)), v1);
+        va = _mm256_add_pd(va, _mm256_mul_pd(d0, d0));
+        va = _mm256_add_pd(va, _mm256_mul_pd(d1, d1));
+        i += 8;
+    }
+    while i + 4 <= len {
+        let a0 = _mm256_andnot_pd(sign, _mm256_loadu_pd(r1.add(i)));
+        let q0 = _mm256_div_pd(two, _mm256_add_pd(one, a0));
+        let s0 = _mm256_mul_pd(vms, _mm256_sub_pd(one, q0));
+        let vp0 = _mm256_loadu_pd(p.add(i));
+        let mut v0 = if PRODUCT {
+            _mm256_mul_pd(vp0, _mm256_add_pd(one, s0))
+        } else {
+            _mm256_add_pd(vp0, s0)
+        };
+        if CLAMP {
+            v0 = clamp_vec_avx2(v0, lo, hi);
+        }
+        _mm256_storeu_pd(dst.add(i), v0);
+        let d0 = _mm256_sub_pd(_mm256_loadu_pd(y.add(i)), v0);
+        va = _mm256_add_pd(va, _mm256_mul_pd(d0, d0));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.as_mut_ptr(), va);
+    while i < len {
+        let raw = if PRODUCT {
+            prod_one_tree_step(*p.add(i), *r1.add(i), ms)
+        } else {
+            std_one_tree_step(*p.add(i), *r1.add(i), ms)
+        };
+        let v = maybe_clamp::<CLAMP>(raw);
+        dst.add(i).write(v);
+        let d = *y.add(i) - v;
+        *tail += d * d;
+        i += 1;
+    }
+}
+
+/// Target buffer strategy for GSGP single-parent mutation (recycled out-of-place or in-place).
+pub(super) enum GsgpTarget<'a> {
+    OutOfPlace { parent: &'a [f64], out: Vec<f64> },
+    InPlace(Vec<f64>),
+}
+
+/// Target buffer strategy for GSGP two-parent crossover (recycled out-of-place or in-place).
+pub(super) enum GsgpCrossoverTarget<'a> {
+    OutOfPlace {
+        p1: &'a [f64],
+        p2: &'a [f64],
+        out: Vec<f64>,
+    },
+    InPlaceP1 {
+        p1: Vec<f64>,
+        p2: &'a [f64],
+    },
+    InPlaceP2 {
+        p1: &'a [f64],
+        p2: Vec<f64>,
+    },
+    InPlaceSelf(Vec<f64>),
+}
+
+/// Source for a random tree inside fused GSGP evaluation.
+#[derive(Clone, Copy)]
+pub(super) enum GsgpTreeSource<'a> {
+    Cached(&'a [f64]),
+    Expr(&'a ExprNode),
+}
+
+#[derive(Clone, Copy)]
+enum CompiledGsgpSource<'a> {
+    Cached(&'a [f64]),
+    Compiled(CompiledSlice),
+}
+
+impl<'a> CompiledGsgpSource<'a> {
+    #[inline]
+    fn stack_slots(self) -> usize {
+        match self {
+            Self::Cached(_) => 1,
+            Self::Compiled(s) => s.stack_slots(),
+        }
+    }
+}
+
+#[inline]
+fn eval_gsgp_src_tile_scalar<'a>(
+    src: CompiledGsgpSource<'a>,
+    logistic: bool,
+    ops: &[RpnOp],
+    x: &Matrix,
+    start: usize,
+    len: usize,
+    stack: &'a mut [AlignedTile],
+) -> &'a [f64] {
+    match src {
+        CompiledGsgpSource::Cached(s) => &s[start..start + len],
+        CompiledGsgpSource::Compiled(cs) => {
+            let t = eval_compiled_slice_into_tile(cs, ops, x, start, len, stack);
+            if logistic && !matches!(cs, CompiledSlice::Const(_)) {
+                sigmoid_slice_in_place(t);
+            }
+            &stack[0].0[..len]
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_gsgp_src_tile_avx2<'a>(
+    src: CompiledGsgpSource<'a>,
+    logistic: bool,
+    ops: &[RpnOp],
+    x: &Matrix,
+    start: usize,
+    len: usize,
+    stack: &'a mut [AlignedTile],
+) -> &'a [f64] {
+    match src {
+        CompiledGsgpSource::Cached(s) => &s[start..start + len],
+        CompiledGsgpSource::Compiled(cs) => {
+            let t = eval_compiled_slice_into_tile_avx2(cs, ops, x, start, len, stack);
+            if logistic && !matches!(cs, CompiledSlice::Const(_)) {
+                sigmoid_slice_avx2_fma(t);
+            }
+            &stack[0].0[..len]
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fused_crossover_loop_avx2<const CLAMP: bool>(
+    p1_ptr: *const f64,
+    p2_ptr: *const f64,
+    dst_ptr: *mut f64,
+    r_src: CompiledGsgpSource<'_>,
+    ops: &[RpnOp],
+    x: &Matrix,
+    y_opt: Option<&[f64]>,
+    mut acc_opt: Option<&mut TiledFitnessAcc>,
+    stack: &mut [AlignedTile],
+) {
+    let n = x.n_rows();
+    let use_sq_diff = acc_opt.as_ref().is_some_and(|a| a.is_sq_diff());
+    let mut sq_lanes = [0.0_f64; 4];
+    let mut sq_tail = 0.0_f64;
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(FUSED_TILE);
+        let end = start + len;
+        let r_tile = eval_gsgp_src_tile_avx2(r_src, true, ops, x, start, len, stack);
+        if use_sq_diff {
+            let y_ptr = y_opt.expect("y required when scoring").as_ptr();
+            crossover_tile_sq_diff_avx2::<CLAMP>(
+                p1_ptr.add(start),
+                p2_ptr.add(start),
+                r_tile.as_ptr(),
+                y_ptr.add(start),
+                dst_ptr.add(start),
+                len,
+                &mut sq_lanes,
+                &mut sq_tail,
+            );
+        } else {
+            crossover_tile_avx2::<CLAMP>(
+                p1_ptr.add(start),
+                p2_ptr.add(start),
+                r_tile.as_ptr(),
+                dst_ptr.add(start),
+                len,
+            );
+            if let Some(ref mut acc) = acc_opt {
+                let y = y_opt.expect("y required when scoring");
+                let written = std::slice::from_raw_parts(dst_ptr.add(start), len);
+                acc.push_tile_avx2::<false>(&y[start..end], written);
+            }
+        }
+        start = end;
+    }
+    if use_sq_diff {
+        if let Some(acc) = acc_opt {
+            acc.add_sq_diff_lanes(sq_lanes, sq_tail);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fused_two_tree_loop_avx2<const PRODUCT: bool, const CLAMP: bool>(
+    p_ptr: *const f64,
+    dst_ptr: *mut f64,
+    c1: CompiledGsgpSource<'_>,
+    c2: CompiledGsgpSource<'_>,
+    same_expr: bool,
+    ms: f64,
+    ops: &[RpnOp],
+    x: &Matrix,
+    y_opt: Option<&[f64]>,
+    mut acc_opt: Option<&mut TiledFitnessAcc>,
+    stack: &mut [AlignedTile],
+) {
+    let n = x.n_rows();
+    let use_sq_diff = acc_opt.as_ref().is_some_and(|a| a.is_sq_diff());
+    let mut sq_lanes = [0.0_f64; 4];
+    let mut sq_tail = 0.0_f64;
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(FUSED_TILE);
+        let end = start + len;
+        let (r1_ptr, r2_ptr): (*const f64, *const f64) = if same_expr {
+            let t1 = eval_gsgp_src_tile_avx2(c1, true, ops, x, start, len, stack);
+            (t1.as_ptr(), t1.as_ptr())
+        } else {
+            match (c1, c2) {
+                (CompiledGsgpSource::Cached(s1), CompiledGsgpSource::Cached(s2)) => {
+                    (s1.as_ptr().add(start), s2.as_ptr().add(start))
+                }
+                (CompiledGsgpSource::Cached(s1), CompiledGsgpSource::Compiled(cs2)) => {
+                    let t2 = eval_compiled_slice_into_tile_avx2(cs2, ops, x, start, len, stack);
+                    if !matches!(cs2, CompiledSlice::Const(_)) {
+                        sigmoid_slice_avx2_fma(t2);
+                    }
+                    (s1.as_ptr().add(start), stack[0].0.as_ptr())
+                }
+                (CompiledGsgpSource::Compiled(cs1), CompiledGsgpSource::Cached(s2)) => {
+                    let t1 = eval_compiled_slice_into_tile_avx2(cs1, ops, x, start, len, stack);
+                    if !matches!(cs1, CompiledSlice::Const(_)) {
+                        sigmoid_slice_avx2_fma(t1);
+                    }
+                    (stack[0].0.as_ptr(), s2.as_ptr().add(start))
+                }
+                (CompiledGsgpSource::Compiled(cs1), CompiledGsgpSource::Compiled(cs2)) => {
+                    {
+                        let t1 = eval_compiled_slice_into_tile_avx2(cs1, ops, x, start, len, stack);
+                        if !matches!(cs1, CompiledSlice::Const(_)) {
+                            sigmoid_slice_avx2_fma(t1);
+                        }
+                    }
+                    let (slot0, rest) = stack.split_at_mut(1);
+                    let t2 = eval_compiled_slice_into_tile_avx2(cs2, ops, x, start, len, rest);
+                    if !matches!(cs2, CompiledSlice::Const(_)) {
+                        sigmoid_slice_avx2_fma(t2);
+                    }
+                    (slot0[0].0.as_ptr(), rest[0].0.as_ptr())
+                }
+            }
+        };
+
+        if use_sq_diff {
+            let y_ptr = y_opt.expect("y required when scoring").as_ptr();
+            two_tree_tile_sq_diff_avx2::<PRODUCT, CLAMP>(
+                p_ptr.add(start),
+                r1_ptr,
+                r2_ptr,
+                y_ptr.add(start),
+                ms,
+                dst_ptr.add(start),
+                len,
+                &mut sq_lanes,
+                &mut sq_tail,
+            );
+        } else {
+            two_tree_tile_avx2::<PRODUCT, CLAMP>(
+                p_ptr.add(start),
+                r1_ptr,
+                r2_ptr,
+                ms,
+                dst_ptr.add(start),
+                len,
+            );
+            if let Some(ref mut acc) = acc_opt {
+                let y = y_opt.expect("y required when scoring");
+                let written = std::slice::from_raw_parts(dst_ptr.add(start), len);
+                acc.push_tile_avx2::<false>(&y[start..end], written);
+            }
+        }
+        start = end;
+    }
+    if use_sq_diff {
+        if let Some(acc) = acc_opt {
+            acc.add_sq_diff_lanes(sq_lanes, sq_tail);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fused_one_tree_loop_avx2<const PRODUCT: bool, const CLAMP: bool>(
+    p_ptr: *const f64,
+    dst_ptr: *mut f64,
+    c1: CompiledGsgpSource<'_>,
+    ms: f64,
+    ops: &[RpnOp],
+    x: &Matrix,
+    y_opt: Option<&[f64]>,
+    mut acc_opt: Option<&mut TiledFitnessAcc>,
+    stack: &mut [AlignedTile],
+) {
+    let n = x.n_rows();
+    let use_sq_diff = acc_opt.as_ref().is_some_and(|a| a.is_sq_diff());
+    let mut sq_lanes = [0.0_f64; 4];
+    let mut sq_tail = 0.0_f64;
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(FUSED_TILE);
+        let end = start + len;
+        let r1_tile = eval_gsgp_src_tile_avx2(c1, false, ops, x, start, len, stack);
+        if use_sq_diff {
+            let y_ptr = y_opt.expect("y required when scoring").as_ptr();
+            one_tree_tile_sq_diff_avx2::<PRODUCT, CLAMP>(
+                p_ptr.add(start),
+                r1_tile.as_ptr(),
+                y_ptr.add(start),
+                ms,
+                dst_ptr.add(start),
+                len,
+                &mut sq_lanes,
+                &mut sq_tail,
+            );
+        } else {
+            one_tree_tile_avx2::<PRODUCT, CLAMP>(
+                p_ptr.add(start),
+                r1_tile.as_ptr(),
+                ms,
+                dst_ptr.add(start),
+                len,
+            );
+            if let Some(ref mut acc) = acc_opt {
+                let y = y_opt.expect("y required when scoring");
+                let written = std::slice::from_raw_parts(dst_ptr.add(start), len);
+                acc.push_tile_avx2::<false>(&y[start..end], written);
+            }
+        }
+        start = end;
+    }
+    if use_sq_diff {
+        if let Some(acc) = acc_opt {
+            acc.add_sq_diff_lanes(sq_lanes, sq_tail);
+        }
+    }
+}
+
+/// Single-pass L1-tiled fused GSGP geometric crossover + optional clamp + training fitness.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_and_crossover_fused(
+    target: GsgpCrossoverTarget<'_>,
+    r_src: GsgpTreeSource<'_>,
+    x_train: &Matrix,
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp: bool,
+    scratch: &mut EvalScratch,
+) -> Result<(Vec<f64>, f64)> {
+    let n = x_train.n_rows();
+    assert_same_len("eval_and_crossover_fused", n, y_true.len(), "y_true");
+    scratch.clear_ops();
+    let cr = match r_src {
+        GsgpTreeSource::Cached(s) => CompiledGsgpSource::Cached(s),
+        GsgpTreeSource::Expr(e) => {
+            CompiledGsgpSource::Compiled(scratch.compile_append(e, x_train.n_cols(), true)?)
+        }
+    };
+    scratch.ensure_tile_stack_pub(cr.stack_slots().max(1));
+    let (ops, stack) = scratch.ops_and_stack();
+
+    let supports_tiled = metric.supports_tiled_eval();
+    let mut acc = TiledFitnessAcc::new(metric);
+
+    let (mut out_buf, in_place, p1_slice_opt, p2_slice_opt) = match target {
+        GsgpCrossoverTarget::OutOfPlace { p1, p2, mut out } => {
+            assert_same_len("eval_and_crossover_fused", n, p1.len(), "p1");
+            assert_same_len("eval_and_crossover_fused", n, p2.len(), "p2");
+            out.clear();
+            out.reserve(n);
+            (out, 0, Some(p1), Some(p2))
+        }
+        GsgpCrossoverTarget::InPlaceP1 { p1, p2 } => {
+            assert_same_len("eval_and_crossover_fused", n, p1.len(), "p1");
+            assert_same_len("eval_and_crossover_fused", n, p2.len(), "p2");
+            (p1, 1, None, Some(p2))
+        }
+        GsgpCrossoverTarget::InPlaceP2 { p1, p2 } => {
+            assert_same_len("eval_and_crossover_fused", n, p1.len(), "p1");
+            assert_same_len("eval_and_crossover_fused", n, p2.len(), "p2");
+            (p2, 2, Some(p1), None)
+        }
+        GsgpCrossoverTarget::InPlaceSelf(p) => {
+            assert_same_len("eval_and_crossover_fused", n, p.len(), "p");
+            (p, 3, None, None)
+        }
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let done_avx2 = if has_avx2_fma() {
+        let dst_ptr = out_buf.as_mut_ptr();
+        let p1_ptr = match p1_slice_opt {
+            Some(s) => s.as_ptr(),
+            None => dst_ptr as *const f64,
+        };
+        let p2_ptr = match p2_slice_opt {
+            Some(s) => s.as_ptr(),
+            None => dst_ptr as *const f64,
+        };
+        // SAFETY: Runtime feature detection confirmed AVX2+FMA; out_buf has capacity >= n
+        // (and len == n when in-place).
+        unsafe {
+            if clamp {
+                fused_crossover_loop_avx2::<true>(
+                    p1_ptr,
+                    p2_ptr,
+                    dst_ptr,
+                    cr,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                );
+            } else {
+                fused_crossover_loop_avx2::<false>(
+                    p1_ptr,
+                    p2_ptr,
+                    dst_ptr,
+                    cr,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                );
+            }
+            if in_place == 0 {
+                out_buf.set_len(n);
+            }
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done_avx2 = false;
+
+    if !done_avx2 {
+        let mut start = 0usize;
+        while start < n {
+            let len = (n - start).min(FUSED_TILE);
+            let end = start + len;
+            let r_tile = eval_gsgp_src_tile_scalar(cr, true, ops, x_train, start, len, stack);
+            match in_place {
+                0 => {
+                    let s1 = &p1_slice_opt.unwrap()[start..end];
+                    let s2 = &p2_slice_opt.unwrap()[start..end];
+                    if clamp {
+                        out_buf.extend(
+                            s1.iter()
+                                .zip(s2)
+                                .zip(r_tile)
+                                .map(|((&a, &b), &r)| maybe_clamp::<true>(mix_crossover(a, b, r))),
+                        );
+                    } else {
+                        out_buf.extend(
+                            s1.iter()
+                                .zip(s2)
+                                .zip(r_tile)
+                                .map(|((&a, &b), &r)| mix_crossover(a, b, r)),
+                        );
+                    }
+                }
+                1 => {
+                    let s2 = &p2_slice_opt.unwrap()[start..end];
+                    for ((a, &b), &r) in out_buf[start..end].iter_mut().zip(s2).zip(r_tile) {
+                        let v = mix_crossover(*a, b, r);
+                        *a = if clamp {
+                            v.clamp(CLAMP_MIN, CLAMP_MAX)
+                        } else {
+                            v
+                        };
+                    }
+                }
+                2 => {
+                    let s1 = &p1_slice_opt.unwrap()[start..end];
+                    for ((b, &a), &r) in out_buf[start..end].iter_mut().zip(s1).zip(r_tile) {
+                        let v = mix_crossover(a, *b, r);
+                        *b = if clamp {
+                            v.clamp(CLAMP_MIN, CLAMP_MAX)
+                        } else {
+                            v
+                        };
+                    }
+                }
+                _ => {
+                    for (a, &r) in out_buf[start..end].iter_mut().zip(r_tile) {
+                        let v = mix_crossover(*a, *a, r);
+                        *a = if clamp {
+                            v.clamp(CLAMP_MIN, CLAMP_MAX)
+                        } else {
+                            v
+                        };
+                    }
+                }
+            }
+            if supports_tiled {
+                acc.push_tile(&y_true[start..end], &out_buf[start..end]);
+            }
+            start = end;
+        }
+    }
+
+    let fit = if supports_tiled {
+        acc.finish(n)
+            .unwrap_or_else(|| metric.evaluate(y_true, &out_buf))
+    } else {
+        metric.evaluate(y_true, &out_buf)
+    };
+    Ok((out_buf, fit))
+}
+
+/// Single-pass L1-tiled fused GSGP two-tree mutation + optional clamp + training fitness.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_and_two_tree_fused(
+    target: GsgpTarget<'_>,
+    r1_src: GsgpTreeSource<'_>,
+    r2_src: GsgpTreeSource<'_>,
+    ms: f64,
+    product: bool,
+    x_train: &Matrix,
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp: bool,
+    scratch: &mut EvalScratch,
+) -> Result<(Vec<f64>, f64)> {
+    let n = x_train.n_rows();
+    assert_same_len("eval_and_two_tree_fused", n, y_true.len(), "y_true");
+    scratch.clear_ops();
+    let c1 = match r1_src {
+        GsgpTreeSource::Cached(s) => {
+            assert_same_len("eval_and_two_tree_fused", n, s.len(), "r1_cached");
+            CompiledGsgpSource::Cached(s)
+        }
+        GsgpTreeSource::Expr(e) => {
+            CompiledGsgpSource::Compiled(scratch.compile_append(e, x_train.n_cols(), true)?)
+        }
+    };
+    let same_expr = match (r1_src, r2_src) {
+        (GsgpTreeSource::Expr(e1), GsgpTreeSource::Expr(e2)) => {
+            ExprKey::from_ref(e1) == ExprKey::from_ref(e2)
+        }
+        _ => false,
+    };
+    let c2 = if same_expr {
+        c1
+    } else {
+        match r2_src {
+            GsgpTreeSource::Cached(s) => {
+                assert_same_len("eval_and_two_tree_fused", n, s.len(), "r2_cached");
+                CompiledGsgpSource::Cached(s)
+            }
+            GsgpTreeSource::Expr(e) => {
+                CompiledGsgpSource::Compiled(scratch.compile_append(e, x_train.n_cols(), true)?)
+            }
+        }
+    };
+    let slots = c1.stack_slots().max(c2.stack_slots() + 1).max(2);
+    scratch.ensure_tile_stack_pub(slots);
+    let (ops, stack) = scratch.ops_and_stack();
+
+    let supports_tiled = metric.supports_tiled_eval();
+    let mut acc = TiledFitnessAcc::new(metric);
+
+    let (mut out_buf, parent_opt) = match target {
+        GsgpTarget::OutOfPlace { parent, mut out } => {
+            assert_same_len("eval_and_two_tree_fused", n, parent.len(), "parent");
+            out.clear();
+            out.reserve(n);
+            (out, Some(parent))
+        }
+        GsgpTarget::InPlace(p) => {
+            assert_same_len("eval_and_two_tree_fused", n, p.len(), "parent");
+            (p, None)
+        }
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let done_avx2 = if has_avx2_fma() {
+        let dst_ptr = out_buf.as_mut_ptr();
+        let p_ptr = match parent_opt {
+            Some(p) => p.as_ptr(),
+            None => dst_ptr as *const f64,
+        };
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+        unsafe {
+            match (product, clamp) {
+                (true, true) => fused_two_tree_loop_avx2::<true, true>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+                (true, false) => fused_two_tree_loop_avx2::<true, false>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+                (false, true) => fused_two_tree_loop_avx2::<false, true>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+                (false, false) => fused_two_tree_loop_avx2::<false, false>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+            }
+            if parent_opt.is_some() {
+                out_buf.set_len(n);
+            }
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done_avx2 = false;
+
+    if !done_avx2 {
+        let mut start = 0usize;
+        while start < n {
+            let len = (n - start).min(FUSED_TILE);
+            let end = start + len;
+            let (r1_tile, r2_tile): (&[f64], &[f64]) = if same_expr {
+                let t = eval_gsgp_src_tile_scalar(c1, true, ops, x_train, start, len, stack);
+                (t, t)
+            } else {
+                match (c1, c2) {
+                    (CompiledGsgpSource::Cached(s1), CompiledGsgpSource::Cached(s2)) => {
+                        (&s1[start..end], &s2[start..end])
+                    }
+                    (CompiledGsgpSource::Cached(s1), CompiledGsgpSource::Compiled(cs2)) => {
+                        let t2 =
+                            eval_compiled_slice_into_tile(cs2, ops, x_train, start, len, stack);
+                        if !matches!(cs2, CompiledSlice::Const(_)) {
+                            sigmoid_slice_in_place(t2);
+                        }
+                        (&s1[start..end], &stack[0].0[..len])
+                    }
+                    (CompiledGsgpSource::Compiled(cs1), CompiledGsgpSource::Cached(s2)) => {
+                        let t1 =
+                            eval_compiled_slice_into_tile(cs1, ops, x_train, start, len, stack);
+                        if !matches!(cs1, CompiledSlice::Const(_)) {
+                            sigmoid_slice_in_place(t1);
+                        }
+                        (&stack[0].0[..len], &s2[start..end])
+                    }
+                    (CompiledGsgpSource::Compiled(cs1), CompiledGsgpSource::Compiled(cs2)) => {
+                        {
+                            let t1 =
+                                eval_compiled_slice_into_tile(cs1, ops, x_train, start, len, stack);
+                            if !matches!(cs1, CompiledSlice::Const(_)) {
+                                sigmoid_slice_in_place(t1);
+                            }
+                        }
+                        let (slot0, rest) = stack.split_at_mut(1);
+                        let t2 = eval_compiled_slice_into_tile(cs2, ops, x_train, start, len, rest);
+                        if !matches!(cs2, CompiledSlice::Const(_)) {
+                            sigmoid_slice_in_place(t2);
+                        }
+                        (&slot0[0].0[..len], &rest[0].0[..len])
+                    }
+                }
+            };
+            if let Some(parent) = parent_opt {
+                let p_s = &parent[start..end];
+                for ((&p, &a), &b) in p_s.iter().zip(r1_tile).zip(r2_tile) {
+                    let raw = if product {
+                        prod_two_tree_step(p, a, b, ms)
+                    } else {
+                        std_two_tree_step(p, a, b, ms)
+                    };
+                    out_buf.push(if clamp {
+                        raw.clamp(CLAMP_MIN, CLAMP_MAX)
+                    } else {
+                        raw
+                    });
+                }
+            } else {
+                for ((p, &a), &b) in out_buf[start..end].iter_mut().zip(r1_tile).zip(r2_tile) {
+                    let raw = if product {
+                        prod_two_tree_step(*p, a, b, ms)
+                    } else {
+                        std_two_tree_step(*p, a, b, ms)
+                    };
+                    *p = if clamp {
+                        raw.clamp(CLAMP_MIN, CLAMP_MAX)
+                    } else {
+                        raw
+                    };
+                }
+            }
+            if supports_tiled {
+                acc.push_tile(&y_true[start..end], &out_buf[start..end]);
+            }
+            start = end;
+        }
+    }
+
+    let fit = if supports_tiled {
+        acc.finish(n)
+            .unwrap_or_else(|| metric.evaluate(y_true, &out_buf))
+    } else {
+        metric.evaluate(y_true, &out_buf)
+    };
+    Ok((out_buf, fit))
+}
+
+/// Single-pass L1-tiled fused GSGP one-tree mutation + optional clamp + training fitness.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_and_one_tree_fused(
+    target: GsgpTarget<'_>,
+    r1_src: GsgpTreeSource<'_>,
+    ms: f64,
+    product: bool,
+    x_train: &Matrix,
+    y_true: &[f64],
+    metric: &PreparedMetric<'_>,
+    clamp: bool,
+    scratch: &mut EvalScratch,
+) -> Result<(Vec<f64>, f64)> {
+    let n = x_train.n_rows();
+    assert_same_len("eval_and_one_tree_fused", n, y_true.len(), "y_true");
+    scratch.clear_ops();
+    let c1 = match r1_src {
+        GsgpTreeSource::Cached(s) => CompiledGsgpSource::Cached(s),
+        GsgpTreeSource::Expr(e) => {
+            CompiledGsgpSource::Compiled(scratch.compile_append(e, x_train.n_cols(), false)?)
+        }
+    };
+    scratch.ensure_tile_stack_pub(c1.stack_slots().max(1));
+    let (ops, stack) = scratch.ops_and_stack();
+
+    let supports_tiled = metric.supports_tiled_eval();
+    let mut acc = TiledFitnessAcc::new(metric);
+
+    let (mut out_buf, parent_opt) = match target {
+        GsgpTarget::OutOfPlace { parent, mut out } => {
+            assert_same_len("eval_and_one_tree_fused", n, parent.len(), "parent");
+            out.clear();
+            out.reserve(n);
+            (out, Some(parent))
+        }
+        GsgpTarget::InPlace(p) => {
+            assert_same_len("eval_and_one_tree_fused", n, p.len(), "parent");
+            (p, None)
+        }
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let done_avx2 = if has_avx2_fma() {
+        let dst_ptr = out_buf.as_mut_ptr();
+        let p_ptr = match parent_opt {
+            Some(p) => p.as_ptr(),
+            None => dst_ptr as *const f64,
+        };
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+        unsafe {
+            match (product, clamp) {
+                (true, true) => fused_one_tree_loop_avx2::<true, true>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+                (true, false) => fused_one_tree_loop_avx2::<true, false>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+                (false, true) => fused_one_tree_loop_avx2::<false, true>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+                (false, false) => fused_one_tree_loop_avx2::<false, false>(
+                    p_ptr,
+                    dst_ptr,
+                    c1,
+                    ms,
+                    ops,
+                    x_train,
+                    Some(y_true),
+                    supports_tiled.then_some(&mut acc),
+                    stack,
+                ),
+            }
+            if parent_opt.is_some() {
+                out_buf.set_len(n);
+            }
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done_avx2 = false;
+
+    if !done_avx2 {
+        let mut start = 0usize;
+        while start < n {
+            let len = (n - start).min(FUSED_TILE);
+            let end = start + len;
+            let r1_tile = eval_gsgp_src_tile_scalar(c1, false, ops, x_train, start, len, stack);
+            if let Some(parent) = parent_opt {
+                for (&p, &r) in parent[start..end].iter().zip(r1_tile) {
+                    let raw = if product {
+                        prod_one_tree_step(p, r, ms)
+                    } else {
+                        std_one_tree_step(p, r, ms)
+                    };
+                    out_buf.push(if clamp {
+                        raw.clamp(CLAMP_MIN, CLAMP_MAX)
+                    } else {
+                        raw
+                    });
+                }
+            } else {
+                for (p, &r) in out_buf[start..end].iter_mut().zip(r1_tile) {
+                    let raw = if product {
+                        prod_one_tree_step(*p, r, ms)
+                    } else {
+                        std_one_tree_step(*p, r, ms)
+                    };
+                    *p = if clamp {
+                        raw.clamp(CLAMP_MIN, CLAMP_MAX)
+                    } else {
+                        raw
+                    };
+                }
+            }
+            if supports_tiled {
+                acc.push_tile(&y_true[start..end], &out_buf[start..end]);
+            }
+            start = end;
+        }
+    }
+
+    let fit = if supports_tiled {
+        acc.finish(n)
+            .unwrap_or_else(|| metric.evaluate(y_true, &out_buf))
+    } else {
+        metric.evaluate(y_true, &out_buf)
+    };
+    Ok((out_buf, fit))
+}
+
+/// Single-pass L1-tiled fused GSGP crossover into `out` without fitness scoring (eager test / DAG).
+pub(super) fn eval_and_crossover_only(
+    p1: &[f64],
+    p2: &[f64],
+    r_src: GsgpTreeSource<'_>,
+    x: &Matrix,
+    clamp: bool,
+    scratch: &mut EvalScratch,
+    out: &mut Vec<f64>,
+) -> Result<()> {
+    let n = x.n_rows();
+    assert_same_len("eval_and_crossover_only", n, p1.len(), "p1");
+    assert_same_len("eval_and_crossover_only", n, p2.len(), "p2");
+    scratch.clear_ops();
+    let cr = match r_src {
+        GsgpTreeSource::Cached(s) => CompiledGsgpSource::Cached(s),
+        GsgpTreeSource::Expr(e) => {
+            CompiledGsgpSource::Compiled(scratch.compile_append(e, x.n_cols(), true)?)
+        }
+    };
+    scratch.ensure_tile_stack_pub(cr.stack_slots().max(1));
+    let (ops, stack) = scratch.ops_and_stack();
+    out.clear();
+    out.reserve(n);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime feature detection confirmed AVX2+FMA; capacity >= n.
+        unsafe {
+            if clamp {
+                fused_crossover_loop_avx2::<true>(
+                    p1.as_ptr(),
+                    p2.as_ptr(),
+                    out.as_mut_ptr(),
+                    cr,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                );
+            } else {
+                fused_crossover_loop_avx2::<false>(
+                    p1.as_ptr(),
+                    p2.as_ptr(),
+                    out.as_mut_ptr(),
+                    cr,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                );
+            }
+            out.set_len(n);
+        }
+        return Ok(());
+    }
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(FUSED_TILE);
+        let end = start + len;
+        let r_tile = eval_gsgp_src_tile_scalar(cr, true, ops, x, start, len, stack);
+        for ((&a, &b), &r) in p1[start..end].iter().zip(&p2[start..end]).zip(r_tile) {
+            let v = mix_crossover(a, b, r);
+            out.push(if clamp {
+                v.clamp(CLAMP_MIN, CLAMP_MAX)
+            } else {
+                v
+            });
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+/// Single-pass L1-tiled fused GSGP two-tree mutation into `out` without fitness scoring.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_and_two_tree_only(
+    parent: &[f64],
+    r1_src: GsgpTreeSource<'_>,
+    r2_src: GsgpTreeSource<'_>,
+    ms: f64,
+    product: bool,
+    x: &Matrix,
+    clamp: bool,
+    scratch: &mut EvalScratch,
+    out: &mut Vec<f64>,
+) -> Result<()> {
+    let n = x.n_rows();
+    assert_same_len("eval_and_two_tree_only", n, parent.len(), "parent");
+    scratch.clear_ops();
+    let c1 = match r1_src {
+        GsgpTreeSource::Cached(s) => {
+            assert_same_len("eval_and_two_tree_only", n, s.len(), "r1_cached");
+            CompiledGsgpSource::Cached(s)
+        }
+        GsgpTreeSource::Expr(e) => {
+            CompiledGsgpSource::Compiled(scratch.compile_append(e, x.n_cols(), true)?)
+        }
+    };
+    let same_expr = match (r1_src, r2_src) {
+        (GsgpTreeSource::Expr(e1), GsgpTreeSource::Expr(e2)) => {
+            ExprKey::from_ref(e1) == ExprKey::from_ref(e2)
+        }
+        _ => false,
+    };
+    let c2 = if same_expr {
+        c1
+    } else {
+        match r2_src {
+            GsgpTreeSource::Cached(s) => {
+                assert_same_len("eval_and_two_tree_only", n, s.len(), "r2_cached");
+                CompiledGsgpSource::Cached(s)
+            }
+            GsgpTreeSource::Expr(e) => {
+                CompiledGsgpSource::Compiled(scratch.compile_append(e, x.n_cols(), true)?)
+            }
+        }
+    };
+    let slots = c1.stack_slots().max(c2.stack_slots() + 1).max(2);
+    scratch.ensure_tile_stack_pub(slots);
+    let (ops, stack) = scratch.ops_and_stack();
+    out.clear();
+    out.reserve(n);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime feature detection confirmed AVX2+FMA; capacity >= n.
+        unsafe {
+            match (product, clamp) {
+                (true, true) => fused_two_tree_loop_avx2::<true, true>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+                (true, false) => fused_two_tree_loop_avx2::<true, false>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+                (false, true) => fused_two_tree_loop_avx2::<false, true>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+                (false, false) => fused_two_tree_loop_avx2::<false, false>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    c2,
+                    same_expr,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+            }
+            out.set_len(n);
+        }
+        return Ok(());
+    }
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(FUSED_TILE);
+        let end = start + len;
+        let (r1_tile, r2_tile): (&[f64], &[f64]) = if same_expr {
+            let t = eval_gsgp_src_tile_scalar(c1, true, ops, x, start, len, stack);
+            (t, t)
+        } else {
+            match (c1, c2) {
+                (CompiledGsgpSource::Cached(s1), CompiledGsgpSource::Cached(s2)) => {
+                    (&s1[start..end], &s2[start..end])
+                }
+                (CompiledGsgpSource::Cached(s1), CompiledGsgpSource::Compiled(cs2)) => {
+                    let t2 = eval_compiled_slice_into_tile(cs2, ops, x, start, len, stack);
+                    if !matches!(cs2, CompiledSlice::Const(_)) {
+                        sigmoid_slice_in_place(t2);
+                    }
+                    (&s1[start..end], &stack[0].0[..len])
+                }
+                (CompiledGsgpSource::Compiled(cs1), CompiledGsgpSource::Cached(s2)) => {
+                    let t1 = eval_compiled_slice_into_tile(cs1, ops, x, start, len, stack);
+                    if !matches!(cs1, CompiledSlice::Const(_)) {
+                        sigmoid_slice_in_place(t1);
+                    }
+                    (&stack[0].0[..len], &s2[start..end])
+                }
+                (CompiledGsgpSource::Compiled(cs1), CompiledGsgpSource::Compiled(cs2)) => {
+                    {
+                        let t1 = eval_compiled_slice_into_tile(cs1, ops, x, start, len, stack);
+                        if !matches!(cs1, CompiledSlice::Const(_)) {
+                            sigmoid_slice_in_place(t1);
+                        }
+                    }
+                    let (slot0, rest) = stack.split_at_mut(1);
+                    let t2 = eval_compiled_slice_into_tile(cs2, ops, x, start, len, rest);
+                    if !matches!(cs2, CompiledSlice::Const(_)) {
+                        sigmoid_slice_in_place(t2);
+                    }
+                    (&slot0[0].0[..len], &rest[0].0[..len])
+                }
+            }
+        };
+        for ((&p, &a), &b) in parent[start..end].iter().zip(r1_tile).zip(r2_tile) {
+            let raw = if product {
+                prod_two_tree_step(p, a, b, ms)
+            } else {
+                std_two_tree_step(p, a, b, ms)
+            };
+            out.push(if clamp {
+                raw.clamp(CLAMP_MIN, CLAMP_MAX)
+            } else {
+                raw
+            });
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+/// Single-pass L1-tiled fused GSGP one-tree mutation into `out` without fitness scoring.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_and_one_tree_only(
+    parent: &[f64],
+    r1_src: GsgpTreeSource<'_>,
+    ms: f64,
+    product: bool,
+    x: &Matrix,
+    clamp: bool,
+    scratch: &mut EvalScratch,
+    out: &mut Vec<f64>,
+) -> Result<()> {
+    let n = x.n_rows();
+    assert_same_len("eval_and_one_tree_only", n, parent.len(), "parent");
+    scratch.clear_ops();
+    let c1 = match r1_src {
+        GsgpTreeSource::Cached(s) => CompiledGsgpSource::Cached(s),
+        GsgpTreeSource::Expr(e) => {
+            CompiledGsgpSource::Compiled(scratch.compile_append(e, x.n_cols(), false)?)
+        }
+    };
+    scratch.ensure_tile_stack_pub(c1.stack_slots().max(1));
+    let (ops, stack) = scratch.ops_and_stack();
+    out.clear();
+    out.reserve(n);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime feature detection confirmed AVX2+FMA; capacity >= n.
+        unsafe {
+            match (product, clamp) {
+                (true, true) => fused_one_tree_loop_avx2::<true, true>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+                (true, false) => fused_one_tree_loop_avx2::<true, false>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+                (false, true) => fused_one_tree_loop_avx2::<false, true>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+                (false, false) => fused_one_tree_loop_avx2::<false, false>(
+                    parent.as_ptr(),
+                    out.as_mut_ptr(),
+                    c1,
+                    ms,
+                    ops,
+                    x,
+                    None,
+                    None,
+                    stack,
+                ),
+            }
+            out.set_len(n);
+        }
+        return Ok(());
+    }
+    let mut start = 0usize;
+    while start < n {
+        let len = (n - start).min(FUSED_TILE);
+        let end = start + len;
+        let r1_tile = eval_gsgp_src_tile_scalar(c1, false, ops, x, start, len, stack);
+        for (&p, &r) in parent[start..end].iter().zip(r1_tile) {
+            let raw = if product {
+                prod_one_tree_step(p, r, ms)
+            } else {
+                std_one_tree_step(p, r, ms)
+            };
+            out.push(if clamp {
+                raw.clamp(CLAMP_MIN, CLAMP_MAX)
+            } else {
+                raw
+            });
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 pub(super) fn geometric_crossover_semantics_into(
     parent1: &[f64],
     parent2: &[f64],
@@ -70,6 +1680,22 @@ pub(super) fn geometric_crossover_semantics_into(
         "random_tree_logistic",
     );
     out.clear();
+    out.reserve(len);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA; capacity >= len.
+        unsafe {
+            crossover_tile_avx2::<false>(
+                parent1.as_ptr(),
+                parent2.as_ptr(),
+                random_tree_logistic.as_ptr(),
+                out.as_mut_ptr(),
+                len,
+            );
+            out.set_len(len);
+        }
+        return;
+    }
     out.extend(
         parent1
             .iter()
@@ -255,6 +1881,7 @@ pub fn product_one_tree_mutation_semantics(parent: &[f64], r1: &[f64], ms: f64) 
     out
 }
 
+#[cfg(test)]
 pub(super) fn apply_two_tree_mutation_into(
     parent: &[f64],
     r1_logistic: &[f64],
@@ -270,6 +1897,7 @@ pub(super) fn apply_two_tree_mutation_into(
     }
 }
 
+#[cfg(test)]
 #[must_use]
 pub(super) fn apply_two_tree_mutation(
     parent: &[f64],
@@ -283,6 +1911,7 @@ pub(super) fn apply_two_tree_mutation(
     out
 }
 
+#[cfg(test)]
 pub(super) fn apply_one_tree_mutation_into(
     parent: &[f64],
     r1: &[f64],
@@ -297,6 +1926,7 @@ pub(super) fn apply_one_tree_mutation_into(
     }
 }
 
+#[cfg(test)]
 #[must_use]
 pub(super) fn apply_one_tree_mutation(
     parent: &[f64],
@@ -310,6 +1940,7 @@ pub(super) fn apply_one_tree_mutation(
 }
 
 /// Applies geometric crossover in place on one single-consumer parent buffer.
+#[cfg(test)]
 pub(super) fn apply_crossover_in_place(
     dst: &mut [f64],
     other: &[f64],
@@ -335,21 +1966,8 @@ pub(super) fn apply_crossover_in_place(
     }
 }
 
-/// Applies self-crossover (`parent1 == parent2`) in place, preserving bit-exact IEEE-754 rounding.
-pub(super) fn apply_self_crossover_in_place(parent: &mut [f64], random_tree_logistic: &[f64]) {
-    assert_same_len(
-        "apply_self_crossover_in_place",
-        parent.len(),
-        random_tree_logistic.len(),
-        "random_tree_logistic",
-    );
-    for (p, &r) in parent.iter_mut().zip(random_tree_logistic) {
-        let v = *p;
-        *p = mix_crossover(v, v, r);
-    }
-}
-
 /// Applies two-tree geometric mutation in place on a single-consumer parent buffer.
+#[cfg(test)]
 pub(super) fn apply_two_tree_in_place(
     parent: &mut [f64],
     r1_logistic: &[f64],
@@ -382,6 +2000,7 @@ pub(super) fn apply_two_tree_in_place(
 }
 
 /// Applies one-tree geometric mutation in place on a single-consumer parent buffer.
+#[cfg(test)]
 pub(super) fn apply_one_tree_in_place(parent: &mut [f64], r1: &[f64], ms: f64, product: bool) {
     assert_same_len("apply_one_tree_in_place", parent.len(), r1.len(), "r1");
     if product {
@@ -395,6 +2014,7 @@ pub(super) fn apply_one_tree_in_place(parent: &mut [f64], r1: &[f64], ms: f64, p
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn eval_tiled_output<F>(
     len: usize,
@@ -428,6 +2048,7 @@ where
 }
 
 /// Computes geometric crossover semantics and evaluates training fitness in a single L1-tiled pass.
+#[cfg(test)]
 #[must_use]
 pub(super) fn apply_crossover_and_eval(
     parent1: &[f64],
@@ -469,6 +2090,7 @@ pub(super) fn apply_crossover_and_eval(
 }
 
 /// Computes two-tree geometric mutation semantics and evaluates training fitness in one L1-tiled pass.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(super) fn apply_two_tree_and_eval(
@@ -537,6 +2159,7 @@ pub(super) fn apply_two_tree_and_eval(
 }
 
 /// Computes one-tree geometric mutation semantics and evaluates training fitness in one L1-tiled pass.
+#[cfg(test)]
 #[must_use]
 pub(super) fn apply_one_tree_and_eval(
     parent: &[f64],

@@ -3,6 +3,7 @@
 mod block;
 mod config;
 mod engine;
+mod f32_engine;
 mod individual;
 mod population;
 

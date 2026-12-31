@@ -1,16 +1,21 @@
-use super::operators::{
-    apply_crossover_in_place, apply_one_tree_in_place, apply_one_tree_mutation_into,
-    apply_self_crossover_in_place, apply_two_tree_in_place, apply_two_tree_mutation_into,
-    crossover_size, geometric_crossover_semantics_into, one_tree_mutation_size,
-    two_tree_mutation_size,
-};
+use super::operators::{crossover_size, one_tree_mutation_size, two_tree_mutation_size};
+#[cfg(target_arch = "x86_64")]
+use super::operators::{crossover_tile_avx2, one_tree_tile_avx2, two_tree_tile_avx2};
 use crate::algorithms::common::FxHasher;
-use crate::fitness::evaluate_fitness;
+use crate::fitness::{evaluate_fitness, EVAL_TILE};
 use crate::fs_io::{load_json, opt_f64_serde, save_json_atomic};
-use crate::functions::clamp_slice_in_place;
-use crate::tree::{EvalScratch, ExprNode};
+#[cfg(target_arch = "x86_64")]
+use crate::functions::sigmoid_slice_avx2_fma;
+use crate::functions::{has_avx2_fma, sigmoid_slice_in_place};
+use crate::tree::{
+    eval_compiled_slice_into_tile, eval_compiled_slice_readonly, AlignedTile, CompiledSlice,
+    EvalScratch, ExprKey, ExprNode, RpnOp,
+};
+#[cfg(target_arch = "x86_64")]
+use crate::tree::{eval_compiled_slice_into_tile_avx2, eval_compiled_slice_readonly_avx2};
 use crate::types::{FitnessMetric, Matrix, Result, SlimError, CLAMP_MAX, CLAMP_MIN};
 use crate::utils::check_n_features;
+use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -22,7 +27,9 @@ type FxBuildHasher = BuildHasherDefault<FxHasher>;
 
 /// Maximum number of DAG nodes accepted when deserializing a [`GsgpTree`].
 const MAX_DAG_NODES: usize = 2_000_000;
-const MAX_RECYCLED_DAG_BUFS: usize = 32;
+const TILE: usize = EVAL_TILE;
+const PARALLEL_PREDICT_MIN_ROWS: usize = 32_768;
+const PARALLEL_PREDICT_CHUNK: usize = 4_096;
 
 /// Shared DAG handle representing a reconstructible GSGP expression.
 pub type GsgpStructure = Arc<GsgpNode>;
@@ -305,13 +312,24 @@ impl GsgpTree {
         x: &Matrix,
         scratch: &mut EvalScratch,
     ) -> Result<Vec<f64>> {
+        self.predict_with_pool(x, scratch, None)
+    }
+
+    /// Evaluates the reconstructed GSGP DAG on `x` using L1 row-tiling and optional parallel
+    /// row-chunking on large datasets (0.0 ULP bit-exact to sequential evaluation).
+    pub(super) fn predict_with_pool(
+        &self,
+        x: &Matrix,
+        scratch: &mut EvalScratch,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Vec<f64>> {
         let Some(root) = &self.structure else {
             return Err(SlimError::PredictionUnavailable(
                 "reconstruct was set to false; predict() is unavailable",
             ));
         };
         check_n_features(self.n_features, x)?;
-        predict_dag_with_stats(root, x, scratch, self.clamped).map(|(values, _)| values)
+        predict_dag_with_stats_pool(root, x, scratch, self.clamped, pool).map(|(values, _)| values)
     }
 
     /// Evaluates cached training or testing semantics against `y` and stores the fitness.
@@ -637,113 +655,116 @@ fn compute_dag_size(root: &Arc<GsgpNode>) -> (usize, usize) {
     *sizes.last().expect("DAG must contain root node")
 }
 
-#[inline]
-fn pop_or_alloc(recycled: &mut Vec<Vec<f64>>, n_rows: usize) -> Vec<f64> {
-    recycled.pop().unwrap_or_else(|| Vec::with_capacity(n_rows))
+#[derive(Clone, Copy)]
+enum CompiledDagOp {
+    Base {
+        dst: usize,
+        expr: CompiledSlice,
+    },
+    Crossover {
+        p1: usize,
+        p2: usize,
+        dst: usize,
+        r: CompiledSlice,
+    },
+    MutTwo {
+        p: usize,
+        dst: usize,
+        r1: CompiledSlice,
+        r2: CompiledSlice,
+        same: bool,
+        ms: f64,
+        product: bool,
+    },
+    MutOne {
+        p: usize,
+        dst: usize,
+        r1: CompiledSlice,
+        ms: f64,
+        product: bool,
+    },
 }
 
-#[inline]
-fn release_parent(
-    pid: usize,
-    consumers: &mut [usize],
-    slots: &mut [Option<Vec<f64>>],
-    live: &mut usize,
-    recycled: &mut Vec<Vec<f64>>,
-) {
-    consumers[pid] -= 1;
-    if consumers[pid] == 0 {
-        if let Some(buf) = slots[pid].take() {
-            *live -= 1;
-            if recycled.len() < MAX_RECYCLED_DAG_BUFS {
-                recycled.push(buf);
-            }
-        }
-    }
-}
-
-fn predict_dag_with_stats(
+fn compile_dag_program(
     root: &Arc<GsgpNode>,
-    x: &Matrix,
+    n_cols: usize,
     scratch: &mut EvalScratch,
-    clamped: bool,
-) -> Result<(Vec<f64>, usize)> {
+) -> Result<(Vec<CompiledDagOp>, usize, usize, usize, usize)> {
     let DagPlan {
         order,
         parents,
         mut consumers,
     } = build_dag_plan(root);
     let k = order.len();
-    let n_rows = x.n_rows();
-    let mut slots: Vec<Option<Vec<f64>>> = vec![None; k];
-    let mut recycled: Vec<Vec<f64>> = Vec::new();
-    let mut r1_buf = Vec::new();
-    let mut r2_buf = Vec::new();
+    scratch.clear_ops();
+
+    let mut compiled = Vec::with_capacity(k);
+    let mut slot_of = vec![0usize; k];
+    let mut free_slots: Vec<usize> = Vec::new();
+    let mut num_slots = 0usize;
     let mut live = 0usize;
     let mut peak_live = 0usize;
+    let mut max_expr_slots = 2usize;
+
+    let alloc_slot = |free: &mut Vec<usize>, count: &mut usize| -> usize {
+        if let Some(s) = free.pop() {
+            s
+        } else {
+            let s = *count;
+            *count += 1;
+            s
+        }
+    };
 
     for (id, (&node, &p_ids)) in order.iter().zip(&parents).enumerate() {
         match (node.as_ref(), p_ids) {
             (GsgpNode::Base(expr), DagParents::None) => {
-                let mut out = pop_or_alloc(&mut recycled, n_rows);
-                expr.eval_into(x, scratch, &mut out)?;
-                slots[id] = Some(out);
+                let c = scratch.compile_append(expr, n_cols, false)?;
+                max_expr_slots = max_expr_slots.max(c.stack_slots());
+                let dst = alloc_slot(&mut free_slots, &mut num_slots);
                 live += 1;
+                slot_of[id] = dst;
+                compiled.push(CompiledDagOp::Base { dst, expr: c });
             }
-            (GsgpNode::Crossover { random_tree, .. }, DagParents::Two(p1, p2)) => {
-                random_tree.eval_logistic_into(x, scratch, &mut r1_buf)?;
-                if p1 == p2 {
-                    if consumers[p1] == 2 {
-                        consumers[p1] = 0;
-                        let mut buf = slots[p1].take().expect("parent evaluated");
-                        apply_self_crossover_in_place(&mut buf, &r1_buf);
-                        if clamped {
-                            clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
-                        }
-                        slots[id] = Some(buf);
+            (GsgpNode::Crossover { random_tree, .. }, DagParents::Two(p1_id, p2_id)) => {
+                let cr = scratch.compile_append(random_tree, n_cols, true)?;
+                max_expr_slots = max_expr_slots.max(cr.stack_slots());
+                let s1 = slot_of[p1_id];
+                let s2 = slot_of[p2_id];
+                let dst = if p1_id == p2_id {
+                    if consumers[p1_id] == 2 {
+                        consumers[p1_id] = 0;
+                        s1
                     } else {
-                        let p = slots[p1].as_deref().expect("parent evaluated");
-                        let mut out = pop_or_alloc(&mut recycled, n_rows);
-                        geometric_crossover_semantics_into(p, p, &r1_buf, &mut out);
-                        if clamped {
-                            clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                        }
-                        consumers[p1] -= 2;
-                        slots[id] = Some(out);
+                        consumers[p1_id] -= 2;
                         live += 1;
+                        alloc_slot(&mut free_slots, &mut num_slots)
                     }
-                } else if consumers[p1] == 1 {
-                    consumers[p1] = 0;
-                    let mut buf = slots[p1].take().expect("p1 evaluated");
-                    let p2_sem = slots[p2].as_deref().expect("p2 evaluated");
-                    apply_crossover_in_place(&mut buf, p2_sem, &r1_buf, true);
-                    if clamped {
-                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
+                } else if consumers[p1_id] == 1 {
+                    consumers[p1_id] = 0;
+                    consumers[p2_id] -= 1;
+                    if consumers[p2_id] == 0 {
+                        free_slots.push(s2);
+                        live -= 1;
                     }
-                    release_parent(p2, &mut consumers, &mut slots, &mut live, &mut recycled);
-                    slots[id] = Some(buf);
-                } else if consumers[p2] == 1 {
-                    consumers[p2] = 0;
-                    let mut buf = slots[p2].take().expect("p2 evaluated");
-                    let p1_sem = slots[p1].as_deref().expect("p1 evaluated");
-                    apply_crossover_in_place(&mut buf, p1_sem, &r1_buf, false);
-                    if clamped {
-                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
-                    }
-                    consumers[p1] -= 1;
-                    slots[id] = Some(buf);
+                    s1
+                } else if consumers[p2_id] == 1 {
+                    consumers[p2_id] = 0;
+                    consumers[p1_id] -= 1;
+                    s2
                 } else {
-                    let p1_sem = slots[p1].as_deref().expect("p1 evaluated");
-                    let p2_sem = slots[p2].as_deref().expect("p2 evaluated");
-                    let mut out = pop_or_alloc(&mut recycled, n_rows);
-                    geometric_crossover_semantics_into(p1_sem, p2_sem, &r1_buf, &mut out);
-                    if clamped {
-                        clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                    }
-                    consumers[p1] -= 1;
-                    consumers[p2] -= 1;
-                    slots[id] = Some(out);
+                    consumers[p1_id] -= 1;
+                    consumers[p2_id] -= 1;
                     live += 1;
-                }
+                    alloc_slot(&mut free_slots, &mut num_slots)
+                };
+                slot_of[id] = dst;
+                compiled.push(CompiledDagOp::Crossover {
+                    p1: s1,
+                    p2: s2,
+                    dst,
+                    r: cr,
+                });
             }
             (
                 GsgpNode::MutationTwoTrees {
@@ -755,27 +776,35 @@ fn predict_dag_with_stats(
                 },
                 DagParents::One(pid),
             ) => {
-                r1.eval_logistic_into(x, scratch, &mut r1_buf)?;
-                r2.eval_logistic_into(x, scratch, &mut r2_buf)?;
-                if consumers[pid] == 1 {
-                    consumers[pid] = 0;
-                    let mut buf = slots[pid].take().expect("parent evaluated");
-                    apply_two_tree_in_place(&mut buf, &r1_buf, &r2_buf, *ms, *product);
-                    if clamped {
-                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
-                    }
-                    slots[id] = Some(buf);
+                let c1 = scratch.compile_append(r1, n_cols, true)?;
+                let same = ExprKey::from_ref(r1) == ExprKey::from_ref(r2);
+                let c2 = if same {
+                    c1
                 } else {
-                    let p = slots[pid].as_deref().expect("parent evaluated");
-                    let mut out = pop_or_alloc(&mut recycled, n_rows);
-                    apply_two_tree_mutation_into(p, &r1_buf, &r2_buf, *ms, *product, &mut out);
-                    if clamped {
-                        clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                    }
+                    scratch.compile_append(r2, n_cols, true)?
+                };
+                max_expr_slots = max_expr_slots
+                    .max(c1.stack_slots())
+                    .max(c2.stack_slots() + 1);
+                let sp = slot_of[pid];
+                let dst = if consumers[pid] == 1 {
+                    consumers[pid] = 0;
+                    sp
+                } else {
                     consumers[pid] -= 1;
-                    slots[id] = Some(out);
                     live += 1;
-                }
+                    alloc_slot(&mut free_slots, &mut num_slots)
+                };
+                slot_of[id] = dst;
+                compiled.push(CompiledDagOp::MutTwo {
+                    p: sp,
+                    dst,
+                    r1: c1,
+                    r2: c2,
+                    same,
+                    ms: *ms,
+                    product: *product,
+                });
             }
             (
                 GsgpNode::MutationOneTree {
@@ -783,38 +812,393 @@ fn predict_dag_with_stats(
                 },
                 DagParents::One(pid),
             ) => {
-                r1.eval_into(x, scratch, &mut r1_buf)?;
-                if consumers[pid] == 1 {
+                let c1 = scratch.compile_append(r1, n_cols, false)?;
+                max_expr_slots = max_expr_slots.max(c1.stack_slots());
+                let sp = slot_of[pid];
+                let dst = if consumers[pid] == 1 {
                     consumers[pid] = 0;
-                    let mut buf = slots[pid].take().expect("parent evaluated");
-                    apply_one_tree_in_place(&mut buf, &r1_buf, *ms, *product);
-                    if clamped {
-                        clamp_slice_in_place(&mut buf, CLAMP_MIN, CLAMP_MAX);
-                    }
-                    slots[id] = Some(buf);
+                    sp
                 } else {
-                    let p = slots[pid].as_deref().expect("parent evaluated");
-                    let mut out = pop_or_alloc(&mut recycled, n_rows);
-                    apply_one_tree_mutation_into(p, &r1_buf, *ms, *product, &mut out);
-                    if clamped {
-                        clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                    }
                     consumers[pid] -= 1;
-                    slots[id] = Some(out);
                     live += 1;
-                }
+                    alloc_slot(&mut free_slots, &mut num_slots)
+                };
+                slot_of[id] = dst;
+                compiled.push(CompiledDagOp::MutOne {
+                    p: sp,
+                    dst,
+                    r1: c1,
+                    ms: *ms,
+                    product: *product,
+                });
             }
             _ => unreachable!("DagParents variant matches GsgpNode variant"),
         }
         peak_live = peak_live.max(live);
     }
 
-    let result = slots[k - 1].take().expect("root node must be evaluated");
-    debug_assert!(
-        slots.iter().all(Option::is_none),
-        "all non-root DAG slots must be evicted"
+    let root_slot = slot_of[k - 1];
+    Ok((compiled, num_slots, root_slot, peak_live, max_expr_slots))
+}
+
+#[inline(always)]
+fn mix_xo_scalar(p1: f64, p2: f64, r: f64) -> f64 {
+    if r == 0.0 {
+        p2
+    } else if r == 1.0 {
+        p1
+    } else {
+        p1 * r + (1.0 - r) * p2
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_dag_range_scalar(
+    compiled: &[CompiledDagOp],
+    root_slot: usize,
+    clamped: bool,
+    ops: &[RpnOp],
+    x: &Matrix,
+    row_start: usize,
+    dst_out: &mut [f64],
+    dag_slots: &mut [AlignedTile],
+    expr_stack: &mut [AlignedTile],
+) {
+    let mut offset = 0usize;
+    while offset < dst_out.len() {
+        let len = (dst_out.len() - offset).min(TILE);
+        let start = row_start + offset;
+        for &node_op in compiled {
+            match node_op {
+                CompiledDagOp::Base { dst, expr } => {
+                    let s = eval_compiled_slice_readonly(expr, ops, x, start, len, expr_stack);
+                    dag_slots[dst].0[..len].copy_from_slice(s);
+                }
+                CompiledDagOp::Crossover { p1, p2, dst, r } => {
+                    let rt = eval_compiled_slice_into_tile(r, ops, x, start, len, expr_stack);
+                    if !matches!(r, CompiledSlice::Const(_)) {
+                        sigmoid_slice_in_place(rt);
+                    }
+                    let r_slice = &expr_stack[0].0[..len];
+                    for (i, &rv) in r_slice.iter().enumerate() {
+                        let v = mix_xo_scalar(dag_slots[p1].0[i], dag_slots[p2].0[i], rv);
+                        dag_slots[dst].0[i] = if clamped {
+                            v.clamp(CLAMP_MIN, CLAMP_MAX)
+                        } else {
+                            v
+                        };
+                    }
+                }
+                CompiledDagOp::MutTwo {
+                    p,
+                    dst,
+                    r1,
+                    r2,
+                    same,
+                    ms,
+                    product,
+                } => {
+                    {
+                        let t1 = eval_compiled_slice_into_tile(r1, ops, x, start, len, expr_stack);
+                        if !matches!(r1, CompiledSlice::Const(_)) {
+                            sigmoid_slice_in_place(t1);
+                        }
+                    }
+                    if same {
+                        let s1 = &expr_stack[0].0[..len];
+                        for (i, &s1v) in s1.iter().enumerate() {
+                            let pv = dag_slots[p].0[i];
+                            let diff = if s1v.is_finite() { 0.0 } else { f64::NAN };
+                            let sc = ms * diff;
+                            let v = if product { pv * (1.0 + sc) } else { pv + sc };
+                            dag_slots[dst].0[i] = if clamped {
+                                v.clamp(CLAMP_MIN, CLAMP_MAX)
+                            } else {
+                                v
+                            };
+                        }
+                    } else {
+                        let (slot0, rest) = expr_stack.split_at_mut(1);
+                        let t2 = eval_compiled_slice_into_tile(r2, ops, x, start, len, rest);
+                        if !matches!(r2, CompiledSlice::Const(_)) {
+                            sigmoid_slice_in_place(t2);
+                        }
+                        let s1 = &slot0[0].0[..len];
+                        let s2 = &rest[0].0[..len];
+                        for i in 0..len {
+                            let pv = dag_slots[p].0[i];
+                            let sc = ms * (s1[i] - s2[i]);
+                            let v = if product { pv * (1.0 + sc) } else { pv + sc };
+                            dag_slots[dst].0[i] = if clamped {
+                                v.clamp(CLAMP_MIN, CLAMP_MAX)
+                            } else {
+                                v
+                            };
+                        }
+                    }
+                }
+                CompiledDagOp::MutOne {
+                    p,
+                    dst,
+                    r1,
+                    ms,
+                    product,
+                } => {
+                    let s1 = eval_compiled_slice_readonly(r1, ops, x, start, len, expr_stack);
+                    for (i, &s1v) in s1.iter().enumerate() {
+                        let pv = dag_slots[p].0[i];
+                        let sc = ms * (1.0 - 2.0 / (1.0 + s1v.abs()));
+                        let v = if product { pv * (1.0 + sc) } else { pv + sc };
+                        dag_slots[dst].0[i] = if clamped {
+                            v.clamp(CLAMP_MIN, CLAMP_MAX)
+                        } else {
+                            v
+                        };
+                    }
+                }
+            }
+        }
+        dst_out[offset..offset + len].copy_from_slice(&dag_slots[root_slot].0[..len]);
+        offset += len;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_dag_range_avx2(
+    compiled: &[CompiledDagOp],
+    root_slot: usize,
+    clamped: bool,
+    ops: &[RpnOp],
+    x: &Matrix,
+    row_start: usize,
+    dst_out: &mut [f64],
+    dag_slots: &mut [AlignedTile],
+    expr_stack: &mut [AlignedTile],
+) {
+    let mut offset = 0usize;
+    while offset < dst_out.len() {
+        let len = (dst_out.len() - offset).min(TILE);
+        let start = row_start + offset;
+        for &node_op in compiled {
+            match node_op {
+                CompiledDagOp::Base { dst, expr } => {
+                    let s = eval_compiled_slice_readonly_avx2(expr, ops, x, start, len, expr_stack);
+                    dag_slots[dst].0[..len].copy_from_slice(s);
+                }
+                CompiledDagOp::Crossover { p1, p2, dst, r } => {
+                    let rt = eval_compiled_slice_into_tile_avx2(r, ops, x, start, len, expr_stack);
+                    if !matches!(r, CompiledSlice::Const(_)) {
+                        sigmoid_slice_avx2_fma(rt);
+                    }
+                    let slots_ptr = dag_slots.as_mut_ptr();
+                    let p1_ptr = std::ptr::addr_of!((*slots_ptr.add(p1)).0) as *const f64;
+                    let p2_ptr = std::ptr::addr_of!((*slots_ptr.add(p2)).0) as *const f64;
+                    let dst_ptr = std::ptr::addr_of_mut!((*slots_ptr.add(dst)).0) as *mut f64;
+                    if clamped {
+                        crossover_tile_avx2::<true>(
+                            p1_ptr,
+                            p2_ptr,
+                            expr_stack[0].0.as_ptr(),
+                            dst_ptr,
+                            len,
+                        );
+                    } else {
+                        crossover_tile_avx2::<false>(
+                            p1_ptr,
+                            p2_ptr,
+                            expr_stack[0].0.as_ptr(),
+                            dst_ptr,
+                            len,
+                        );
+                    }
+                }
+                CompiledDagOp::MutTwo {
+                    p,
+                    dst,
+                    r1,
+                    r2,
+                    same,
+                    ms,
+                    product,
+                } => {
+                    {
+                        let t1 =
+                            eval_compiled_slice_into_tile_avx2(r1, ops, x, start, len, expr_stack);
+                        if !matches!(r1, CompiledSlice::Const(_)) {
+                            sigmoid_slice_avx2_fma(t1);
+                        }
+                    }
+                    let (r1_ptr, r2_ptr) = if same {
+                        (expr_stack[0].0.as_ptr(), expr_stack[0].0.as_ptr())
+                    } else {
+                        let (slot0, rest) = expr_stack.split_at_mut(1);
+                        let t2 = eval_compiled_slice_into_tile_avx2(r2, ops, x, start, len, rest);
+                        if !matches!(r2, CompiledSlice::Const(_)) {
+                            sigmoid_slice_avx2_fma(t2);
+                        }
+                        (slot0[0].0.as_ptr(), rest[0].0.as_ptr())
+                    };
+                    let slots_ptr = dag_slots.as_mut_ptr();
+                    let p_ptr = std::ptr::addr_of!((*slots_ptr.add(p)).0) as *const f64;
+                    let dst_ptr = std::ptr::addr_of_mut!((*slots_ptr.add(dst)).0) as *mut f64;
+                    match (product, clamped) {
+                        (true, true) => two_tree_tile_avx2::<true, true>(
+                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
+                        ),
+                        (true, false) => two_tree_tile_avx2::<true, false>(
+                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
+                        ),
+                        (false, true) => two_tree_tile_avx2::<false, true>(
+                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
+                        ),
+                        (false, false) => two_tree_tile_avx2::<false, false>(
+                            p_ptr, r1_ptr, r2_ptr, ms, dst_ptr, len,
+                        ),
+                    }
+                }
+                CompiledDagOp::MutOne {
+                    p,
+                    dst,
+                    r1,
+                    ms,
+                    product,
+                } => {
+                    let s1 = eval_compiled_slice_readonly_avx2(r1, ops, x, start, len, expr_stack);
+                    let slots_ptr = dag_slots.as_mut_ptr();
+                    let p_ptr = std::ptr::addr_of!((*slots_ptr.add(p)).0) as *const f64;
+                    let dst_ptr = std::ptr::addr_of_mut!((*slots_ptr.add(dst)).0) as *mut f64;
+                    match (product, clamped) {
+                        (true, true) => {
+                            one_tree_tile_avx2::<true, true>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
+                        }
+                        (true, false) => {
+                            one_tree_tile_avx2::<true, false>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
+                        }
+                        (false, true) => {
+                            one_tree_tile_avx2::<false, true>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
+                        }
+                        (false, false) => {
+                            one_tree_tile_avx2::<false, false>(p_ptr, s1.as_ptr(), ms, dst_ptr, len)
+                        }
+                    }
+                }
+            }
+        }
+        dst_out[offset..offset + len].copy_from_slice(&dag_slots[root_slot].0[..len]);
+        offset += len;
+    }
+}
+
+#[cfg(test)]
+fn predict_dag_with_stats(
+    root: &Arc<GsgpNode>,
+    x: &Matrix,
+    scratch: &mut EvalScratch,
+    clamped: bool,
+) -> Result<(Vec<f64>, usize)> {
+    predict_dag_with_stats_pool(root, x, scratch, clamped, None)
+}
+
+fn predict_dag_with_stats_pool(
+    root: &Arc<GsgpNode>,
+    x: &Matrix,
+    scratch: &mut EvalScratch,
+    clamped: bool,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<(Vec<f64>, usize)> {
+    let n_rows = x.n_rows();
+    let (compiled, num_slots, root_slot, peak_live, max_expr_slots) =
+        compile_dag_program(root, x.n_cols(), scratch)?;
+    if n_rows == 0 {
+        return Ok((Vec::new(), peak_live));
+    }
+
+    let mut out = vec![0.0_f64; n_rows];
+    if let Some(tp) = pool.filter(|_| n_rows >= PARALLEL_PREDICT_MIN_ROWS) {
+        let (ops, _) = scratch.ops_and_stack();
+        let compiled_ref = compiled.as_slice();
+        tp.install(|| {
+            out.par_chunks_mut(PARALLEL_PREDICT_CHUNK)
+                .enumerate()
+                .for_each_init(
+                    || {
+                        (
+                            vec![AlignedTile([0.0; TILE]); num_slots],
+                            vec![AlignedTile([0.0; TILE]); max_expr_slots],
+                        )
+                    },
+                    |(dag_slots, expr_stack), (chunk_idx, dst_chunk)| {
+                        let row_start = chunk_idx * PARALLEL_PREDICT_CHUNK;
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2_fma() {
+                            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+                            unsafe {
+                                eval_dag_range_avx2(
+                                    compiled_ref,
+                                    root_slot,
+                                    clamped,
+                                    ops,
+                                    x,
+                                    row_start,
+                                    dst_chunk,
+                                    dag_slots,
+                                    expr_stack,
+                                );
+                            }
+                            return;
+                        }
+                        eval_dag_range_scalar(
+                            compiled_ref,
+                            root_slot,
+                            clamped,
+                            ops,
+                            x,
+                            row_start,
+                            dst_chunk,
+                            dag_slots,
+                            expr_stack,
+                        );
+                    },
+                );
+        });
+        return Ok((out, peak_live));
+    }
+
+    scratch.ensure_tile_stack_pub(max_expr_slots);
+    let (ops, expr_stack) = scratch.ops_and_stack();
+    let mut dag_slots = vec![AlignedTile([0.0; TILE]); num_slots];
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+        unsafe {
+            eval_dag_range_avx2(
+                &compiled,
+                root_slot,
+                clamped,
+                ops,
+                x,
+                0,
+                &mut out,
+                &mut dag_slots,
+                expr_stack,
+            );
+        }
+        return Ok((out, peak_live));
+    }
+    eval_dag_range_scalar(
+        &compiled,
+        root_slot,
+        clamped,
+        ops,
+        x,
+        0,
+        &mut out,
+        &mut dag_slots,
+        expr_stack,
     );
-    Ok((result, peak_live))
+    Ok((out, peak_live))
 }
 
 fn count_dag_nodes(root: &Arc<GsgpNode>) -> usize {

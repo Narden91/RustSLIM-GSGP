@@ -3,7 +3,7 @@ use crate::logger::CommonSettingsRecord;
 use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
-    Result, SlimError,
+    Precision, Result, SlimError,
 };
 use crate::utils::{
     validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
@@ -113,6 +113,8 @@ pub struct GsgpConfig {
     pub grow_terminal_prob: Option<f64>,
     /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs) instead of `tree_constants`.
     pub erc_range: Option<(f64, f64)>,
+    /// Working numerical precision used during evolutionary search (default: [`Precision::F64`]).
+    pub precision: Precision,
 }
 
 impl Default for GsgpConfig {
@@ -146,6 +148,7 @@ impl Default for GsgpConfig {
             early_stopping: EarlyStoppingConfig::default(),
             grow_terminal_prob: None,
             erc_range: None,
+            precision: Precision::F64,
         }
     }
 }
@@ -229,6 +232,8 @@ pub(super) struct GsgpSettingsExtra {
     grow_terminal_prob: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     erc_range: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Precision::is_default")]
+    precision: Precision,
     early_stopping: EarlyStoppingConfig,
 }
 
@@ -268,6 +273,7 @@ pub(super) fn settings_summary(
             fitness_sigma: config.fitness_function.sigma(),
             grow_terminal_prob: config.grow_terminal_prob,
             erc_range: config.erc_range,
+            precision: config.precision,
             early_stopping: config.early_stopping.clone(),
         },
     }

@@ -9,6 +9,74 @@ pub const CLAMP_MIN: f64 = -1e12;
 /// Upper bound applied when clamping evaluated tree and individual semantics.
 pub const CLAMP_MAX: f64 = 1e12;
 
+/// Numerical working precision used during evolutionary search evaluation and semantic storage.
+///
+/// [`Precision::F64`] (the default) uses double-precision IEEE-754 arithmetic everywhere and
+/// preserves bit-exact parity with v0.6.0. [`Precision::F32`] evaluates expressions and stores
+/// population semantic vectors in 32-bit `f32` (8-wide AVX2+FMA) while accumulating fitness
+/// reductions in `f64` and guarding SLIM deflation against cancellation, cutting semantic memory
+/// roughly in half and accelerating large-dataset evolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Precision {
+    /// Default 64-bit IEEE-754 double precision everywhere.
+    #[default]
+    F64,
+    /// Mixed precision: 32-bit `f32` evaluation/storage with `f64` fitness reduction.
+    F32,
+}
+
+impl Precision {
+    /// Returns `true` when `self` is the default [`Precision::F64`].
+    #[inline]
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::F64)
+    }
+
+    /// Returns the canonical lowercase identifier (`"f64"` or `"f32"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::F32 => "f32",
+        }
+    }
+
+    /// Size in bytes of one semantic scalar element (`8` for `F64`, `4` for `F32`).
+    #[inline]
+    #[must_use]
+    pub const fn scalar_bytes(self) -> usize {
+        match self {
+            Self::F64 => std::mem::size_of::<f64>(),
+            Self::F32 => std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+impl fmt::Display for Precision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Precision {
+    type Err = SlimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s.eq_ignore_ascii_case("f64") || s.eq_ignore_ascii_case("float64") {
+            Ok(Self::F64)
+        } else if s.eq_ignore_ascii_case("f32") || s.eq_ignore_ascii_case("float32") {
+            Ok(Self::F32)
+        } else {
+            Err(SlimError::InvalidConfig(format!(
+                "unknown precision '{s}'; expected f64 or f32"
+            )))
+        }
+    }
+}
+
 /// Library result alias.
 pub type Result<T> = std::result::Result<T, SlimError>;
 

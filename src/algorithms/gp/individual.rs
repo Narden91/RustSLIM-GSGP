@@ -82,6 +82,20 @@ impl GpIndividual {
         self
     }
 
+    /// Clones this individual for an unchanged fallback offspring copy, preserving its precomputed
+    /// `depth`, `node_count`, `fitness`, and `n_features` while clearing `test_fitness`.
+    #[must_use]
+    pub(super) fn clone_preserving_fitness(&self) -> Self {
+        Self {
+            expr: self.expr.clone(),
+            depth: self.depth,
+            node_count: self.node_count,
+            fitness: self.fitness,
+            test_fitness: None,
+            n_features: self.n_features,
+        }
+    }
+
     pub(super) fn check_n_features(&self, x: &Matrix) -> Result<()> {
         check_n_features(self.n_features, x)
     }

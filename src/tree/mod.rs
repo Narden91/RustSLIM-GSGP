@@ -1,5 +1,6 @@
 //! Expression trees, iterative serialization, initialization, and genetic operators.
 
+pub(crate) mod f32_eval;
 mod init;
 mod node;
 mod operators;
@@ -10,6 +11,12 @@ pub use init::{
     create_grow_random_tree_with_options, initialize_trees, initialize_trees_with_options,
     TreeGrowOptions, TreeSpec,
 };
+pub(crate) use node::{
+    eval_batch_prepared_fitness, eval_compiled_slice_into_tile, eval_compiled_slice_readonly,
+    AlignedTile, CompiledSlice, RpnOp,
+};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use node::{eval_compiled_slice_into_tile_avx2, eval_compiled_slice_readonly_avx2};
 pub use node::{EvalScratch, ExprKey, ExprNode};
 pub use operators::{
     crossover_trees, mutate_tree_node, mutate_tree_subtree, mutate_tree_subtree_with_options,

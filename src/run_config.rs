@@ -16,8 +16,8 @@ use crate::classification::{derive_model_seed_31bit, sha256_hex};
 use crate::fs_io::{load_json, read_bounded, save_json_atomic};
 use crate::tree::TreeGrowOptions;
 use crate::types::{
-    default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Result,
-    SlimError, SlimOperator, SlimVersion,
+    default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel,
+    Precision, Result, SlimError, SlimOperator, SlimVersion,
 };
 use crate::utils::{
     validate_ms_bounds, validate_probability, MAX_INIT_DEPTH, MAX_POP_SIZE, MAX_TOURNAMENT_SIZE,
@@ -1731,6 +1731,9 @@ pub struct SingleRunConfig {
     /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erc_range: Option<(f64, f64)>,
+    /// Working numerical precision for evolutionary search (`"f64"` default, or `"f32"`).
+    #[serde(default, skip_serializing_if = "Precision::is_default")]
+    pub precision: Precision,
 }
 
 fn is_fixed_threshold(strategy: &ThresholdStrategy) -> bool {
@@ -1791,6 +1794,8 @@ struct CanonicalExecutionParams<'a> {
     slim_informed_deflate: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     erc_range: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Precision::is_default")]
+    precision: Precision,
 }
 
 impl SingleRunConfig {
@@ -1835,6 +1840,7 @@ impl SingleRunConfig {
             slim_step_strategy: SlimStepStrategy::Uniform,
             slim_informed_deflate: false,
             erc_range: None,
+            precision: Precision::F64,
         }
     }
 
@@ -1880,6 +1886,7 @@ impl SingleRunConfig {
             slim_step_strategy: SlimStepStrategy::Uniform,
             slim_informed_deflate: false,
             erc_range: None,
+            precision: Precision::F64,
         }
     }
 
@@ -2376,6 +2383,7 @@ impl SingleRunConfig {
             slim_step_strategy,
             slim_informed_deflate,
             erc_range,
+            precision: self.precision,
         };
         let canonical = serde_json::to_string(&payload)?;
         Ok(sha256_hex(canonical.as_bytes()))
@@ -2443,6 +2451,7 @@ impl SingleRunConfig {
             informed_deflate: self.slim_informed_deflate,
             grow_terminal_prob: self.grow_terminal_prob,
             erc_range: self.erc_range,
+            precision: self.precision,
         })
     }
 
@@ -2502,6 +2511,7 @@ impl SingleRunConfig {
             early_stopping: self.early_stopping.clone(),
             grow_terminal_prob: self.grow_terminal_prob,
             erc_range: self.erc_range,
+            precision: self.precision,
         })
     }
 
@@ -2560,6 +2570,7 @@ impl SingleRunConfig {
             p_const_mutate: 0.0,
             const_mutate_sigma: 0.1,
             grow_terminal_prob: self.grow_terminal_prob,
+            precision: self.precision,
         })
     }
 
@@ -2782,6 +2793,9 @@ pub struct EvolutionaryDefaults {
     /// Optional `[lo, hi)` range for sampling continuous Ephemeral Random Constants (ERCs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erc_range: Option<(f64, f64)>,
+    /// Working numerical precision for evolutionary search (`"f64"` default, or `"f32"`).
+    #[serde(default, skip_serializing_if = "Precision::is_default")]
+    pub precision: Precision,
 }
 
 impl Default for EvolutionaryDefaults {
@@ -2818,6 +2832,7 @@ impl Default for EvolutionaryDefaults {
             slim_step_strategy: SlimStepStrategy::Uniform,
             slim_informed_deflate: false,
             erc_range: None,
+            precision: Precision::F64,
         }
     }
 }
@@ -3525,6 +3540,7 @@ impl<'a> CampaignExpandState<'a> {
             },
             slim_informed_deflate: dedupe_key.method == MethodKind::Slim && d.slim_informed_deflate,
             erc_range: d.erc_range,
+            precision: d.precision,
         })
     }
 

@@ -3,7 +3,7 @@ use crate::logger::CommonSettingsRecord;
 use crate::tree::TreeGrowOptions;
 use crate::types::{
     default_constants, FitnessKind, FitnessMetric, FunctionOp, InitializerKind, LogLevel, Matrix,
-    Result, SlimError,
+    Precision, Result, SlimError,
 };
 use crate::utils::{
     validate_common_inputs, validate_fitness_direction, validate_fitness_targets,
@@ -75,6 +75,8 @@ pub struct GpConfig {
     pub const_mutate_sigma: f64,
     /// Optional override for recursive terminal-selection probability in `Grow` trees (`None` preserves legacy proportion).
     pub grow_terminal_prob: Option<f64>,
+    /// Working numerical precision used during evolutionary evaluation (default: [`Precision::F64`]).
+    pub precision: Precision,
 }
 
 impl Default for GpConfig {
@@ -109,6 +111,7 @@ impl Default for GpConfig {
             p_const_mutate: 0.0,
             const_mutate_sigma: 0.1,
             grow_terminal_prob: None,
+            precision: Precision::F64,
         }
     }
 }
@@ -223,6 +226,8 @@ pub(super) struct GpSettingsExtra {
     const_mutate_sigma: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grow_terminal_prob: Option<f64>,
+    #[serde(skip_serializing_if = "Precision::is_default")]
+    precision: Precision,
     early_stopping: EarlyStoppingConfig,
 }
 
@@ -263,6 +268,7 @@ pub(super) fn settings_record(
             p_const_mutate: config.p_const_mutate,
             const_mutate_sigma: (config.p_const_mutate > 0.0).then_some(config.const_mutate_sigma),
             grow_terminal_prob: config.grow_terminal_prob,
+            precision: config.precision,
             early_stopping: config.early_stopping.clone(),
         },
     }

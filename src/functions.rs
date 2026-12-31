@@ -54,6 +54,71 @@ pub fn bound_value(val: f64, lower: f64, upper: f64) -> f64 {
     val.clamp(lower, upper)
 }
 
+/// Returns `true` on `x86_64` CPUs supporting both AVX2 and FMA3 at runtime.
+#[inline(always)]
+pub(crate) fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Bit-exact IEEE-754 clamp on 4 `f64` lanes (`x.clamp(lo, hi)`).
+///
+/// Places `x` in the second operand of both `_mm256_min_pd` and `_mm256_max_pd` so `NaN`
+/// propagates as `NaN` and `-0.0`/`+0.0` sign bits match Rust's `f64::clamp` identically.
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`, and `lo <= hi` (neither `NaN`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn clamp_vec_avx2(
+    x: std::arch::x86_64::__m256d,
+    lo: std::arch::x86_64::__m256d,
+    hi: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::{_mm256_max_pd, _mm256_min_pd};
+    _mm256_max_pd(lo, _mm256_min_pd(hi, x))
+}
+
+/// AVX2+FMA 2x-unrolled in-place slice clamp (`vals[i] = vals[i].clamp(lower, upper)`).
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`, and `lower <= upper` (neither `NaN`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn clamp_slice_in_place_avx2(vals: &mut [f64], lower: f64, upper: f64) {
+    use std::arch::x86_64::{_mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    let n = vals.len();
+    let ptr = vals.as_mut_ptr();
+    let lo = _mm256_set1_pd(lower);
+    let hi = _mm256_set1_pd(upper);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x0 = _mm256_loadu_pd(ptr.add(i));
+        let x1 = _mm256_loadu_pd(ptr.add(i + 4));
+        _mm256_storeu_pd(ptr.add(i), clamp_vec_avx2(x0, lo, hi));
+        _mm256_storeu_pd(ptr.add(i + 4), clamp_vec_avx2(x1, lo, hi));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let x0 = _mm256_loadu_pd(ptr.add(i));
+        _mm256_storeu_pd(ptr.add(i), clamp_vec_avx2(x0, lo, hi));
+        i += 4;
+    }
+    while i < n {
+        *ptr.add(i) = (*ptr.add(i)).clamp(lower, upper);
+        i += 1;
+    }
+}
+
 /// Clamps every element of `vals` in place to `[lower, upper]`.
 ///
 /// # Panics
@@ -65,6 +130,17 @@ pub fn clamp_slice_in_place(vals: &mut [f64], lower: f64, upper: f64) {
         lower <= upper,
         "clamp bounds must satisfy lower <= upper and not be NaN (got {lower}, {upper})"
     );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support, and
+            // the assertion above verified `lower <= upper` (neither NaN).
+            unsafe {
+                clamp_slice_in_place_avx2(vals, lower, upper);
+            }
+            return;
+        }
+    }
     for v in vals {
         *v = v.clamp(lower, upper);
     }
@@ -91,18 +167,18 @@ pub fn sigmoid(x: f64) -> f64 {
 
 /// Applies the logistic sigmoid `1 / (1 + exp(-x))` to every element of `vals` in place.
 ///
-/// Uses an AVX2+FMA 4-wide Cody-Waite + Estrin polynomial kernel on `x86_64` when supported
-/// at runtime (max absolute error `<= 2e-15`). Each lane whose input lies outside
-/// `(-708, 37)` or is `NaN` takes the scalar [`sigmoid`] instead. The result for an element
-/// depends only on its own value, not on its position or its neighbours, so it is the same for
-/// any slice length, tiling or thread count. It can differ by a few ulp between CPUs with and
-/// without AVX2+FMA, because the fallback is the scalar [`sigmoid`].
+/// Uses a branchless AVX2+FMA 4-wide Cody-Waite + Estrin polynomial kernel on `x86_64` when
+/// supported at runtime (max absolute error `<= 2e-15`). Lanes with `x >= 37.0` saturate to
+/// `1.0`, lanes with `x <= -708.0` flush to `0.0` (max error `<= 3.31e-308`), and `NaN`
+/// propagates as `NaN`. The result for an element depends only on its own value, not on its
+/// position or its neighbours, so it is the same for any slice length, tiling or thread count.
+/// It can differ by a few ulp between CPUs with and without AVX2+FMA, because the fallback is
+/// the scalar [`sigmoid`].
 #[inline]
 pub fn sigmoid_slice_in_place(vals: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if has_avx2_fma() {
             // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
             unsafe {
                 sigmoid_slice_avx2_fma(vals);
@@ -136,15 +212,25 @@ pub(crate) fn scaled_sigmoid_clamped_into<const CLAMP: bool>(
         src.len(),
         dst.len()
     );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support, and
+            // `src.len() == dst.len()` was just asserted.
+            unsafe {
+                scaled_sigmoid_clamped_into_avx2::<CLAMP>(src, sigma, dst);
+            }
+            return;
+        }
+    }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         let v = if CLAMP {
             s.clamp(CLAMP_MIN, CLAMP_MAX)
         } else {
             s
         };
-        *d = v * sigma;
+        *d = sigmoid(v * sigma);
     }
-    sigmoid_slice_in_place(dst);
 }
 
 /// Computes `sigmoid(src[i] * sigma)` into `dst` using the vectorized sigmoid kernel.
@@ -157,131 +243,164 @@ pub(crate) fn scaled_sigmoid_slice_into(src: &[f64], sigma: f64, dst: &mut [f64]
     scaled_sigmoid_clamped_into::<false>(src, sigma, dst);
 }
 
-/// AVX2+FMA 4-wide logistic sigmoid kernel over `vals`.
+/// Branchless AVX2+FMA 4-wide logistic sigmoid over one `__m256d` register.
+///
+/// Matches the degree-12 Estrin fast path bit-for-bit on `(-708.0, 37.0)`, saturates `x >= 37.0`
+/// (including `+Inf`) to `1.0`, flushes `x <= -708.0` (including `-Inf`) to `+0.0`, and
+/// propagates `NaN`.
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports both `avx2` and `fma` instructions.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn sigmoid_vec_avx2(x: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_cmp_pd,
+        _mm256_cvtepi32_epi64, _mm256_cvtpd_epi32, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_fnmadd_pd, _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_slli_epi64, _mm256_sub_pd, _mm_add_epi32, _mm_set1_epi32, _CMP_GE_OQ, _CMP_LE_OQ,
+        _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+    };
+
+    const INV_LN2: f64 = std::f64::consts::LOG2_E;
+    // Two-part Cody-Waite split of ln(2): ln2_hi + ln2_lo = ln(2) to ~110 bits.
+    // Computed at runtime via f64::from_bits for MSRV 1.80 compatibility.
+    const LN2_HI_BITS: u64 = 0x3fe6_2e42_fefa_39ef;
+    const LN2_LO_BITS: u64 = 0x3c7a_bc9e_3b39_803f;
+
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let lo_bound = _mm256_set1_pd(-708.0);
+    let hi_bound = _mm256_set1_pd(37.0);
+    let ln2_hi = _mm256_set1_pd(f64::from_bits(LN2_HI_BITS));
+    let ln2_lo = _mm256_set1_pd(f64::from_bits(LN2_LO_BITS));
+    let bias = _mm_set1_epi32(1023);
+
+    let z = _mm256_sub_pd(zero, x);
+    let k = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_pd(
+        z,
+        _mm256_set1_pd(INV_LN2),
+    ));
+    let r = _mm256_fnmadd_pd(k, ln2_lo, _mm256_fnmadd_pd(k, ln2_hi, z));
+
+    // Estrin degree-12 polynomial evaluation for exp(r) on |r| <= ln(2)/2 (trunc <= 1.7e-16).
+    let r2 = _mm256_mul_pd(r, r);
+    let r4 = _mm256_mul_pd(r2, r2);
+    let r8 = _mm256_mul_pd(r4, r4);
+
+    let p01 = _mm256_add_pd(one, r);
+    let p23 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 6.0), r, _mm256_set1_pd(0.5));
+    let p45 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 120.0), r, _mm256_set1_pd(1.0 / 24.0));
+    let p67 = _mm256_fmadd_pd(
+        _mm256_set1_pd(1.0 / 5_040.0),
+        r,
+        _mm256_set1_pd(1.0 / 720.0),
+    );
+    let p89 = _mm256_fmadd_pd(
+        _mm256_set1_pd(1.0 / 362_880.0),
+        r,
+        _mm256_set1_pd(1.0 / 40_320.0),
+    );
+    let p1011 = _mm256_fmadd_pd(
+        _mm256_set1_pd(1.0 / 39_916_800.0),
+        r,
+        _mm256_set1_pd(1.0 / 3_628_800.0),
+    );
+
+    let p03 = _mm256_fmadd_pd(p23, r2, p01);
+    let p47 = _mm256_fmadd_pd(p67, r2, p45);
+    let p1012 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 479_001_600.0), r2, p1011);
+
+    let p07 = _mm256_fmadd_pd(p47, r4, p03);
+    let p812 = _mm256_fmadd_pd(p1012, r2, p89);
+    let poly = _mm256_fmadd_pd(p812, r8, p07);
+
+    let ki = _mm256_cvtpd_epi32(k);
+    let exp_i64 = _mm256_cvtepi32_epi64(_mm_add_epi32(ki, bias));
+    let pow2k = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(exp_i64));
+
+    let exp_neg_x = _mm256_mul_pd(poly, pow2k);
+    let sig = _mm256_div_pd(one, _mm256_add_pd(one, exp_neg_x));
+
+    // Branchless endpoint saturation eliminates TAGE branch mispredict cliffs on extreme tree outputs.
+    let is_hi = _mm256_cmp_pd::<_CMP_GE_OQ>(x, hi_bound);
+    let is_lo = _mm256_cmp_pd::<_CMP_LE_OQ>(x, lo_bound);
+    _mm256_andnot_pd(is_lo, _mm256_blendv_pd(sig, one, is_hi))
+}
+
+/// Branchless AVX2+FMA 4-wide logistic sigmoid kernel over `vals` in place.
 ///
 /// # Safety
 ///
 /// Caller must ensure the current CPU supports both `avx2` and `fma` instructions.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_and_pd, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cvtepi32_epi64,
-        _mm256_cvtpd_epi32, _mm256_div_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd,
-        _mm256_movemask_pd, _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd, _mm256_setzero_pd,
-        _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd, _mm_add_epi32, _mm_set1_epi32,
-        _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
-    };
+pub(crate) unsafe fn sigmoid_slice_avx2_fma(vals: &mut [f64]) {
+    use std::arch::x86_64::{_mm256_loadu_pd, _mm256_storeu_pd};
 
-    const INV_LN2: f64 = std::f64::consts::LOG2_E;
-    // Two-part Cody-Waite split of ln(2): ln2_hi + ln2_lo = ln(2) to ~110 bits.
-    // Computed at runtime via f64::from_bits for MSRV 1.80 compatibility (const f64::from_bits is 1.83+).
-    const LN2_HI_BITS: u64 = 0x3fe6_2e42_fefa_39ef;
-    const LN2_LO_BITS: u64 = 0x3c7a_bc9e_3b39_803f;
-
-    // Degree-12 Taylor coefficients 1/k! for exp(r) on |r| <= ln(2)/2 (truncation <= 1.7e-16).
-    const C2: f64 = 0.5;
-    const C3: f64 = 1.0 / 6.0;
-    const C4: f64 = 1.0 / 24.0;
-    const C5: f64 = 1.0 / 120.0;
-    const C6: f64 = 1.0 / 720.0;
-    const C7: f64 = 1.0 / 5_040.0;
-    const C8: f64 = 1.0 / 40_320.0;
-    const C9: f64 = 1.0 / 362_880.0;
-    const C10: f64 = 1.0 / 3_628_800.0;
-    const C11: f64 = 1.0 / 39_916_800.0;
-    const C12: f64 = 1.0 / 479_001_600.0;
-
-    let zero = _mm256_setzero_pd();
-    let one = _mm256_set1_pd(1.0);
-    let lo_bound = _mm256_set1_pd(-708.0);
-    let hi_bound = _mm256_set1_pd(37.0);
-    let inv_ln2 = _mm256_set1_pd(INV_LN2);
-    let ln2_hi = _mm256_set1_pd(f64::from_bits(LN2_HI_BITS));
-    let ln2_lo = _mm256_set1_pd(f64::from_bits(LN2_LO_BITS));
-    let bias = _mm_set1_epi32(1023);
-
-    let c2 = _mm256_set1_pd(C2);
-    let c3 = _mm256_set1_pd(C3);
-    let c4 = _mm256_set1_pd(C4);
-    let c5 = _mm256_set1_pd(C5);
-    let c6 = _mm256_set1_pd(C6);
-    let c7 = _mm256_set1_pd(C7);
-    let c8 = _mm256_set1_pd(C8);
-    let c9 = _mm256_set1_pd(C9);
-    let c10 = _mm256_set1_pd(C10);
-    let c11 = _mm256_set1_pd(C11);
-    let c12 = _mm256_set1_pd(C12);
-
-    // The tail is padded to a full group with in-range zeros, so every element takes the same
-    // code path whatever its index; padded lanes are computed and discarded.
-    let tail_len = vals.len() % 4;
-    let split = vals.len() - tail_len;
-    let (body, tail) = vals.split_at_mut(split);
-    let mut pad = [0.0_f64; 4];
-    pad[..tail_len].copy_from_slice(tail);
-    let pad_chunk = (tail_len > 0).then_some(&mut pad[..]);
-    for chunk in body.chunks_exact_mut(4).chain(pad_chunk) {
-        let ptr = chunk.as_mut_ptr();
-        // `chunk` has length 4, so unaligned 256-bit loads/stores are in-bounds.
-        let x = _mm256_loadu_pd(ptr);
-        // Ordered comparisons fail for NaN, Inf, and out-of-range inputs so they fall back.
-        let in_range = _mm256_and_pd(
-            _mm256_cmp_pd::<_CMP_GT_OQ>(x, lo_bound),
-            _mm256_cmp_pd::<_CMP_LT_OQ>(x, hi_bound),
-        );
-        // Out-of-range and NaN lanes are evaluated too; their values are discarded below.
-        {
-            let z = _mm256_sub_pd(zero, x);
-            let k = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-                _mm256_mul_pd(z, inv_ln2),
-            );
-            let r = _mm256_fnmadd_pd(k, ln2_lo, _mm256_fnmadd_pd(k, ln2_hi, z));
-
-            // Estrin degree-12 polynomial evaluation for exp(r).
-            let r2 = _mm256_mul_pd(r, r);
-            let r4 = _mm256_mul_pd(r2, r2);
-            let r8 = _mm256_mul_pd(r4, r4);
-
-            let p01 = _mm256_add_pd(one, r);
-            let p23 = _mm256_fmadd_pd(c3, r, c2);
-            let p45 = _mm256_fmadd_pd(c5, r, c4);
-            let p67 = _mm256_fmadd_pd(c7, r, c6);
-            let p89 = _mm256_fmadd_pd(c9, r, c8);
-            let p1011 = _mm256_fmadd_pd(c11, r, c10);
-
-            let p03 = _mm256_fmadd_pd(p23, r2, p01);
-            let p47 = _mm256_fmadd_pd(p67, r2, p45);
-            let p1012 = _mm256_fmadd_pd(c12, r2, p1011);
-
-            let p07 = _mm256_fmadd_pd(p47, r4, p03);
-            let p812 = _mm256_fmadd_pd(p1012, r2, p89);
-            let poly = _mm256_fmadd_pd(p812, r8, p07);
-
-            // Reconstruct 2^k via IEEE-754 exponent shift (k in [-54, 1022]).
-            let ki = _mm256_cvtpd_epi32(k);
-            let exp_i64 = _mm256_cvtepi32_epi64(_mm_add_epi32(ki, bias));
-            let pow2k = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(exp_i64));
-
-            let exp_neg_x = _mm256_mul_pd(poly, pow2k);
-            let sig = _mm256_div_pd(one, _mm256_add_pd(one, exp_neg_x));
-            let mask = _mm256_movemask_pd(in_range);
-            if mask == 0xF {
-                _mm256_storeu_pd(ptr, sig);
-            } else {
-                let mut fast = [0.0_f64; 4];
-                _mm256_storeu_pd(fast.as_mut_ptr(), sig);
-                for (lane, v) in chunk.iter_mut().enumerate() {
-                    *v = if (mask >> lane) & 1 == 1 {
-                        fast[lane]
-                    } else {
-                        sigmoid(*v)
-                    };
-                }
-            }
-        }
+    let n = vals.len();
+    let ptr = vals.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let s = sigmoid_vec_avx2(_mm256_loadu_pd(ptr.add(i)));
+        _mm256_storeu_pd(ptr.add(i), s);
+        i += 4;
     }
-    tail.copy_from_slice(&pad[..tail_len]);
+    if i < n {
+        let rem = n - i;
+        let mut pad = [0.0_f64; 4];
+        pad[..rem].copy_from_slice(&vals[i..]);
+        let s = sigmoid_vec_avx2(_mm256_loadu_pd(pad.as_ptr()));
+        _mm256_storeu_pd(pad.as_mut_ptr(), s);
+        vals[i..].copy_from_slice(&pad[..rem]);
+    }
+}
+
+/// Single-pass AVX2+FMA `dst[i] = sigmoid(maybe_clamp(src[i]) * sigma)` with zero intermediate write.
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports both `avx2` and `fma`, and `src.len() == dst.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn scaled_sigmoid_clamped_into_avx2<const CLAMP: bool>(
+    src: &[f64],
+    sigma: f64,
+    dst: &mut [f64],
+) {
+    use std::arch::x86_64::{_mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd};
+
+    debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let vs = _mm256_set1_pd(sigma);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let mut x = _mm256_loadu_pd(sp.add(i));
+        if CLAMP {
+            x = clamp_vec_avx2(x, lo, hi);
+        }
+        let s = sigmoid_vec_avx2(_mm256_mul_pd(x, vs));
+        _mm256_storeu_pd(dp.add(i), s);
+        i += 4;
+    }
+    if i < n {
+        let rem = n - i;
+        let mut pad = [0.0_f64; 4];
+        pad[..rem].copy_from_slice(&src[i..]);
+        let mut x = _mm256_loadu_pd(pad.as_ptr());
+        if CLAMP {
+            x = clamp_vec_avx2(x, lo, hi);
+        }
+        let s = sigmoid_vec_avx2(_mm256_mul_pd(x, vs));
+        _mm256_storeu_pd(pad.as_mut_ptr(), s);
+        dst[i..].copy_from_slice(&pad[..rem]);
+    }
 }
 
 /// Elementwise arithmetic mean `(x1[i] + x2[i]) / 2.0`.
@@ -555,5 +674,53 @@ mod tests {
 
         let mut empty = [];
         scaled_sigmoid_slice_into(&[], 1.0, &mut empty);
+    }
+
+    #[test]
+    fn clamp_slice_in_place_matches_scalar_signed_zero_nan_inf_all_lengths() {
+        let edges = [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            -1e300,
+            -1e12,
+            -2.0,
+            -0.0,
+            0.0,
+            0.5,
+            1e12,
+            1e300,
+            f64::INFINITY,
+            -1e-310,
+            1e-310,
+            -5.0,
+            5.0,
+            f64::NAN,
+            -0.0,
+            0.0,
+            42.0,
+        ];
+        for (lo, hi) in [
+            (CLAMP_MIN, CLAMP_MAX),
+            (-0.0, 0.0),
+            (0.0, -0.0),
+            (-1.0, 1.0),
+        ] {
+            for len in 0..=edges.len() {
+                let mut actual = edges[..len].to_vec();
+                clamp_slice_in_place(&mut actual, lo, hi);
+                for (idx, (&x, &got)) in edges[..len].iter().zip(actual.iter()).enumerate() {
+                    let want = x.clamp(lo, hi);
+                    if want.is_nan() {
+                        assert!(got.is_nan(), "expected NaN at len={len}, idx={idx}, x={x}");
+                    } else {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "bit mismatch at len={len}, idx={idx}, x={x}, lo={lo}, hi={hi}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

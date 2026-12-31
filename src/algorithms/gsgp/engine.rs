@@ -1,18 +1,19 @@
 use super::config::{settings_summary, GsgpConfig, GsgpMutator, ALGO_NAME};
 use super::operators::{
-    apply_crossover_and_eval, apply_one_tree_and_eval, apply_one_tree_mutation,
-    apply_two_tree_and_eval, apply_two_tree_mutation, crossover_size,
-    geometric_crossover_semantics, one_tree_mutation_size, two_tree_mutation_size,
+    crossover_size, eval_and_crossover_fused, eval_and_crossover_only, eval_and_one_tree_fused,
+    eval_and_one_tree_only, eval_and_two_tree_fused, eval_and_two_tree_only,
+    one_tree_mutation_size, two_tree_mutation_size, GsgpCrossoverTarget, GsgpTarget,
+    GsgpTreeSource,
 };
 use super::tree::{GsgpNode, GsgpStructure, GsgpTree};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, EarlyStoppingState, FxHasher, GenerationReport,
-    GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
+    write_settings_if_logged, BoundedExprCache, BufferPool, EarlyStoppingState, FxHasher,
+    GenerationReport, GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
+    LARGE_N_FINE_GRAIN_ROWS, SEMANTIC_CACHE_MAX_ROWS,
 };
 use crate::diversity::gsgp_pop_div_from_vectors_clamped_with_pool;
 use crate::fitness::PreparedMetric;
-use crate::functions::clamp_slice_in_place;
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, select_distinct_parents, tournament_select_index};
 use crate::tree::{
@@ -31,6 +32,11 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 const RANDOM_CACHE_MAX_ENTRIES: usize = 4_096;
+/// Admit only shallow depth-<=2 trees (`node_count <= 3`, 62-98% of Grow draws) into the 4 MiB
+/// cross-generation random-tree cache so one-off deep trees do not displace high-reuse entries.
+const CACHE_ADMIT_MAX_NODES: usize = 3;
+/// Cap transient within-generation shared-tree deduplication memory at 32 MiB.
+const SHARED_DEDUP_MAX_BYTES: usize = 32 * 1024 * 1024;
 const NODE_TEST_CACHE_PRUNE_THRESHOLD: usize = 1_024;
 const NODE_TEST_CACHE_MAX_ENTRIES: usize = 2_048;
 
@@ -96,6 +102,7 @@ struct EvolutionContext<'a> {
     grow_options: TreeGrowOptions,
     config: &'a GsgpConfig,
     effective_n_elites: usize,
+    cache_enabled: bool,
     run_info: RunInfo,
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -141,6 +148,7 @@ impl<'a> EvolutionContext<'a> {
             grow_options: config.grow_options(),
             config,
             effective_n_elites,
+            cache_enabled: x_train.n_rows() <= SEMANTIC_CACHE_MAX_ROWS,
             run_info: RunInfo {
                 algo: ALGO_NAME.to_string(),
                 run_id: new_run_id(config.seed),
@@ -187,7 +195,6 @@ enum RandomPlan {
         expr: ExprNode,
         nodes: usize,
         depth: usize,
-        store_bytes: Option<usize>,
     },
 }
 
@@ -212,75 +219,155 @@ enum OffspringPlan {
     },
 }
 
-struct GsgpWorkerScratch {
-    eval: EvalScratch,
-    train_r1: Vec<f64>,
-    train_r2: Vec<f64>,
-    test_r1: Vec<f64>,
-    test_r2: Vec<f64>,
-}
-
-impl GsgpWorkerScratch {
-    fn new(n_train: usize, n_test_eager: usize) -> Self {
-        Self {
-            eval: EvalScratch::new(),
-            train_r1: Vec::with_capacity(n_train),
-            train_r2: Vec::with_capacity(n_train),
-            test_r1: Vec::with_capacity(n_test_eager),
-            test_r2: Vec::with_capacity(n_test_eager),
-        }
-    }
-}
-
-struct RandomBufs<'a> {
-    train: &'a mut Vec<f64>,
-    test: &'a mut Vec<f64>,
-}
-
-enum ResolvedSem<'a> {
-    Cached(CachedSem),
-    Scratch {
-        train: &'a [f64],
-        test: Option<&'a [f64]>,
+/// Phase-1 resolved tree source for Phase-2b fused execution.
+enum ExecGsgpTree {
+    Cached {
+        sem: CachedSem,
+        expr: Option<ExprNode>,
+        nodes: usize,
+        depth: usize,
+    },
+    Shared {
+        task_idx: usize,
+        expr: Option<ExprNode>,
+        nodes: usize,
+        depth: usize,
+    },
+    Inline {
+        expr: ExprNode,
+        nodes: usize,
+        depth: usize,
     },
 }
 
-impl<'a> ResolvedSem<'a> {
+impl ExecGsgpTree {
     #[inline]
-    fn train(&self) -> &[f64] {
+    fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+
+    #[inline]
+    fn nodes_depth(&self) -> (usize, usize) {
         match self {
-            Self::Cached(sem) => &sem.train,
-            Self::Scratch { train, .. } => train,
+            Self::Cached { nodes, depth, .. }
+            | Self::Shared { nodes, depth, .. }
+            | Self::Inline { nodes, depth, .. } => (*nodes, *depth),
         }
     }
 
     #[inline]
-    fn test(&self) -> &[f64] {
+    fn train_source<'a>(&'a self, shared: &'a [SharedGsgpSem]) -> GsgpTreeSource<'a> {
         match self {
-            Self::Cached(sem) => sem.test.as_deref().expect("eager test semantics cached"),
-            Self::Scratch { test, .. } => test.expect("eager test semantics evaluated"),
+            Self::Cached { sem, .. } => GsgpTreeSource::Cached(sem.train.as_slice()),
+            Self::Shared { task_idx, .. } => {
+                GsgpTreeSource::Cached(shared[*task_idx].train.as_slice())
+            }
+            Self::Inline { expr, .. } => GsgpTreeSource::Expr(expr),
+        }
+    }
+
+    #[inline]
+    fn test_source<'a>(&'a self, shared: &'a [SharedGsgpSem]) -> GsgpTreeSource<'a> {
+        match self {
+            Self::Cached { sem, .. } => {
+                GsgpTreeSource::Cached(sem.test.as_deref().expect("eager test semantics cached"))
+            }
+            Self::Shared { task_idx, .. } => GsgpTreeSource::Cached(
+                shared[*task_idx]
+                    .test
+                    .as_deref()
+                    .expect("eager test semantics evaluated"),
+            ),
+            Self::Inline { expr, .. } => GsgpTreeSource::Expr(expr),
+        }
+    }
+
+    #[inline]
+    fn take_expr(self) -> Option<ExprNode> {
+        match self {
+            Self::Cached { expr, .. } | Self::Shared { expr, .. } => expr,
+            Self::Inline { expr, .. } => Some(expr),
         }
     }
 }
 
-struct NewCacheEntry {
+struct SharedGsgpTask {
     expr: ExprNode,
-    sem: CachedSem,
-    bytes: usize,
+    logistic: bool,
+    admit_to_cache: bool,
 }
 
-enum PendingCache {
-    Logistic1(Option<NewCacheEntry>),
-    Logistic2(Option<NewCacheEntry>, Option<NewCacheEntry>),
-    Raw1(Option<NewCacheEntry>),
+struct SharedGsgpSem {
+    train: Vec<f64>,
+    test: Option<Vec<f64>>,
 }
 
-struct EvaluatedRandom<'a> {
-    sem: ResolvedSem<'a>,
-    expr: Option<ExprNode>,
-    new_cache: Option<NewCacheEntry>,
-    nodes: usize,
-    depth: usize,
+enum CrossoverTargetPlan {
+    OutOfPlace(Vec<f64>),
+    InPlaceP1(Vec<f64>),
+    InPlaceP2(Vec<f64>),
+    InPlaceSelf(Vec<f64>),
+}
+
+enum MutTargetPlan {
+    OutOfPlace(Vec<f64>),
+    InPlace(Vec<f64>),
+}
+
+enum ExecGsgpPlan {
+    Crossover {
+        p1_idx: usize,
+        p2_idx: usize,
+        r: ExecGsgpTree,
+        train_target: CrossoverTargetPlan,
+        test_out: Option<Vec<f64>>,
+    },
+    MutationTwoTrees {
+        parent_idx: usize,
+        r1: ExecGsgpTree,
+        r2: ExecGsgpTree,
+        ms: f64,
+        product: bool,
+        train_target: MutTargetPlan,
+        test_out: Option<Vec<f64>>,
+    },
+    MutationOneTree {
+        parent_idx: usize,
+        r1: ExecGsgpTree,
+        ms: f64,
+        product: bool,
+        train_target: MutTargetPlan,
+        test_out: Option<Vec<f64>>,
+    },
+}
+
+impl ExecGsgpPlan {
+    #[inline]
+    fn cost_weight(&self) -> u8 {
+        match self {
+            Self::MutationTwoTrees { r1, r2, .. } => {
+                let misses = u8::from(r1.is_inline()) + u8::from(r2.is_inline());
+                2 + misses
+            }
+            Self::Crossover { r, .. } => 2 + u8::from(r.is_inline()),
+            Self::MutationOneTree { r1, .. } => 1 + u8::from(r1.is_inline()),
+        }
+    }
+}
+
+/// Lightweight per-worker scratch holding only the L1-tiled `EvalScratch` (zero full-`N` vectors!).
+struct GsgpWorkerScratch {
+    eval: EvalScratch,
+    clamp_buf: Vec<f64>,
+}
+
+impl GsgpWorkerScratch {
+    fn new() -> Self {
+        Self {
+            eval: EvalScratch::new(),
+            clamp_buf: Vec::new(),
+        }
+    }
 }
 
 #[inline]
@@ -333,11 +420,33 @@ fn build_offspring_tree(
     }
 }
 
+fn try_take_unique_train(tree: &mut GsgpTree) -> Option<Vec<f64>> {
+    let prev = std::mem::replace(&mut tree.train_semantics, Arc::new(Vec::new()));
+    match Arc::try_unwrap(prev) {
+        Ok(buf) => Some(buf),
+        Err(shared) => {
+            tree.train_semantics = shared;
+            None
+        }
+    }
+}
+
+fn reclaim_tree_buffers(tree: GsgpTree, buf_pool: &mut BufferPool) {
+    if let Ok(buf) = Arc::try_unwrap(tree.train_semantics) {
+        buf_pool.reclaim_train(buf);
+    }
+    if let Some(te) = tree.test_semantics {
+        if let Ok(buf) = Arc::try_unwrap(te) {
+            buf_pool.reclaim_test(buf);
+        }
+    }
+}
+
 fn initialize_population<R: Rng>(
     ctx: &EvolutionContext<'_>,
     scratch_pool: &mut ScratchPool<GsgpWorkerScratch>,
     rng: &mut R,
-) -> Result<(Vec<GsgpTree>, Vec<f64>)> {
+) -> Result<(Vec<GsgpTree>, Vec<f64>, usize)> {
     let base_trees = initialize_trees_with_options(
         ctx.config.initializer,
         ctx.config.pop_size,
@@ -350,43 +459,73 @@ fn initialize_population<R: Rng>(
     let n_train = ctx.x_train.n_rows();
     let n_features = ctx.x_train.n_cols();
     let eval_x_test = ctx.eager_x_test();
-    let n_test_eager = eval_x_test.map_or(0, Matrix::n_rows);
     let reconstruct = ctx.config.reconstruct;
     let clamp_semantics = ctx.config.clamp_semantics;
 
-    let evaluated = scratch_pool.try_map(
-        base_trees,
+    // Exact Gen-0 deduplication of base trees (0.0 ULP bit-exact).
+    let mut seen: HashMap<&ExprKey, usize, FxBuildHasher> =
+        HashMap::with_capacity_and_hasher(base_trees.len(), FxBuildHasher::default());
+    let mut unique_indices: Vec<usize> = Vec::with_capacity(base_trees.len());
+    let mut tree_to_unique: Vec<usize> = Vec::with_capacity(base_trees.len());
+    for (i, expr) in base_trees.iter().enumerate() {
+        if let Some(&uid) = seen.get(ExprKey::from_ref(expr)) {
+            tree_to_unique.push(uid);
+        } else {
+            let uid = unique_indices.len();
+            seen.insert(ExprKey::from_ref(expr), uid);
+            unique_indices.push(i);
+            tree_to_unique.push(uid);
+        }
+    }
+    let n_unique = unique_indices.len();
+    let unique_refs: Vec<&ExprNode> = unique_indices.iter().map(|&i| &base_trees[i]).collect();
+
+    type Gen0EvalResult = (Arc<Vec<f64>>, Option<Arc<Vec<f64>>>, f64, usize, usize);
+    let max_len = (n_train >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
+    let evaluated = scratch_pool.try_map_with_max_len(
+        unique_refs,
         ctx.pool,
-        || GsgpWorkerScratch::new(n_train, n_test_eager),
-        |scratch, expr| -> Result<(GsgpTree, f64)> {
-            let train_semantics = expr.eval_with_scratch(ctx.x_train, &mut scratch.eval)?;
+        max_len,
+        GsgpWorkerScratch::new,
+        |scratch, expr| -> Result<Gen0EvalResult> {
+            let mut train_vec = Vec::with_capacity(n_train);
+            let fit = expr.eval_into_and_score(
+                ctx.x_train,
+                ctx.y_train,
+                &ctx.train_metric,
+                false,
+                &mut scratch.eval,
+                &mut train_vec,
+                &mut scratch.clamp_buf,
+            )?;
             let test_semantics = match eval_x_test {
                 Some(xt) => Some(Arc::new(expr.eval_with_scratch(xt, &mut scratch.eval)?)),
                 None => None,
             };
-            let fit = ctx.train_metric.evaluate(ctx.y_train, &train_semantics);
             let (depth, nodes) = expr.depth_and_node_count();
-            let structure = reconstruct.then(|| Arc::new(GsgpNode::Base(expr)));
-            let tree = build_offspring_tree(
-                structure,
-                train_semantics,
-                test_semantics,
-                (nodes, depth),
-                fit,
-                n_features,
-                clamp_semantics,
-            );
-            Ok((tree, fit))
+            Ok((Arc::new(train_vec), test_semantics, fit, nodes, depth))
         },
     )?;
 
-    let mut population = Vec::with_capacity(evaluated.len());
-    let mut fits = Vec::with_capacity(evaluated.len());
-    for (tree, fit) in evaluated {
-        population.push(tree);
+    let mut population = Vec::with_capacity(base_trees.len());
+    let mut fits = Vec::with_capacity(base_trees.len());
+    for (expr, uid) in base_trees.into_iter().zip(tree_to_unique) {
+        let (ref train_sem, ref test_sem, fit, nodes, depth) = evaluated[uid];
+        let structure = reconstruct.then(|| Arc::new(GsgpNode::Base(expr)));
+        population.push(GsgpTree {
+            structure,
+            train_semantics: Arc::clone(train_sem),
+            test_semantics: test_sem.as_ref().map(Arc::clone),
+            nodes,
+            depth,
+            fitness: Some(fit),
+            test_fitness: None,
+            n_features: Some(n_features),
+            clamped: clamp_semantics,
+        });
         fits.push(fit);
     }
-    Ok((population, fits))
+    Ok((population, fits, n_unique))
 }
 
 fn plan_random_tree<R: Rng>(
@@ -402,22 +541,17 @@ fn plan_random_tree<R: Rng>(
         rng,
     );
     let (depth, nodes) = expr.depth_and_node_count();
-    if let Some(sem) = cache.get(&expr) {
-        RandomPlan::Cached {
-            sem: sem.clone(),
-            expr: ctx.config.reconstruct.then_some(expr),
-            nodes,
-            depth,
-        }
-    } else {
-        let entry_bytes = ctx.cache_entry_bytes(&expr);
-        RandomPlan::Miss {
-            expr,
-            nodes,
-            depth,
-            store_bytes: cache.has_room(entry_bytes).then_some(entry_bytes),
+    if ctx.cache_enabled {
+        if let Some(sem) = cache.get(&expr) {
+            return RandomPlan::Cached {
+                sem: sem.clone(),
+                expr: ctx.config.reconstruct.then_some(expr),
+                nodes,
+                depth,
+            };
         }
     }
+    RandomPlan::Miss { expr, nodes, depth }
 }
 
 fn plan_offspring_generation<R: Rng>(
@@ -471,373 +605,546 @@ fn plan_offspring_generation<R: Rng>(
     plans
 }
 
-fn eval_random_plan<'a>(
+type PreparedGsgpPlans = (
+    Vec<SharedGsgpTask>,
+    Vec<(Vec<f64>, Option<Vec<f64>>)>,
+    Vec<(usize, ExecGsgpPlan)>,
+);
+
+fn prepare_gsgp_exec_plans(
+    plans: Vec<OffspringPlan>,
+    population: &mut [GsgpTree],
     ctx: &EvolutionContext<'_>,
-    plan: RandomPlan,
-    logistic: bool,
-    eval_scratch: &mut EvalScratch,
-    bufs: RandomBufs<'a>,
-) -> Result<EvaluatedRandom<'a>> {
+    caches: &RandomTreeCaches,
+    buf_pool: &mut BufferPool,
+) -> PreparedGsgpPlans {
+    let n_train = ctx.x_train.n_rows();
+    let n_test_eager = ctx.eager_x_test().map_or(0, Matrix::n_rows);
+    let eager_test = ctx.eager_test;
     let reconstruct = ctx.config.reconstruct;
-    let eval_x_test = ctx.eager_x_test();
+    let min_entry_bytes = ctx.cache_min_entry_bytes();
 
-    match plan {
-        RandomPlan::Cached {
-            sem,
-            expr,
-            nodes,
-            depth,
-        } => Ok(EvaluatedRandom {
-            sem: ResolvedSem::Cached(sem),
-            expr,
-            new_cache: None,
-            nodes,
-            depth,
-        }),
-        RandomPlan::Miss {
-            expr,
-            nodes,
-            depth,
-            store_bytes: Some(bytes),
-        } => {
-            let mut train_vec = Vec::with_capacity(ctx.x_train.n_rows());
-            eval_expr_with_mode(&expr, ctx.x_train, logistic, eval_scratch, &mut train_vec)?;
-            let test_vec = match eval_x_test {
-                Some(xt) => {
-                    let mut tv = Vec::with_capacity(xt.n_rows());
-                    eval_expr_with_mode(&expr, xt, logistic, eval_scratch, &mut tv)?;
-                    Some(Arc::new(tv))
+    // 1. Count parent reads and frequency-count missed random trees (separate logistic vs raw).
+    let mut read_count = vec![0usize; population.len()];
+    let (shared_tasks, shared_bufs, logistic_map, raw_map) = {
+        let mut log_freq: HashMap<&ExprKey, (usize, u32, usize), FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        let mut raw_freq: HashMap<&ExprKey, (usize, u32, usize), FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        let mut next_seen_id = 0usize;
+
+        fn note_miss<'a>(
+            plan: &'a RandomPlan,
+            map: &mut HashMap<&'a ExprKey, (usize, u32, usize), FxBuildHasher>,
+            next_id: &mut usize,
+        ) {
+            if let RandomPlan::Miss { expr, nodes, .. } = plan {
+                let key = ExprKey::from_ref(expr);
+                if let Some(entry) = map.get_mut(key) {
+                    entry.1 = entry.1.saturating_add(1);
+                } else {
+                    let id = *next_id;
+                    *next_id += 1;
+                    map.insert(key, (id, 1, *nodes));
                 }
-                None => None,
-            };
-            let sem = CachedSem {
-                train: Arc::new(train_vec),
-                test: test_vec,
-            };
-            let (kept_expr, cache_expr) = if reconstruct {
-                (Some(expr.clone()), expr)
+            }
+        }
+
+        for plan in &plans {
+            match plan {
+                OffspringPlan::Crossover { p1_idx, p2_idx, r } => {
+                    read_count[*p1_idx] += 1;
+                    read_count[*p2_idx] += 1;
+                    note_miss(r, &mut log_freq, &mut next_seen_id);
+                }
+                OffspringPlan::MutationTwoTrees {
+                    parent_idx, r1, r2, ..
+                } => {
+                    read_count[*parent_idx] += 1;
+                    note_miss(r1, &mut log_freq, &mut next_seen_id);
+                    note_miss(r2, &mut log_freq, &mut next_seen_id);
+                }
+                OffspringPlan::MutationOneTree { parent_idx, r1, .. } => {
+                    read_count[*parent_idx] += 1;
+                    note_miss(r1, &mut raw_freq, &mut next_seen_id);
+                }
+            }
+        }
+
+        // 2. Reclaim dead parents (read_count == 0) BEFORE allocating Phase-2 buffers!
+        for (p_idx, &rc) in read_count.iter().enumerate() {
+            if rc == 0 {
+                let prev_tr =
+                    std::mem::replace(&mut population[p_idx].train_semantics, Arc::new(Vec::new()));
+                if let Ok(buf) = Arc::try_unwrap(prev_tr) {
+                    buf_pool.reclaim_train(buf);
+                }
+                if let Some(te) = population[p_idx].test_semantics.take() {
+                    if let Ok(buf) = Arc::try_unwrap(te) {
+                        buf_pool.reclaim_test(buf);
+                    }
+                }
+            }
+        }
+
+        // 3. Select Phase-2a shared tasks (freq >= 2 or depth-<=2 cache admission).
+        let log_cache_slots = if ctx.cache_enabled {
+            caches.logistic.remaining_slots(min_entry_bytes)
+        } else {
+            0
+        };
+        let raw_cache_slots = if ctx.cache_enabled {
+            caches.raw.remaining_slots(min_entry_bytes)
+        } else {
+            0
+        };
+        let item_bytes = n_train
+            .saturating_add(n_test_eager)
+            .saturating_mul(std::mem::size_of::<f64>())
+            .max(1);
+        let max_dedup = SHARED_DEDUP_MAX_BYTES / item_bytes;
+
+        let mut cands: Vec<(&ExprKey, bool, usize, u32, bool)> = Vec::new();
+        for (&key, &(seen_id, freq, nodes)) in &log_freq {
+            let cache_ok = log_cache_slots > 0 && nodes <= CACHE_ADMIT_MAX_NODES;
+            if freq >= 2 || cache_ok {
+                cands.push((key, true, seen_id, freq, cache_ok));
+            }
+        }
+        for (&key, &(seen_id, freq, nodes)) in &raw_freq {
+            let cache_ok = raw_cache_slots > 0 && nodes <= CACHE_ADMIT_MAX_NODES;
+            if freq >= 2 || cache_ok {
+                cands.push((key, false, seen_id, freq, cache_ok));
+            }
+        }
+        cands.sort_unstable_by_key(|&(_, _, seen_id, _, _)| seen_id);
+
+        let mut log_admitted = 0usize;
+        let mut raw_admitted = 0usize;
+        let mut chosen: Vec<(&ExprKey, bool, usize, bool)> = Vec::new();
+        let mut dedup_only: Vec<(&ExprKey, bool, usize, u32)> = Vec::new();
+        for (key, logistic, seen_id, freq, cache_ok) in cands {
+            if cache_ok {
+                let slot_ref = if logistic {
+                    &mut log_admitted
+                } else {
+                    &mut raw_admitted
+                };
+                let limit = if logistic {
+                    log_cache_slots
+                } else {
+                    raw_cache_slots
+                };
+                if *slot_ref < limit {
+                    chosen.push((key, logistic, seen_id, true));
+                    *slot_ref += 1;
+                    continue;
+                }
+            }
+            if freq >= 2 {
+                dedup_only.push((key, logistic, seen_id, freq));
+            }
+        }
+        if dedup_only.len() > max_dedup {
+            dedup_only.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.2.cmp(&b.2)));
+            dedup_only.truncate(max_dedup);
+        }
+        for (key, logistic, seen_id, _) in dedup_only {
+            chosen.push((key, logistic, seen_id, false));
+        }
+        chosen.sort_unstable_by_key(|&(_, _, seen_id, _)| seen_id);
+
+        let mut log_map: HashMap<ExprKey, usize, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        let mut raw_map: HashMap<ExprKey, usize, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        let mut shared_tasks: Vec<SharedGsgpTask> = Vec::with_capacity(chosen.len());
+        let mut shared_bufs: Vec<(Vec<f64>, Option<Vec<f64>>)> = Vec::with_capacity(chosen.len());
+        for (key, logistic, _, admit_to_cache) in chosen {
+            let tid = shared_tasks.len();
+            if logistic {
+                log_map.insert(ExprKey(key.0.clone()), tid);
             } else {
-                (None, expr)
+                raw_map.insert(ExprKey(key.0.clone()), tid);
+            }
+            let tr_buf = if admit_to_cache {
+                Vec::with_capacity(n_train)
+            } else {
+                buf_pool.take_train()
             };
-            Ok(EvaluatedRandom {
-                sem: ResolvedSem::Cached(sem.clone()),
-                expr: kept_expr,
-                new_cache: Some(NewCacheEntry {
-                    expr: cache_expr,
-                    sem,
-                    bytes,
-                }),
-                nodes,
-                depth,
-            })
-        }
-        RandomPlan::Miss {
-            expr,
-            nodes,
-            depth,
-            store_bytes: None,
-        } => {
-            eval_expr_with_mode(&expr, ctx.x_train, logistic, eval_scratch, bufs.train)?;
-            let test = match eval_x_test {
-                Some(xt) => {
-                    eval_expr_with_mode(&expr, xt, logistic, eval_scratch, bufs.test)?;
-                    Some(bufs.test.as_slice())
+            let te_buf = eager_test.then(|| {
+                if admit_to_cache {
+                    Vec::with_capacity(n_test_eager)
+                } else {
+                    buf_pool.take_test()
                 }
-                None => None,
-            };
-            Ok(EvaluatedRandom {
-                sem: ResolvedSem::Scratch {
-                    train: bufs.train.as_slice(),
-                    test,
+            });
+            shared_tasks.push(SharedGsgpTask {
+                expr: key.0.clone(),
+                logistic,
+                admit_to_cache,
+            });
+            shared_bufs.push((tr_buf, te_buf));
+        }
+        (shared_tasks, shared_bufs, log_map, raw_map)
+    };
+
+    // 4. Materialize ExecGsgpPlans with single-consumer in-place parent extraction.
+    let resolve_tree =
+        |rp: RandomPlan, map: &HashMap<ExprKey, usize, FxBuildHasher>| -> ExecGsgpTree {
+            match rp {
+                RandomPlan::Cached {
+                    sem,
+                    expr,
+                    nodes,
+                    depth,
+                } => ExecGsgpTree::Cached {
+                    sem,
+                    expr,
+                    nodes,
+                    depth,
                 },
-                expr: reconstruct.then_some(expr),
-                new_cache: None,
-                nodes,
-                depth,
-            })
-        }
-    }
-}
+                RandomPlan::Miss { expr, nodes, depth } => {
+                    if let Some(&task_idx) = map.get(ExprKey::from_ref(&expr)) {
+                        ExecGsgpTree::Shared {
+                            task_idx,
+                            expr: reconstruct.then_some(expr),
+                            nodes,
+                            depth,
+                        }
+                    } else {
+                        ExecGsgpTree::Inline { expr, nodes, depth }
+                    }
+                }
+            }
+        };
 
-fn exec_crossover(
-    ctx: &EvolutionContext<'_>,
-    population: &[GsgpTree],
-    scratch: &mut GsgpWorkerScratch,
-    p1_idx: usize,
-    p2_idx: usize,
-    r: RandomPlan,
-) -> Result<(GsgpTree, f64, PendingCache)> {
-    let p1 = &population[p1_idx];
-    let p2 = &population[p2_idx];
-    let r_eval = eval_random_plan(
-        ctx,
-        r,
-        true,
-        &mut scratch.eval,
-        RandomBufs {
-            train: &mut scratch.train_r1,
-            test: &mut scratch.test_r1,
-        },
-    )?;
-    let clamp = ctx.config.clamp_semantics;
-    let (train_semantics, fit) = apply_crossover_and_eval(
-        &p1.train_semantics,
-        &p2.train_semantics,
-        r_eval.sem.train(),
-        ctx.y_train,
-        &ctx.train_metric,
-        clamp,
-    );
-    let test_semantics = ctx.eager_test.then(|| {
-        let mut sem = geometric_crossover_semantics(
-            parent_test_semantics(p1),
-            parent_test_semantics(p2),
-            r_eval.sem.test(),
-        );
-        if clamp {
-            clamp_slice_in_place(&mut sem, CLAMP_MIN, CLAMP_MAX);
-        }
-        Arc::new(sem)
-    });
-    let size = crossover_size(
-        p1.nodes,
-        p1.depth,
-        p2.nodes,
-        p2.depth,
-        r_eval.nodes,
-        r_eval.depth,
-    );
-    let structure = ctx.config.reconstruct.then(|| {
-        Arc::new(GsgpNode::Crossover {
-            parent1: parent_structure(p1),
-            parent2: parent_structure(p2),
-            random_tree: r_eval.expr.expect("reconstruct random_tree"),
-        })
-    });
-    let tree = build_offspring_tree(
-        structure,
-        train_semantics,
-        test_semantics,
-        size,
-        fit,
-        ctx.x_train.n_cols(),
-        clamp,
-    );
-    Ok((tree, fit, PendingCache::Logistic1(r_eval.new_cache)))
-}
-
-struct TwoTreeArgs {
-    parent_idx: usize,
-    r1: RandomPlan,
-    r2: RandomPlan,
-    ms: f64,
-    product: bool,
-}
-
-fn exec_two_tree_mutation(
-    ctx: &EvolutionContext<'_>,
-    population: &[GsgpTree],
-    scratch: &mut GsgpWorkerScratch,
-    args: TwoTreeArgs,
-) -> Result<(GsgpTree, f64, PendingCache)> {
-    let parent = &population[args.parent_idx];
-    let s1 = eval_random_plan(
-        ctx,
-        args.r1,
-        true,
-        &mut scratch.eval,
-        RandomBufs {
-            train: &mut scratch.train_r1,
-            test: &mut scratch.test_r1,
-        },
-    )?;
-    let s2 = eval_random_plan(
-        ctx,
-        args.r2,
-        true,
-        &mut scratch.eval,
-        RandomBufs {
-            train: &mut scratch.train_r2,
-            test: &mut scratch.test_r2,
-        },
-    )?;
-    let clamp = ctx.config.clamp_semantics;
-    let (train_semantics, fit) = apply_two_tree_and_eval(
-        &parent.train_semantics,
-        s1.sem.train(),
-        s2.sem.train(),
-        args.ms,
-        args.product,
-        ctx.y_train,
-        &ctx.train_metric,
-        clamp,
-    );
-    let test_semantics = ctx.eager_test.then(|| {
-        let mut sem = apply_two_tree_mutation(
-            parent_test_semantics(parent),
-            s1.sem.test(),
-            s2.sem.test(),
-            args.ms,
-            args.product,
-        );
-        if clamp {
-            clamp_slice_in_place(&mut sem, CLAMP_MIN, CLAMP_MAX);
-        }
-        Arc::new(sem)
-    });
-    let size = two_tree_mutation_size(
-        parent.nodes,
-        parent.depth,
-        s1.nodes,
-        s1.depth,
-        s2.nodes,
-        s2.depth,
-        args.product,
-    );
-    let structure = ctx.config.reconstruct.then(|| {
-        Arc::new(GsgpNode::MutationTwoTrees {
-            parent: parent_structure(parent),
-            r1: s1.expr.expect("reconstruct r1"),
-            r2: s2.expr.expect("reconstruct r2"),
-            ms: args.ms,
-            product: args.product,
-        })
-    });
-    let tree = build_offspring_tree(
-        structure,
-        train_semantics,
-        test_semantics,
-        size,
-        fit,
-        ctx.x_train.n_cols(),
-        clamp,
-    );
-    Ok((
-        tree,
-        fit,
-        PendingCache::Logistic2(s1.new_cache, s2.new_cache),
-    ))
-}
-
-fn exec_one_tree_mutation(
-    ctx: &EvolutionContext<'_>,
-    population: &[GsgpTree],
-    scratch: &mut GsgpWorkerScratch,
-    parent_idx: usize,
-    r1: RandomPlan,
-    ms: f64,
-    product: bool,
-) -> Result<(GsgpTree, f64, PendingCache)> {
-    let parent = &population[parent_idx];
-    let s1 = eval_random_plan(
-        ctx,
-        r1,
-        false,
-        &mut scratch.eval,
-        RandomBufs {
-            train: &mut scratch.train_r1,
-            test: &mut scratch.test_r1,
-        },
-    )?;
-    let clamp = ctx.config.clamp_semantics;
-    let (train_semantics, fit) = apply_one_tree_and_eval(
-        &parent.train_semantics,
-        s1.sem.train(),
-        ms,
-        product,
-        ctx.y_train,
-        &ctx.train_metric,
-        clamp,
-    );
-    let test_semantics = ctx.eager_test.then(|| {
-        let mut sem =
-            apply_one_tree_mutation(parent_test_semantics(parent), s1.sem.test(), ms, product);
-        if clamp {
-            clamp_slice_in_place(&mut sem, CLAMP_MIN, CLAMP_MAX);
-        }
-        Arc::new(sem)
-    });
-    let size = one_tree_mutation_size(parent.nodes, parent.depth, s1.nodes, s1.depth, product);
-    let structure = ctx.config.reconstruct.then(|| {
-        Arc::new(GsgpNode::MutationOneTree {
-            parent: parent_structure(parent),
-            r1: s1.expr.expect("reconstruct r1"),
-            ms,
-            product,
-        })
-    });
-    let tree = build_offspring_tree(
-        structure,
-        train_semantics,
-        test_semantics,
-        size,
-        fit,
-        ctx.x_train.n_cols(),
-        clamp,
-    );
-    Ok((tree, fit, PendingCache::Raw1(s1.new_cache)))
-}
-
-fn execute_offspring_plan(
-    ctx: &EvolutionContext<'_>,
-    population: &[GsgpTree],
-    scratch: &mut GsgpWorkerScratch,
-    plan: OffspringPlan,
-) -> Result<(GsgpTree, f64, PendingCache)> {
-    match plan {
-        OffspringPlan::Crossover { p1_idx, p2_idx, r } => {
-            exec_crossover(ctx, population, scratch, p1_idx, p2_idx, r)
-        }
-        OffspringPlan::MutationTwoTrees {
-            parent_idx,
-            r1,
-            r2,
-            ms,
-            product,
-        } => exec_two_tree_mutation(
-            ctx,
-            population,
-            scratch,
-            TwoTreeArgs {
+    let mut indexed: Vec<(usize, ExecGsgpPlan)> = Vec::with_capacity(plans.len());
+    for (slot_idx, plan) in plans.into_iter().enumerate() {
+        let exec = match plan {
+            OffspringPlan::Crossover { p1_idx, p2_idx, r } => {
+                let r_exec = resolve_tree(r, &logistic_map);
+                let train_target = if p1_idx == p2_idx {
+                    if read_count[p1_idx] == 2 {
+                        match try_take_unique_train(&mut population[p1_idx]) {
+                            Some(buf) => CrossoverTargetPlan::InPlaceSelf(buf),
+                            None => CrossoverTargetPlan::OutOfPlace(buf_pool.take_train()),
+                        }
+                    } else {
+                        CrossoverTargetPlan::OutOfPlace(buf_pool.take_train())
+                    }
+                } else if read_count[p1_idx] == 1 {
+                    match try_take_unique_train(&mut population[p1_idx]) {
+                        Some(buf) => CrossoverTargetPlan::InPlaceP1(buf),
+                        None => CrossoverTargetPlan::OutOfPlace(buf_pool.take_train()),
+                    }
+                } else if read_count[p2_idx] == 1 {
+                    match try_take_unique_train(&mut population[p2_idx]) {
+                        Some(buf) => CrossoverTargetPlan::InPlaceP2(buf),
+                        None => CrossoverTargetPlan::OutOfPlace(buf_pool.take_train()),
+                    }
+                } else {
+                    CrossoverTargetPlan::OutOfPlace(buf_pool.take_train())
+                };
+                let test_out = eager_test.then(|| buf_pool.take_test());
+                ExecGsgpPlan::Crossover {
+                    p1_idx,
+                    p2_idx,
+                    r: r_exec,
+                    train_target,
+                    test_out,
+                }
+            }
+            OffspringPlan::MutationTwoTrees {
                 parent_idx,
                 r1,
                 r2,
                 ms,
                 product,
-            },
-        ),
-        OffspringPlan::MutationOneTree {
+            } => {
+                let r1_exec = resolve_tree(r1, &logistic_map);
+                let r2_exec = resolve_tree(r2, &logistic_map);
+                let train_target = if read_count[parent_idx] == 1 {
+                    match try_take_unique_train(&mut population[parent_idx]) {
+                        Some(buf) => MutTargetPlan::InPlace(buf),
+                        None => MutTargetPlan::OutOfPlace(buf_pool.take_train()),
+                    }
+                } else {
+                    MutTargetPlan::OutOfPlace(buf_pool.take_train())
+                };
+                let test_out = eager_test.then(|| buf_pool.take_test());
+                ExecGsgpPlan::MutationTwoTrees {
+                    parent_idx,
+                    r1: r1_exec,
+                    r2: r2_exec,
+                    ms,
+                    product,
+                    train_target,
+                    test_out,
+                }
+            }
+            OffspringPlan::MutationOneTree {
+                parent_idx,
+                r1,
+                ms,
+                product,
+            } => {
+                let r1_exec = resolve_tree(r1, &raw_map);
+                let train_target = if read_count[parent_idx] == 1 {
+                    match try_take_unique_train(&mut population[parent_idx]) {
+                        Some(buf) => MutTargetPlan::InPlace(buf),
+                        None => MutTargetPlan::OutOfPlace(buf_pool.take_train()),
+                    }
+                } else {
+                    MutTargetPlan::OutOfPlace(buf_pool.take_train())
+                };
+                let test_out = eager_test.then(|| buf_pool.take_test());
+                ExecGsgpPlan::MutationOneTree {
+                    parent_idx,
+                    r1: r1_exec,
+                    ms,
+                    product,
+                    train_target,
+                    test_out,
+                }
+            }
+        };
+        indexed.push((slot_idx, exec));
+    }
+
+    (shared_tasks, shared_bufs, indexed)
+}
+
+fn execute_gsgp_plan(
+    ctx: &EvolutionContext<'_>,
+    population: &[GsgpTree],
+    shared: &[SharedGsgpSem],
+    scratch: &mut GsgpWorkerScratch,
+    plan: ExecGsgpPlan,
+) -> Result<(GsgpTree, f64)> {
+    let clamp = ctx.config.clamp_semantics;
+    let reconstruct = ctx.config.reconstruct;
+    let n_features = ctx.x_train.n_cols();
+    let eval_x_test = ctx.eager_x_test();
+
+    match plan {
+        ExecGsgpPlan::Crossover {
+            p1_idx,
+            p2_idx,
+            r,
+            train_target,
+            test_out,
+        } => {
+            let p1 = &population[p1_idx];
+            let p2 = &population[p2_idx];
+            let target = match train_target {
+                CrossoverTargetPlan::OutOfPlace(out) => GsgpCrossoverTarget::OutOfPlace {
+                    p1: &p1.train_semantics,
+                    p2: &p2.train_semantics,
+                    out,
+                },
+                CrossoverTargetPlan::InPlaceP1(buf) => GsgpCrossoverTarget::InPlaceP1 {
+                    p1: buf,
+                    p2: &p2.train_semantics,
+                },
+                CrossoverTargetPlan::InPlaceP2(buf) => GsgpCrossoverTarget::InPlaceP2 {
+                    p1: &p1.train_semantics,
+                    p2: buf,
+                },
+                CrossoverTargetPlan::InPlaceSelf(buf) => GsgpCrossoverTarget::InPlaceSelf(buf),
+            };
+            let (train_semantics, fit) = eval_and_crossover_fused(
+                target,
+                r.train_source(shared),
+                ctx.x_train,
+                ctx.y_train,
+                &ctx.train_metric,
+                clamp,
+                &mut scratch.eval,
+            )?;
+            let test_semantics = match (eval_x_test, test_out) {
+                (Some(xt), Some(mut te_buf)) => {
+                    eval_and_crossover_only(
+                        parent_test_semantics(p1),
+                        parent_test_semantics(p2),
+                        r.test_source(shared),
+                        xt,
+                        clamp,
+                        &mut scratch.eval,
+                        &mut te_buf,
+                    )?;
+                    Some(Arc::new(te_buf))
+                }
+                _ => None,
+            };
+            let (r_nodes, r_depth) = r.nodes_depth();
+            let size = crossover_size(p1.nodes, p1.depth, p2.nodes, p2.depth, r_nodes, r_depth);
+            let structure = reconstruct.then(|| {
+                Arc::new(GsgpNode::Crossover {
+                    parent1: parent_structure(p1),
+                    parent2: parent_structure(p2),
+                    random_tree: r.take_expr().expect("reconstruct random_tree"),
+                })
+            });
+            Ok((
+                build_offspring_tree(
+                    structure,
+                    train_semantics,
+                    test_semantics,
+                    size,
+                    fit,
+                    n_features,
+                    clamp,
+                ),
+                fit,
+            ))
+        }
+        ExecGsgpPlan::MutationTwoTrees {
+            parent_idx,
+            r1,
+            r2,
+            ms,
+            product,
+            train_target,
+            test_out,
+        } => {
+            let parent = &population[parent_idx];
+            let target = match train_target {
+                MutTargetPlan::OutOfPlace(out) => GsgpTarget::OutOfPlace {
+                    parent: &parent.train_semantics,
+                    out,
+                },
+                MutTargetPlan::InPlace(buf) => GsgpTarget::InPlace(buf),
+            };
+            let (train_semantics, fit) = eval_and_two_tree_fused(
+                target,
+                r1.train_source(shared),
+                r2.train_source(shared),
+                ms,
+                product,
+                ctx.x_train,
+                ctx.y_train,
+                &ctx.train_metric,
+                clamp,
+                &mut scratch.eval,
+            )?;
+            let test_semantics = match (eval_x_test, test_out) {
+                (Some(xt), Some(mut te_buf)) => {
+                    eval_and_two_tree_only(
+                        parent_test_semantics(parent),
+                        r1.test_source(shared),
+                        r2.test_source(shared),
+                        ms,
+                        product,
+                        xt,
+                        clamp,
+                        &mut scratch.eval,
+                        &mut te_buf,
+                    )?;
+                    Some(Arc::new(te_buf))
+                }
+                _ => None,
+            };
+            let (r1_nodes, r1_depth) = r1.nodes_depth();
+            let (r2_nodes, r2_depth) = r2.nodes_depth();
+            let size = two_tree_mutation_size(
+                parent.nodes,
+                parent.depth,
+                r1_nodes,
+                r1_depth,
+                r2_nodes,
+                r2_depth,
+                product,
+            );
+            let structure = reconstruct.then(|| {
+                Arc::new(GsgpNode::MutationTwoTrees {
+                    parent: parent_structure(parent),
+                    r1: r1.take_expr().expect("reconstruct r1"),
+                    r2: r2.take_expr().expect("reconstruct r2"),
+                    ms,
+                    product,
+                })
+            });
+            Ok((
+                build_offspring_tree(
+                    structure,
+                    train_semantics,
+                    test_semantics,
+                    size,
+                    fit,
+                    n_features,
+                    clamp,
+                ),
+                fit,
+            ))
+        }
+        ExecGsgpPlan::MutationOneTree {
             parent_idx,
             r1,
             ms,
             product,
-        } => exec_one_tree_mutation(ctx, population, scratch, parent_idx, r1, ms, product),
-    }
-}
-
-fn insert_pending_cache(caches: &mut RandomTreeCaches, pending: PendingCache) {
-    match pending {
-        PendingCache::Logistic1(Some(entry)) => {
-            caches
-                .logistic
-                .insert_owned(entry.expr, entry.sem, entry.bytes);
+            train_target,
+            test_out,
+        } => {
+            let parent = &population[parent_idx];
+            let target = match train_target {
+                MutTargetPlan::OutOfPlace(out) => GsgpTarget::OutOfPlace {
+                    parent: &parent.train_semantics,
+                    out,
+                },
+                MutTargetPlan::InPlace(buf) => GsgpTarget::InPlace(buf),
+            };
+            let (train_semantics, fit) = eval_and_one_tree_fused(
+                target,
+                r1.train_source(shared),
+                ms,
+                product,
+                ctx.x_train,
+                ctx.y_train,
+                &ctx.train_metric,
+                clamp,
+                &mut scratch.eval,
+            )?;
+            let test_semantics = match (eval_x_test, test_out) {
+                (Some(xt), Some(mut te_buf)) => {
+                    eval_and_one_tree_only(
+                        parent_test_semantics(parent),
+                        r1.test_source(shared),
+                        ms,
+                        product,
+                        xt,
+                        clamp,
+                        &mut scratch.eval,
+                        &mut te_buf,
+                    )?;
+                    Some(Arc::new(te_buf))
+                }
+                _ => None,
+            };
+            let (r1_nodes, r1_depth) = r1.nodes_depth();
+            let size =
+                one_tree_mutation_size(parent.nodes, parent.depth, r1_nodes, r1_depth, product);
+            let structure = reconstruct.then(|| {
+                Arc::new(GsgpNode::MutationOneTree {
+                    parent: parent_structure(parent),
+                    r1: r1.take_expr().expect("reconstruct r1"),
+                    ms,
+                    product,
+                })
+            });
+            Ok((
+                build_offspring_tree(
+                    structure,
+                    train_semantics,
+                    test_semantics,
+                    size,
+                    fit,
+                    n_features,
+                    clamp,
+                ),
+                fit,
+            ))
         }
-        PendingCache::Logistic2(e1, e2) => {
-            if let Some(entry) = e1 {
-                caches
-                    .logistic
-                    .insert_owned(entry.expr, entry.sem, entry.bytes);
-            }
-            if let Some(entry) = e2 {
-                caches
-                    .logistic
-                    .insert_owned(entry.expr, entry.sem, entry.bytes);
-            }
-        }
-        PendingCache::Raw1(Some(entry)) => {
-            caches.raw.insert_owned(entry.expr, entry.sem, entry.bytes);
-        }
-        PendingCache::Logistic1(None) | PendingCache::Raw1(None) => {}
     }
 }
 
@@ -917,11 +1224,12 @@ fn count_plan_cache_and_duplicates(plans: &[OffspringPlan]) -> GsgpPlanCounts {
 #[allow(clippy::too_many_arguments)]
 fn breed_and_evaluate_generation<R: Rng>(
     ctx: &EvolutionContext<'_>,
-    population: &[GsgpTree],
+    mut population: Vec<GsgpTree>,
     fits: &[f64],
     elites: Vec<GsgpTree>,
     caches: &mut RandomTreeCaches,
     scratch_pool: &mut ScratchPool<GsgpWorkerScratch>,
+    buf_pool: &mut BufferPool,
     rng: &mut R,
     collect_stats: bool,
 ) -> Result<(Vec<GsgpTree>, Vec<f64>, GsgpPlanCounts)> {
@@ -937,10 +1245,14 @@ fn breed_and_evaluate_generation<R: Rng>(
 
     let n_offspring = pop_size - next_pop.len();
     if n_offspring == 0 {
+        for tree in population {
+            reclaim_tree_buffers(tree, buf_pool);
+        }
         return Ok((next_pop, next_fits, GsgpPlanCounts::default()));
     }
 
-    // Phase 1: deterministic sequential planning in exact original RNG order.
+    // Phase 1: deterministic sequential planning in exact original RNG order, frequency-gated
+    // within-generation dedup, dead-parent buffer reclamation, and in-place buffer handoff.
     let plans = plan_offspring_generation(ctx, fits, n_offspring, caches, rng);
     let plan_counts = if collect_stats {
         count_plan_cache_and_duplicates(&plans)
@@ -948,21 +1260,95 @@ fn breed_and_evaluate_generation<R: Rng>(
         GsgpPlanCounts::default()
     };
 
-    // Phase 2: single fused parallel/sequential pass evaluating misses, semantics, and fitness.
+    let (shared_tasks, shared_bufs, mut indexed_plans) =
+        prepare_gsgp_exec_plans(plans, &mut population, ctx, caches, buf_pool);
+
     let n_train = ctx.x_train.n_rows();
-    let n_test_eager = ctx.eager_x_test().map_or(0, Matrix::n_rows);
-    let evaluated = scratch_pool.try_map(
-        plans,
+    let max_len = (n_train >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
+    let eval_x_test = ctx.eager_x_test();
+
+    // Phase 2a: evaluate frequency-gated shared / cache-admitted trees once.
+    let shared_sems: Vec<SharedGsgpSem> = if shared_tasks.is_empty() {
+        Vec::new()
+    } else {
+        type SharedGsgpWork<'a> = (&'a ExprNode, bool, Vec<f64>, Option<Vec<f64>>);
+        let work: Vec<SharedGsgpWork<'_>> = shared_tasks
+            .iter()
+            .zip(shared_bufs)
+            .map(|(t, (tr, te))| (&t.expr, t.logistic, tr, te))
+            .collect();
+        scratch_pool.try_map_with_max_len(
+            work,
+            ctx.pool,
+            max_len,
+            GsgpWorkerScratch::new,
+            |scratch, (expr, logistic, mut tr_buf, mut te_buf)| {
+                eval_expr_with_mode(expr, ctx.x_train, logistic, &mut scratch.eval, &mut tr_buf)?;
+                if let (Some(xt), Some(ref mut tb)) = (eval_x_test, &mut te_buf) {
+                    eval_expr_with_mode(expr, xt, logistic, &mut scratch.eval, tb)?;
+                }
+                Ok(SharedGsgpSem {
+                    train: tr_buf,
+                    test: te_buf,
+                })
+            },
+        )?
+    };
+
+    // Phase 2b: LPT-sorted single-pass L1-tiled fused offspring evaluation.
+    if ctx.pool.is_some() && indexed_plans.len() > 1 {
+        indexed_plans.sort_unstable_by(|(ia, a), (ib, b)| {
+            b.cost_weight()
+                .cmp(&a.cost_weight())
+                .then_with(|| ia.cmp(ib))
+        });
+    }
+
+    let pop_ref = population.as_slice();
+    let shared_ref = shared_sems.as_slice();
+    let mut evaluated = scratch_pool.try_map_with_max_len(
+        indexed_plans,
         ctx.pool,
-        || GsgpWorkerScratch::new(n_train, n_test_eager),
-        |scratch, plan| execute_offspring_plan(ctx, population, scratch, plan),
+        max_len,
+        GsgpWorkerScratch::new,
+        |scratch, (slot_idx, plan)| {
+            let (tree, fit) = execute_gsgp_plan(ctx, pop_ref, shared_ref, scratch, plan)?;
+            Ok((slot_idx, tree, fit))
+        },
     )?;
 
-    // Phase 3: deterministic sequential cache updates and collection.
-    for (tree, fit, pending) in evaluated {
-        insert_pending_cache(caches, pending);
+    if ctx.pool.is_some() && evaluated.len() > 1 {
+        evaluated.sort_unstable_by_key(|(slot_idx, _, _)| *slot_idx);
+    }
+
+    // Phase 3: deterministic sequential collection, cache insertion, and buffer reclamation.
+    for (_, tree, fit) in evaluated {
         next_fits.push(fit);
         next_pop.push(tree);
+    }
+
+    for (task, sem) in shared_tasks.into_iter().zip(shared_sems) {
+        if task.admit_to_cache {
+            let bytes = ctx.cache_entry_bytes(&task.expr);
+            let cached = CachedSem {
+                train: Arc::new(sem.train),
+                test: sem.test.map(Arc::new),
+            };
+            if task.logistic {
+                caches.logistic.insert_owned(task.expr, cached, bytes);
+            } else {
+                caches.raw.insert_owned(task.expr, cached, bytes);
+            }
+        } else {
+            buf_pool.reclaim_train(sem.train);
+            if let Some(te) = sem.test {
+                buf_pool.reclaim_test(te);
+            }
+        }
+    }
+
+    for tree in population {
+        reclaim_tree_buffers(tree, buf_pool);
     }
 
     Ok((next_pop, next_fits, plan_counts))
@@ -970,8 +1356,6 @@ fn breed_and_evaluate_generation<R: Rng>(
 
 struct EliteTestState {
     scratch: EvalScratch,
-    r1_buf: Vec<f64>,
-    r2_buf: Vec<f64>,
     node_cache: NodeTestCache,
     last_elite_node: Option<Weak<GsgpNode>>,
     last_elite_sem: Option<Arc<Vec<f64>>>,
@@ -982,8 +1366,6 @@ impl EliteTestState {
     fn new() -> Self {
         Self {
             scratch: EvalScratch::new(),
-            r1_buf: Vec::new(),
-            r2_buf: Vec::new(),
             node_cache: HashMap::with_hasher(FxBuildHasher::default()),
             last_elite_node: None,
             last_elite_sem: None,
@@ -1078,11 +1460,16 @@ fn eval_dag_cached(
                 let p2 = local.get(&node_cache_key(parent2)).ok_or_else(|| {
                     SlimError::InvalidInput("missing parent2 semantics during GSGP DAG eval".into())
                 })?;
-                random_tree.eval_logistic_into(x, &mut state.scratch, &mut state.r1_buf)?;
-                let mut out = geometric_crossover_semantics(p1, p2, &state.r1_buf);
-                if clamped {
-                    clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                }
+                let mut out = Vec::with_capacity(n_rows);
+                eval_and_crossover_only(
+                    p1,
+                    p2,
+                    GsgpTreeSource::Expr(random_tree),
+                    x,
+                    clamped,
+                    &mut state.scratch,
+                    &mut out,
+                )?;
                 out
             }
             GsgpNode::MutationTwoTrees {
@@ -1095,13 +1482,18 @@ fn eval_dag_cached(
                 let p = local.get(&node_cache_key(parent)).ok_or_else(|| {
                     SlimError::InvalidInput("missing parent semantics during GSGP DAG eval".into())
                 })?;
-                r1.eval_logistic_into(x, &mut state.scratch, &mut state.r1_buf)?;
-                r2.eval_logistic_into(x, &mut state.scratch, &mut state.r2_buf)?;
-                let mut out =
-                    apply_two_tree_mutation(p, &state.r1_buf, &state.r2_buf, *ms, *product);
-                if clamped {
-                    clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                }
+                let mut out = Vec::with_capacity(n_rows);
+                eval_and_two_tree_only(
+                    p,
+                    GsgpTreeSource::Expr(r1),
+                    GsgpTreeSource::Expr(r2),
+                    *ms,
+                    *product,
+                    x,
+                    clamped,
+                    &mut state.scratch,
+                    &mut out,
+                )?;
                 out
             }
             GsgpNode::MutationOneTree {
@@ -1113,11 +1505,17 @@ fn eval_dag_cached(
                 let p = local.get(&node_cache_key(parent)).ok_or_else(|| {
                     SlimError::InvalidInput("missing parent semantics during GSGP DAG eval".into())
                 })?;
-                r1.eval_into(x, &mut state.scratch, &mut state.r1_buf)?;
-                let mut out = apply_one_tree_mutation(p, &state.r1_buf, *ms, *product);
-                if clamped {
-                    clamp_slice_in_place(&mut out, CLAMP_MIN, CLAMP_MAX);
-                }
+                let mut out = Vec::with_capacity(n_rows);
+                eval_and_one_tree_only(
+                    p,
+                    GsgpTreeSource::Expr(r1),
+                    *ms,
+                    *product,
+                    x,
+                    clamped,
+                    &mut state.scratch,
+                    &mut out,
+                )?;
                 out
             }
         };
@@ -1171,7 +1569,7 @@ fn evaluate_elite_on_test(
         state.last_elite_sem = Some(test_sem);
         state.last_elite_fit = Some(fit);
     } else {
-        let test_sem = elite.predict_with_scratch(xt, &mut state.scratch)?;
+        let test_sem = elite.predict_with_pool(xt, &mut state.scratch, ctx.pool)?;
         elite.test_fitness = Some(metric.evaluate(yt, &test_sem));
         elite.test_semantics = Some(Arc::new(test_sem));
     }
@@ -1336,6 +1734,19 @@ where
         ));
     }
     let (eff_x_train, eff_y_train, val_pair) = training_split.parts();
+    if config.precision == crate::types::Precision::F32 {
+        return super::f32_engine::gsgp_f32_inner(
+            eff_x_train,
+            eff_y_train,
+            val_pair,
+            x_test,
+            y_test,
+            config,
+            record_test,
+            collect_stats,
+            observer,
+        );
+    }
 
     let pool = cached_thread_pool(config.n_jobs)?;
     let ctx = EvolutionContext::new(
@@ -1361,6 +1772,18 @@ where
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let mut caches = RandomTreeCaches::new();
     let mut scratch_pool = ScratchPool::<GsgpWorkerScratch>::new();
+    let n_offspring_max = config.pop_size.saturating_sub(ctx.effective_n_elites);
+    let n_test_eager = ctx.eager_x_test().map_or(0, Matrix::n_rows);
+    let mut buf_pool = BufferPool::new(
+        eff_x_train.n_rows(),
+        n_test_eager,
+        n_offspring_max.saturating_add(16),
+        if n_test_eager > 0 {
+            n_offspring_max.saturating_add(16)
+        } else {
+            0
+        },
+    );
     let mut elite_test_state = EliteTestState::new();
     let mut elite_val_state = EliteTestState::new();
     let mut best_val_elite: Option<GsgpTree> = None;
@@ -1369,7 +1792,8 @@ where
     let empty_stats = GenerationStats::default();
 
     let gen0_start = Instant::now();
-    let (mut population, mut fits) = initialize_population(&ctx, &mut scratch_pool, &mut rng)?;
+    let (mut population, mut fits, gen0_unique) =
+        initialize_population(&ctx, &mut scratch_pool, &mut rng)?;
     let gen0_timing = gen0_start.elapsed().as_secs_f64();
 
     let (mut elites, mut elite, gen0_should_stop) = if let (Some((x_val, y_val)), Some(vm)) =
@@ -1429,9 +1853,9 @@ where
                 config.pop_size,
                 0,
                 GsgpPlanCounts {
-                    evaluations: config.pop_size,
+                    evaluations: gen0_unique,
                     cache_hits: 0,
-                    duplicate_candidates: 0,
+                    duplicate_candidates: config.pop_size.saturating_sub(gen0_unique),
                 },
                 &ctx,
                 reported_elite,
@@ -1462,18 +1886,23 @@ where
             );
         }
 
+        let mut elite_opt = Some(elite);
         if !gen0_should_stop && flow.is_continue() {
             for generation in 1..=config.n_iter {
                 let gen_start = Instant::now();
                 let copies = elites.len().min(config.pop_size);
+                // Release prior non-elite reference before breeding so its buffer can be recycled
+                // or updated in place when `!elitism`.
+                elite_opt = None;
                 let plan_counts;
                 (population, fits, plan_counts) = breed_and_evaluate_generation(
                     &ctx,
-                    &population,
+                    population,
                     &fits,
                     elites,
                     &mut caches,
                     &mut scratch_pool,
+                    &mut buf_pool,
                     &mut rng,
                     collect_stats,
                 )?;
@@ -1515,9 +1944,9 @@ where
                         &mut elite_test_state,
                     )?;
                     elites = next_elites;
-                    elite = next_elite;
-                    let (_, stop) =
-                        es_state.record_generation(generation, elite.fitness.unwrap_or(f64::NAN));
+                    let fit = next_elite.fitness.unwrap_or(f64::NAN);
+                    elite_opt = Some(next_elite);
+                    let (_, stop) = es_state.record_generation(generation, fit);
                     stop
                 };
 
@@ -1526,7 +1955,10 @@ where
                 } else {
                     0
                 };
-                let reported_elite = best_val_elite.as_ref().unwrap_or(&elite);
+                let reported_elite = best_val_elite
+                    .as_ref()
+                    .or(elite_opt.as_ref())
+                    .expect("either best_val_elite or generation elite is populated");
                 log_and_report(
                     &ctx,
                     log_writer.as_mut(),
@@ -1580,6 +2012,10 @@ where
                 }
             }
         }
+        elite = elite_opt.unwrap_or_else(|| {
+            let (_, best_idx) = get_best_indices(&fits, 0, config.minimization);
+            population[best_idx].clone()
+        });
     }
 
     let mut final_elite = best_val_elite.unwrap_or(elite);
@@ -2193,7 +2629,7 @@ mod tests {
         let ctx = EvolutionContext::new(&x_hi, &y_hi, None, None, &hi_cfg, pool.as_deref(), false);
         let mut scratch = ScratchPool::<GsgpWorkerScratch>::new();
         let mut rng = ChaCha8Rng::seed_from_u64(hi_cfg.seed);
-        let (pop, _) = initialize_population(&ctx, &mut scratch, &mut rng).unwrap();
+        let (pop, _, _) = initialize_population(&ctx, &mut scratch, &mut rng).unwrap();
         let non_stumps = pop.iter().filter(|t| t.nodes > 3).count();
         assert!(
             non_stumps > 20,

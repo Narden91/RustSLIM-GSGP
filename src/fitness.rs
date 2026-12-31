@@ -1,9 +1,14 @@
 //! Built-in scalar fitness metrics, precomputed metric evaluators, and tiled accumulators.
 
-use crate::functions::{scaled_sigmoid_clamped_into, scaled_sigmoid_slice_into};
+use crate::functions::{has_avx2_fma, scaled_sigmoid_clamped_into, scaled_sigmoid_slice_into};
 use crate::types::{CustomFitnessFn, FitnessKind, FitnessMetric, CLAMP_MAX, CLAMP_MIN};
 
-const SIGMOID_TILE: usize = 256;
+/// Shared L1 tile size (rows per tile) used across expression evaluation, semantic fusion,
+/// and streaming 4-lane fitness accumulation.
+pub(crate) const EVAL_TILE: usize = 256;
+const _: () = assert!(EVAL_TILE % 4 == 0);
+
+const SIGMOID_TILE: usize = EVAL_TILE;
 
 #[inline(always)]
 fn maybe_clamp<const CLAMP: bool>(v: f64) -> f64 {
@@ -38,8 +43,8 @@ fn reduce4(acc: [f64; 4], tail: f64) -> f64 {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + tail
 }
 
-#[inline]
-fn acc_sq_diff<const CLAMP: bool>(
+#[inline(always)]
+fn acc_sq_diff_scalar<const CLAMP: bool>(
     acc: &mut [f64; 4],
     tail: &mut f64,
     y_true: &[f64],
@@ -65,6 +70,69 @@ fn acc_sq_diff<const CLAMP: bool>(
     }
 }
 
+/// Bit-exact 4-lane AVX2 squared-difference accumulation (0 ULP diff vs scalar).
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn acc_sq_diff_avx2<const CLAMP: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
+        _mm256_sub_pd,
+    };
+    let n = y_true.len().min(y_pred.len());
+    let (tp, pp) = (y_true.as_ptr(), y_pred.as_ptr());
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let mut a = _mm256_loadu_pd(acc.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vt = _mm256_loadu_pd(tp.add(i));
+        let mut vp = _mm256_loadu_pd(pp.add(i));
+        if CLAMP {
+            vp = clamp_vec_avx2(vp, lo, hi);
+        }
+        let vd = _mm256_sub_pd(vt, vp);
+        a = _mm256_add_pd(a, _mm256_mul_pd(vd, vd));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.as_mut_ptr(), a);
+    while i < n {
+        let d = *tp.add(i) - maybe_clamp::<CLAMP>(*pp.add(i));
+        *tail += d * d;
+        i += 1;
+    }
+}
+
+#[inline]
+fn acc_sq_diff<const CLAMP: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_sq_diff_avx2::<CLAMP>(acc, tail, y_true, y_pred);
+            }
+            return;
+        }
+    }
+    acc_sq_diff_scalar::<CLAMP>(acc, tail, y_true, y_pred);
+}
+
 #[inline]
 fn sum_sq_diff(y_true: &[f64], y_pred: &[f64]) -> f64 {
     let mut acc = [0.0_f64; 4];
@@ -82,6 +150,66 @@ fn fill_scaled_sigmoid<const CLAMP: bool>(src: &[f64], sigma: f64, dst: &mut [f6
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn fill_scaled_sigmoid_uninit_avx2<'a, const CLAMP: bool>(
+    src: &[f64],
+    sigma: f64,
+    dst: &'a mut [std::mem::MaybeUninit<f64>],
+) -> &'a [f64] {
+    use crate::functions::{clamp_vec_avx2, sigmoid_vec_avx2};
+    use std::arch::x86_64::{_mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd};
+
+    let n = src.len();
+    debug_assert!(n <= dst.len());
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr() as *mut f64;
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let vs = _mm256_set1_pd(sigma);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let mut x = _mm256_loadu_pd(sp.add(i));
+        if CLAMP {
+            x = clamp_vec_avx2(x, lo, hi);
+        }
+        let s = sigmoid_vec_avx2(_mm256_mul_pd(x, vs));
+        _mm256_storeu_pd(dp.add(i), s);
+        i += 4;
+    }
+    if i < n {
+        let rem = n - i;
+        let mut pad = [0.0_f64; 4];
+        pad[..rem].copy_from_slice(&src[i..]);
+        let mut x = _mm256_loadu_pd(pad.as_ptr());
+        if CLAMP {
+            x = clamp_vec_avx2(x, lo, hi);
+        }
+        let s = sigmoid_vec_avx2(_mm256_mul_pd(x, vs));
+        _mm256_storeu_pd(pad.as_mut_ptr(), s);
+        std::ptr::copy_nonoverlapping(pad.as_ptr(), dp.add(i), rem);
+    }
+    std::slice::from_raw_parts(dst.as_ptr() as *const f64, n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn acc_sigmoid_sq_diff_avx2<const CLAMP: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    let mut buf = [std::mem::MaybeUninit::<f64>::uninit(); SIGMOID_TILE];
+    for (tc, pc) in y_true.chunks(SIGMOID_TILE).zip(y_pred.chunks(SIGMOID_TILE)) {
+        let probs = fill_scaled_sigmoid_uninit_avx2::<CLAMP>(pc, sigma, &mut buf);
+        acc_sq_diff_avx2::<false>(acc, tail, tc, probs);
+    }
+}
+
 #[inline]
 fn acc_sigmoid_sq_diff<const CLAMP: bool>(
     acc: &mut [f64; 4],
@@ -90,11 +218,21 @@ fn acc_sigmoid_sq_diff<const CLAMP: bool>(
     y_true: &[f64],
     y_pred: &[f64],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_sigmoid_sq_diff_avx2::<CLAMP>(acc, tail, sigma, y_true, y_pred);
+            }
+            return;
+        }
+    }
     let mut buf = [0.0_f64; SIGMOID_TILE];
     for (tc, pc) in y_true.chunks(SIGMOID_TILE).zip(y_pred.chunks(SIGMOID_TILE)) {
         let dst = &mut buf[..tc.len()];
         fill_scaled_sigmoid::<CLAMP>(pc, sigma, dst);
-        acc_sq_diff::<false>(acc, tail, tc, dst);
+        acc_sq_diff_scalar::<false>(acc, tail, tc, dst);
     }
 }
 
@@ -138,8 +276,8 @@ fn count_binary_classes(y_true: &[f64]) -> (usize, usize, bool) {
     (n0, n1, true)
 }
 
-#[inline]
-fn acc_balanced_sq_diff(acc: &mut BalancedAcc, y_true: &[f64], probs: &[f64]) {
+#[inline(always)]
+fn acc_balanced_sq_diff_scalar(acc: &mut BalancedAcc, y_true: &[f64], probs: &[f64]) {
     // Targets are pre-validated to exact 0.0 or 1.0, and sigmoid outputs are either NaN
     // or finite in [0.0, 1.0], so branchless masking preserves exact zero terms and NaN propagation.
     let t_chunks = y_true.chunks_exact(4);
@@ -176,6 +314,57 @@ fn acc_balanced_sq_diff(acc: &mut BalancedAcc, y_true: &[f64], probs: &[f64]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn acc_balanced_sq_diff_avx2(acc: &mut BalancedAcc, y_true: &[f64], probs: &[f64]) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
+        _mm256_sub_pd,
+    };
+    let n = y_true.len().min(probs.len());
+    let (tp, pp) = (y_true.as_ptr(), probs.as_ptr());
+    let vone = _mm256_set1_pd(1.0);
+    let mut a0 = _mm256_loadu_pd(acc.acc0.as_ptr());
+    let mut a1 = _mm256_loadu_pd(acc.acc1.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vy = _mm256_loadu_pd(tp.add(i));
+        let vp = _mm256_loadu_pd(pp.add(i));
+        let vd = _mm256_sub_pd(vp, vy);
+        let vs = _mm256_mul_pd(vd, vd);
+        a1 = _mm256_add_pd(a1, _mm256_mul_pd(vy, vs));
+        a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_sub_pd(vone, vy), vs));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.acc0.as_mut_ptr(), a0);
+    _mm256_storeu_pd(acc.acc1.as_mut_ptr(), a1);
+    while i < n {
+        let yt = *tp.add(i);
+        let d = *pp.add(i) - yt;
+        let s = d * d;
+        acc.tail1 += yt * s;
+        acc.tail0 += (1.0 - yt) * s;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn acc_balanced_sigmoid_sq_diff_avx2<const CLAMP: bool>(
+    acc: &mut BalancedAcc,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    let mut buf = [std::mem::MaybeUninit::<f64>::uninit(); SIGMOID_TILE];
+    for (tc, pc) in y_true.chunks(SIGMOID_TILE).zip(y_pred.chunks(SIGMOID_TILE)) {
+        let probs = fill_scaled_sigmoid_uninit_avx2::<CLAMP>(pc, sigma, &mut buf);
+        acc_balanced_sq_diff_avx2(acc, tc, probs);
+    }
+}
+
 #[inline]
 fn acc_balanced_sigmoid_sq_diff<const CLAMP: bool>(
     acc: &mut BalancedAcc,
@@ -183,11 +372,21 @@ fn acc_balanced_sigmoid_sq_diff<const CLAMP: bool>(
     y_true: &[f64],
     y_pred: &[f64],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_balanced_sigmoid_sq_diff_avx2::<CLAMP>(acc, sigma, y_true, y_pred);
+            }
+            return;
+        }
+    }
     let mut buf = [0.0_f64; SIGMOID_TILE];
     for (tc, pc) in y_true.chunks(SIGMOID_TILE).zip(y_pred.chunks(SIGMOID_TILE)) {
         let dst = &mut buf[..tc.len()];
         fill_scaled_sigmoid::<CLAMP>(pc, sigma, dst);
-        acc_balanced_sq_diff(acc, tc, dst);
+        acc_balanced_sq_diff_scalar(acc, tc, dst);
     }
 }
 
@@ -210,6 +409,206 @@ pub(crate) fn softplus_stable(u: f64) -> f64 {
     u.max(0.0) + (-u.abs()).exp().ln_1p()
 }
 
+/// Branchless AVX2+FMA `softplus(u) = max(u, 0) + ln(1 + exp(-|u|))` (max abs err <= 4.44e-16).
+///
+/// # Safety
+///
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn softplus_vec_avx2(u: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castsi256_pd,
+        _mm256_cmp_pd, _mm256_cvtepi32_epi64, _mm256_cvtpd_epi32, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_fnmadd_pd, _mm256_max_pd, _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd,
+        _mm256_setzero_pd, _mm256_slli_epi64, _mm256_sub_pd, _mm_add_epi32, _mm_set1_epi32,
+        _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+    };
+    const INV_LN2: f64 = std::f64::consts::LOG2_E;
+    const LN2_HI_BITS: u64 = 0x3fe6_2e42_fefa_39ef;
+    const LN2_LO_BITS: u64 = 0x3c7a_bc9e_3b39_803f;
+    const SQRT2_M1: f64 = 0.414_213_562_373_095_03;
+
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let ln2_hi = _mm256_set1_pd(f64::from_bits(LN2_HI_BITS));
+    let ln2_lo = _mm256_set1_pd(f64::from_bits(LN2_LO_BITS));
+    let bias = _mm_set1_epi32(1023);
+
+    // `u` in second operand preserves NaN, +Inf -> +Inf, -Inf -> 0.0.
+    let u_pos = _mm256_max_pd(zero, u);
+    let a = _mm256_andnot_pd(_mm256_set1_pd(-0.0_f64), u);
+    let in_range = _mm256_cmp_pd::<_CMP_LT_OQ>(a, _mm256_set1_pd(40.0));
+    let z = _mm256_sub_pd(zero, _mm256_and_pd(a, in_range));
+
+    // Step 1: t = exp(z) on z in (-40, 0] via Cody-Waite + Estrin degree-12.
+    let k = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_pd(
+        z,
+        _mm256_set1_pd(INV_LN2),
+    ));
+    let r = _mm256_fnmadd_pd(k, ln2_lo, _mm256_fnmadd_pd(k, ln2_hi, z));
+    let r2 = _mm256_mul_pd(r, r);
+    let r4 = _mm256_mul_pd(r2, r2);
+    let r8 = _mm256_mul_pd(r4, r4);
+    let p01 = _mm256_add_pd(one, r);
+    let p23 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 6.0), r, _mm256_set1_pd(0.5));
+    let p45 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 120.0), r, _mm256_set1_pd(1.0 / 24.0));
+    let p67 = _mm256_fmadd_pd(
+        _mm256_set1_pd(1.0 / 5_040.0),
+        r,
+        _mm256_set1_pd(1.0 / 720.0),
+    );
+    let p89 = _mm256_fmadd_pd(
+        _mm256_set1_pd(1.0 / 362_880.0),
+        r,
+        _mm256_set1_pd(1.0 / 40_320.0),
+    );
+    let p1011 = _mm256_fmadd_pd(
+        _mm256_set1_pd(1.0 / 39_916_800.0),
+        r,
+        _mm256_set1_pd(1.0 / 3_628_800.0),
+    );
+    let p03 = _mm256_fmadd_pd(p23, r2, p01);
+    let p47 = _mm256_fmadd_pd(p67, r2, p45);
+    let p1012 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 479_001_600.0), r2, p1011);
+    let poly = _mm256_fmadd_pd(
+        _mm256_fmadd_pd(p1012, r2, p89),
+        r8,
+        _mm256_fmadd_pd(p47, r4, p03),
+    );
+    let pow2k = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_cvtepi32_epi64(
+        _mm_add_epi32(_mm256_cvtpd_epi32(k), bias),
+    )));
+    let t = _mm256_mul_pd(poly, pow2k);
+
+    // Step 2: ln(1 + t) on t in [0, 1] with single branchless split at sqrt(2) - 1.
+    let gt = _mm256_cmp_pd::<_CMP_GT_OQ>(t, _mm256_set1_pd(SQRT2_M1));
+    let num = _mm256_blendv_pd(t, _mm256_sub_pd(t, one), gt);
+    let den = _mm256_blendv_pd(
+        _mm256_add_pd(t, _mm256_set1_pd(2.0)),
+        _mm256_add_pd(t, _mm256_set1_pd(3.0)),
+        gt,
+    );
+    let s = _mm256_div_pd(num, den);
+    let w = _mm256_mul_pd(s, s);
+    let w2 = _mm256_mul_pd(w, w);
+    let w4 = _mm256_mul_pd(w2, w2);
+    let q01 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 5.0), w, _mm256_set1_pd(1.0 / 3.0));
+    let q23 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 9.0), w, _mm256_set1_pd(1.0 / 7.0));
+    let q45 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 13.0), w, _mm256_set1_pd(1.0 / 11.0));
+    let q67 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 17.0), w, _mm256_set1_pd(1.0 / 15.0));
+    let q89 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 21.0), w, _mm256_set1_pd(1.0 / 19.0));
+    let q07 = _mm256_fmadd_pd(
+        _mm256_fmadd_pd(q67, w2, q45),
+        w4,
+        _mm256_fmadd_pd(q23, w2, q01),
+    );
+    let q = _mm256_fmadd_pd(q89, _mm256_mul_pd(w4, w4), q07);
+
+    let s2 = _mm256_add_pd(s, s);
+    let tail_ln = _mm256_fmadd_pd(_mm256_mul_pd(s2, w), q, _mm256_and_pd(gt, ln2_lo));
+    let ln1p_t = _mm256_add_pd(_mm256_and_pd(gt, ln2_hi), _mm256_add_pd(s2, tail_ln));
+    _mm256_add_pd(u_pos, _mm256_and_pd(ln1p_t, in_range))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn acc_log_loss_avx2<const CLAMP: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_and_pd, _mm256_cmp_pd, _mm256_loadu_pd, _mm256_mul_pd,
+        _mm256_set1_pd, _mm256_storeu_pd, _mm256_xor_pd, _CMP_EQ_OQ,
+    };
+    let n = y_true.len().min(y_pred.len());
+    let (tp, pp) = (y_true.as_ptr(), y_pred.as_ptr());
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let vs = _mm256_set1_pd(sigma);
+    let vone = _mm256_set1_pd(1.0);
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+    let mut a = _mm256_loadu_pd(acc.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vy = _mm256_loadu_pd(tp.add(i));
+        let mut vp = _mm256_loadu_pd(pp.add(i));
+        if CLAMP {
+            vp = clamp_vec_avx2(vp, lo, hi);
+        }
+        let sz = _mm256_mul_pd(vs, vp);
+        let flip = _mm256_and_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(vy, vone), sign_mask);
+        let u = _mm256_xor_pd(sz, flip);
+        a = _mm256_add_pd(a, softplus_vec_avx2(u));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.as_mut_ptr(), a);
+    while i < n {
+        let sz = sigma * maybe_clamp::<CLAMP>(*pp.add(i));
+        let yt = *tp.add(i);
+        *tail += softplus_stable(if yt == 1.0 { -sz } else { sz });
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn acc_balanced_log_loss_avx2<const CLAMP: bool>(
+    acc: &mut BalancedAcc,
+    sigma: f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_cmp_pd, _mm256_loadu_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_xor_pd, _CMP_EQ_OQ,
+    };
+    let n = y_true.len().min(y_pred.len());
+    let (tp, pp) = (y_true.as_ptr(), y_pred.as_ptr());
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let vs = _mm256_set1_pd(sigma);
+    let vone = _mm256_set1_pd(1.0);
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+    let mut a0 = _mm256_loadu_pd(acc.acc0.as_ptr());
+    let mut a1 = _mm256_loadu_pd(acc.acc1.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vy = _mm256_loadu_pd(tp.add(i));
+        let mut vp = _mm256_loadu_pd(pp.add(i));
+        if CLAMP {
+            vp = clamp_vec_avx2(vp, lo, hi);
+        }
+        let sz = _mm256_mul_pd(vs, vp);
+        let m1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(vy, vone);
+        let u = _mm256_xor_pd(sz, _mm256_and_pd(m1, sign_mask));
+        let loss = softplus_vec_avx2(u);
+        // Bitwise mask avoids 0.0 * Inf = NaN when the opposite class has +Inf or NaN.
+        a1 = _mm256_add_pd(a1, _mm256_and_pd(loss, m1));
+        a0 = _mm256_add_pd(a0, _mm256_andnot_pd(m1, loss));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.acc0.as_mut_ptr(), a0);
+    _mm256_storeu_pd(acc.acc1.as_mut_ptr(), a1);
+    while i < n {
+        let sz = sigma * maybe_clamp::<CLAMP>(*pp.add(i));
+        if *tp.add(i) == 1.0 {
+            acc.tail1 += softplus_stable(-sz);
+        } else {
+            acc.tail0 += softplus_stable(sz);
+        }
+        i += 1;
+    }
+}
+
 #[inline]
 fn acc_log_loss<const CLAMP: bool>(
     acc: &mut [f64; 4],
@@ -218,6 +617,16 @@ fn acc_log_loss<const CLAMP: bool>(
     y_true: &[f64],
     y_pred: &[f64],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_log_loss_avx2::<CLAMP>(acc, tail, sigma, y_true, y_pred);
+            }
+            return;
+        }
+    }
     // Targets are pre-validated to exact 0.0 or 1.0. Branch on class to avoid `0.0 * Inf`
     // and ensure sign symmetry with `acc_balanced_log_loss`.
     let t_chunks = y_true.chunks_exact(4);
@@ -247,6 +656,16 @@ fn acc_balanced_log_loss<const CLAMP: bool>(
     y_true: &[f64],
     y_pred: &[f64],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_balanced_log_loss_avx2::<CLAMP>(acc, sigma, y_true, y_pred);
+            }
+            return;
+        }
+    }
     // Targets are pre-validated to exact 0.0 or 1.0. Branch on class rather than
     // multiplying by `0.0` so `softplus(+Inf)` on one class never yields `0.0 * Inf = NaN`
     // in the opposite class accumulator.
@@ -341,6 +760,50 @@ fn balanced_log_loss_with_counts(
     0.5 * mean1 + 0.5 * mean0
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn acc_abs_diff_avx2<const CLAMP: bool, const ROUND: bool>(
+    acc: &mut [f64; 4],
+    tail: &mut f64,
+    y_true: &[f64],
+    y_pred: &[f64],
+) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_andnot_pd, _mm256_loadu_pd, _mm256_round_pd, _mm256_set1_pd,
+        _mm256_storeu_pd, _mm256_sub_pd, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+    };
+    let n = y_true.len().min(y_pred.len());
+    let (tp, pp) = (y_true.as_ptr(), y_pred.as_ptr());
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let sign_mask = _mm256_set1_pd(-0.0_f64);
+    let mut a = _mm256_loadu_pd(acc.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vt = _mm256_loadu_pd(tp.add(i));
+        let mut vp = _mm256_loadu_pd(pp.add(i));
+        if CLAMP {
+            vp = clamp_vec_avx2(vp, lo, hi);
+        }
+        if ROUND {
+            vp = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vp);
+        }
+        a = _mm256_add_pd(a, _mm256_andnot_pd(sign_mask, _mm256_sub_pd(vt, vp)));
+        i += 4;
+    }
+    _mm256_storeu_pd(acc.as_mut_ptr(), a);
+    while i < n {
+        let mut pv = maybe_clamp::<CLAMP>(*pp.add(i));
+        if ROUND {
+            pv = pv.round_ties_even();
+        }
+        *tail += (*tp.add(i) - pv).abs();
+        i += 1;
+    }
+}
+
 #[inline]
 fn acc_abs_diff<const CLAMP: bool>(
     acc: &mut [f64; 4],
@@ -348,6 +811,16 @@ fn acc_abs_diff<const CLAMP: bool>(
     y_true: &[f64],
     y_pred: &[f64],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_abs_diff_avx2::<CLAMP, false>(acc, tail, y_true, y_pred);
+            }
+            return;
+        }
+    }
     let t_chunks = y_true.chunks_exact(4);
     let p_chunks = y_pred.chunks_exact(4);
     let t_rem = t_chunks.remainder();
@@ -411,6 +884,13 @@ fn acc_abs_diff_int<const CLAMP: bool>(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2 and FMA support.
+            unsafe {
+                acc_abs_diff_avx2::<CLAMP, true>(acc, tail, y_true, y_pred);
+            }
+            return;
+        }
         if std::arch::is_x86_feature_detected!("sse4.1") {
             // SAFETY: Runtime CPU feature detection confirmed SSE4.1 support.
             unsafe {
@@ -1340,6 +1820,108 @@ impl TiledFitnessAcc {
                 }
             }
             TiledAccState::Unsupported => {}
+        }
+    }
+
+    /// Accumulates one matching slice tile `(y_true, y_pred)` inside an already-dispatched
+    /// AVX2+FMA region without per-tile CPU feature checks or `vzeroupper` transitions.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure the current CPU supports `avx2` and `fma`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn push_tile_avx2<const CLAMP: bool>(
+        &mut self,
+        y_true: &[f64],
+        y_pred: &[f64],
+    ) {
+        assert_matching_len("TiledFitnessAcc::push_tile_avx2", y_true, y_pred);
+        match &mut self.state {
+            TiledAccState::Rmse { acc, tail }
+            | TiledAccState::Mse { acc, tail }
+            | TiledAccState::R2 { acc, tail, .. } => {
+                acc_sq_diff_avx2::<CLAMP>(acc, tail, y_true, y_pred);
+            }
+            TiledAccState::Mae { acc, tail } => {
+                acc_abs_diff_avx2::<CLAMP, false>(acc, tail, y_true, y_pred);
+            }
+            TiledAccState::MaeInt { acc, tail } => {
+                acc_abs_diff_avx2::<CLAMP, true>(acc, tail, y_true, y_pred);
+            }
+            TiledAccState::R2Constant {
+                target,
+                has_nan,
+                all_exact,
+            } => {
+                for &yp in y_pred {
+                    let v = maybe_clamp::<CLAMP>(yp);
+                    if v.is_nan() {
+                        *has_nan = true;
+                    } else if v != *target {
+                        *all_exact = false;
+                    }
+                }
+            }
+            TiledAccState::SigmoidRmse { sigma, acc, tail } => {
+                if sigma.is_finite() && *sigma > 0.0 {
+                    acc_sigmoid_sq_diff_avx2::<CLAMP>(acc, tail, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::BalancedSigmoidRmse {
+                sigma, valid, acc, ..
+            } => {
+                if *valid {
+                    acc_balanced_sigmoid_sq_diff_avx2::<CLAMP>(acc, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::LogLoss {
+                sigma,
+                valid,
+                acc,
+                tail,
+            } => {
+                if *valid {
+                    acc_log_loss_avx2::<CLAMP>(acc, tail, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::BalancedLogLoss {
+                sigma, valid, acc, ..
+            } => {
+                if *valid {
+                    acc_balanced_log_loss_avx2::<CLAMP>(acc, *sigma, y_true, y_pred);
+                }
+            }
+            TiledAccState::Unsupported => {}
+        }
+    }
+
+    /// Returns `true` when this metric accumulates plain squared residuals (`Rmse`, `Mse`, or
+    /// non-constant `R2`), enabling single-pass fused SIMD loops to update `(acc, tail)` directly.
+    #[inline]
+    pub(crate) fn is_sq_diff(&self) -> bool {
+        matches!(
+            self.state,
+            TiledAccState::Rmse { .. } | TiledAccState::Mse { .. } | TiledAccState::R2 { .. }
+        )
+    }
+
+    /// Adds pre-accumulated 4-lane squared-residual lanes `(lanes, tail)` directly into an
+    /// `Rmse`/`Mse`/`R2` accumulator (preserves exact 4-lane order).
+    #[inline]
+    pub(crate) fn add_sq_diff_lanes(&mut self, lanes: [f64; 4], extra_tail: f64) {
+        match &mut self.state {
+            TiledAccState::Rmse { acc, tail }
+            | TiledAccState::Mse { acc, tail }
+            | TiledAccState::R2 { acc, tail, .. } => {
+                acc[0] += lanes[0];
+                acc[1] += lanes[1];
+                acc[2] += lanes[2];
+                acc[3] += lanes[3];
+                *tail += extra_tail;
+            }
+            _ => unreachable!("add_sq_diff_lanes requires is_sq_diff() == true"),
         }
     }
 

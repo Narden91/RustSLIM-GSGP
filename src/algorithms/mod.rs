@@ -1,12 +1,13 @@
 //! Evolutionary algorithms: Standard GP, Standard GSGP, and SLIM-GSGP.
 
 pub(crate) mod common;
+pub(crate) mod memory;
 
 pub use common::{
-    estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, split_train_validation,
-    validate_early_stopping, EarlyStoppingConfig, GenerationStats, MemoryBreakdown, RunStats,
-    StopReason,
+    split_train_validation, validate_early_stopping, EarlyStoppingConfig, GenerationStats,
+    RunStats, StopReason,
 };
+pub use memory::{estimate_gp_memory, estimate_gsgp_memory, estimate_slim_memory, MemoryBreakdown};
 
 /// Standard Genetic Programming (GP).
 pub mod gp;

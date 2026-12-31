@@ -1,5 +1,6 @@
 //! Structural and semantic population diversity metrics.
 
+use crate::functions::has_avx2_fma;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -78,8 +79,8 @@ pub fn niche_entropy(node_counts: &[usize], n_niches: usize) -> f64 {
     }
 }
 
-#[inline]
-fn sum_sq_diff_1x1(a: &[f64], b: &[f64]) -> f64 {
+#[inline(always)]
+fn sum_sq_diff_1x1_inner(a: &[f64], b: &[f64]) -> f64 {
     let mut s = [0.0_f64; 4];
     let ac = a.chunks_exact(4);
     let bc = b.chunks_exact(4);
@@ -103,11 +104,27 @@ fn sum_sq_diff_1x1(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn sum_sq_diff_1x1_avx2(a: &[f64], b: &[f64]) -> f64 {
+    sum_sq_diff_1x1_inner(a, b)
+}
+
+#[inline]
+fn sum_sq_diff_1x1(a: &[f64], b: &[f64]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+        return unsafe { sum_sq_diff_1x1_avx2(a, b) };
+    }
+    sum_sq_diff_1x1_inner(a, b)
+}
+
 /// 4x2 register-tiled SIMD microkernel accumulating direct `(a - b)^2` differences
 /// (avoiding Gram expansion to prevent catastrophic cancellation).
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn add_sq_dist_4x2(
+fn add_sq_dist_4x2_inner(
     a0: &[f64],
     a1: &[f64],
     a2: &[f64],
@@ -214,6 +231,45 @@ fn add_sq_dist_4x2(
     sq1[1] += r11;
     sq1[2] += r21;
     sq1[3] += r31;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_sq_dist_4x2_avx2(
+    a0: &[f64],
+    a1: &[f64],
+    a2: &[f64],
+    a3: &[f64],
+    b0: &[f64],
+    b1: &[f64],
+    sq0: &mut [f64; 4],
+    sq1: &mut [f64; 4],
+) {
+    add_sq_dist_4x2_inner(a0, a1, a2, a3, b0, b1, sq0, sq1);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn add_sq_dist_4x2(
+    a0: &[f64],
+    a1: &[f64],
+    a2: &[f64],
+    a3: &[f64],
+    b0: &[f64],
+    b1: &[f64],
+    sq0: &mut [f64; 4],
+    sq1: &mut [f64; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+        unsafe {
+            add_sq_dist_4x2_avx2(a0, a1, a2, a3, b0, b1, sq0, sq1);
+        }
+        return;
+    }
+    add_sq_dist_4x2_inner(a0, a1, a2, a3, b0, b1, sq0, sq1);
 }
 
 #[cold]

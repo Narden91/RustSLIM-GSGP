@@ -1,18 +1,19 @@
 use super::block::{
-    accumulate_slice_in_place, combine_two_sigs_lhs_mut, combine_two_sigs_rhs_mut,
-    eval_clamped_slice, one_tree_delta, one_tree_delta_from_sigmoid, two_trees_delta_from_sigmoid,
-    SlimBlock,
+    accumulate_slice_in_place, combine_scaled_sum_and_eval_into, eval_block_and_inflate_fused,
+    eval_clamped_slice, eval_delta_block_from_sources_into, scale_slice_in_place, AggTarget,
+    DeltaTreeSource, SlimBlock,
 };
 use super::config::{SlimConfig, SlimStepStrategy};
 use super::individual::{InflatedBlock, SlimIndividual};
 use super::population::{SlimPopulation, SlimWorkerScratch};
 use crate::algorithms::common::{
     active_log_path, effective_elites, report_generation, resolve_test_pair,
-    write_settings_if_logged, BoundedExprCache, EarlyStoppingState, FxHasher, GenerationReport,
-    GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
+    write_settings_if_logged, BoundedExprCache, BufferPool, EarlyStoppingState, FxHasher,
+    GenerationReport, GenerationStats, ReportConfig, ResolvedTrainingSplit, RunStats, ScratchPool,
+    LARGE_N_FINE_GRAIN_ROWS, SEMANTIC_CACHE_MAX_ROWS,
 };
 use crate::fitness::PreparedMetric;
-use crate::functions::clamp_slice_in_place;
+use crate::functions::{clamp_slice_in_place, has_avx2_fma};
 use crate::logger::{GenerationLogWriter, RunInfo};
 use crate::selection::{get_best_indices, tournament_select_index};
 use crate::tree::{
@@ -30,9 +31,16 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 const EXPR_CACHE_MAX_ENTRIES: usize = 4_096;
+/// Admit only shallow depth-<=2 trees (`node_count <= 3`, 62-98% of Grow draws) to cross-gen
+/// semantic cache so one-off deep trees do not evict/block high-reuse entries under the 4 MiB cap.
+const CACHE_ADMIT_MAX_NODES: usize = 3;
+/// Cap transient within-generation shared-tree deduplication memory at 32 MiB.
+const SHARED_DEDUP_MAX_BYTES: usize = 32 * 1024 * 1024;
 const BLOCK_TEST_CACHE_PRUNE_THRESHOLD: usize = 4_096;
 const BLOCK_TEST_CACHE_MAX_ENTRIES: usize = 8_192;
 const MIN_DELTA_NORM_SQ: f64 = 1e-30;
+const FAST_SCALE_MAX: f64 = 1e140;
+const FAST_SCALE_MIN: f64 = 1e-140;
 
 type FxBuildHasher = BuildHasherDefault<FxHasher>;
 type BlockTestCache = HashMap<usize, (Weak<SlimBlock>, Vec<f64>), FxBuildHasher>;
@@ -81,6 +89,8 @@ struct SlimRunContext<'a> {
     train_metric: PreparedMetric<'a>,
     test_metric: Option<PreparedMetric<'a>>,
     pool: Option<&'a rayon::ThreadPool>,
+    omit_block_train_semantics: bool,
+    cache_enabled: bool,
     report_cfg: ReportConfig<'a>,
 }
 
@@ -88,6 +98,7 @@ struct SlimRunContext<'a> {
 struct SlimEvoState {
     cache: SlimExprCache,
     scratch_pool: ScratchPool<SlimWorkerScratch>,
+    buf_pool: BufferPool,
 }
 
 struct TestEvalScratch {
@@ -158,10 +169,107 @@ enum OffspringPlan {
     },
 }
 
-enum CacheUpdate {
-    None,
-    One(ExprNode, Arc<Vec<f64>>),
-    Two(ExprNode, Arc<Vec<f64>>, ExprNode, Arc<Vec<f64>>),
+/// Tree evaluation source selected in Phase 1 for Phase 2b execution.
+enum ExecTreeSource {
+    Cached(Arc<Vec<f64>>),
+    Shared(usize),
+    Inline,
+}
+
+impl ExecTreeSource {
+    #[inline]
+    fn is_miss(&self) -> bool {
+        matches!(self, Self::Inline)
+    }
+
+    #[inline]
+    fn as_delta_source<'a>(
+        &'a self,
+        expr: &'a ExprNode,
+        shared_sems: &'a [Vec<f64>],
+    ) -> DeltaTreeSource<'a> {
+        match self {
+            Self::Cached(arc) => DeltaTreeSource::Cached(arc.as_slice()),
+            Self::Shared(idx) => DeltaTreeSource::Cached(shared_sems[*idx].as_slice()),
+            Self::Inline => DeltaTreeSource::Expr(expr),
+        }
+    }
+}
+
+/// Phase-2a deduplicated or cache-admitted tree task evaluated once before Phase 2b.
+struct SharedTreeTask {
+    expr: ExprNode,
+    admit_to_cache: bool,
+}
+
+/// Phase-2b execution plan with pre-assigned recycled/in-place buffers and resolved sources.
+enum ExecPlan {
+    Copy(usize),
+    Deflate {
+        p_idx: usize,
+        remove_idx: usize,
+        agg_buf: Vec<f64>,
+        in_place_agg: bool,
+    },
+    InformedDeflate {
+        p_idx: usize,
+        cands: [usize; 2],
+        n_cands: usize,
+        buf0: Vec<f64>,
+        buf1: Vec<f64>,
+        in_place_single: bool,
+    },
+    Inflate {
+        p_idx: usize,
+        block: SlimBlock,
+        t1: ExecTreeSource,
+        t2: Option<ExecTreeSource>,
+        agg_buf: Vec<f64>,
+        in_place_agg: bool,
+        block_buf: Option<Vec<f64>>,
+    },
+    FittedInflate {
+        p_idx: usize,
+        unit_block: SlimBlock,
+        t1: ExecTreeSource,
+        t2: Option<ExecTreeSource>,
+        replace_cands: Option<([usize; 2], usize)>,
+        h_buf: Vec<f64>,
+        agg_buf: Vec<f64>,
+    },
+    ReplaceOnly {
+        p_idx: usize,
+        unit_block: SlimBlock,
+        t1: ExecTreeSource,
+        t2: Option<ExecTreeSource>,
+        replace_cands: ([usize; 2], usize),
+        h_buf: Vec<f64>,
+        agg_buf: Vec<f64>,
+    },
+}
+
+impl ExecPlan {
+    /// Static LPT work weight used to dispatch heavy plans first across hybrid P/E/LPE cores.
+    #[inline]
+    fn cost_weight(&self) -> u8 {
+        match self {
+            Self::Copy(_) => 0,
+            Self::Deflate { .. } => 2,
+            Self::InformedDeflate { n_cands, .. } => {
+                if *n_cands >= 2 {
+                    3
+                } else {
+                    2
+                }
+            }
+            Self::Inflate { t1, t2, .. } => {
+                let misses = u8::from(t1.is_miss())
+                    + u8::from(t2.as_ref().is_some_and(ExecTreeSource::is_miss));
+                1 + misses + u8::from(misses > 0)
+            }
+            Self::FittedInflate { .. } | Self::ReplaceOnly { .. } => 5,
+        }
+    }
 }
 
 fn block_with_ms(block: &SlimBlock, ms: f64) -> SlimBlock {
@@ -223,7 +331,14 @@ fn sample_delta_block<R: Rng>(
 
 type CachedBlockSems = (Option<Arc<Vec<f64>>>, Option<Arc<Vec<f64>>>);
 
-fn lookup_block_cache(block: &SlimBlock, cache: &SlimExprCache) -> CachedBlockSems {
+fn lookup_block_cache(
+    block: &SlimBlock,
+    cache: &SlimExprCache,
+    cache_enabled: bool,
+) -> CachedBlockSems {
+    if !cache_enabled {
+        return (None, None);
+    }
     match block {
         SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
             (cache.get(tree1).cloned(), cache.get(tree2).cloned())
@@ -233,8 +348,13 @@ fn lookup_block_cache(block: &SlimBlock, cache: &SlimExprCache) -> CachedBlockSe
     }
 }
 
-fn plan_inflate_block(p_idx: usize, block: SlimBlock, cache: &SlimExprCache) -> OffspringPlan {
-    let (cached_t1, cached_t2) = lookup_block_cache(&block, cache);
+fn plan_inflate_block(
+    p_idx: usize,
+    block: SlimBlock,
+    cache: &SlimExprCache,
+    cache_enabled: bool,
+) -> OffspringPlan {
+    let (cached_t1, cached_t2) = lookup_block_cache(&block, cache, cache_enabled);
     OffspringPlan::Inflate {
         p_idx,
         block,
@@ -321,7 +441,10 @@ fn plan_inflate_for_parent<R: Rng>(
             return (plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng), true);
         }
 
-        return (plan_inflate_block(p_idx, block, cache), false);
+        return (
+            plan_inflate_block(p_idx, block, cache, ctx.cache_enabled),
+            false,
+        );
     }
 
     let allow_replace = cfg.step_strategy == SlimStepStrategy::FittedWithReplacement;
@@ -337,7 +460,7 @@ fn plan_inflate_for_parent<R: Rng>(
                 ctx.grow_opts,
                 rng,
             );
-            let (cached_t1, cached_t2) = lookup_block_cache(&unit_block, cache);
+            let (cached_t1, cached_t2) = lookup_block_cache(&unit_block, cache, ctx.cache_enabled);
             let replace_cands = draw_distinct_non_base_candidates(parent.size, rng);
             return (
                 OffspringPlan::ReplaceOnly {
@@ -366,7 +489,7 @@ fn plan_inflate_for_parent<R: Rng>(
         .is_some_and(|max_d| parent.predicted_depth_with(&unit_block) > max_d)
     {
         if allow_replace && parent.size >= 2 {
-            let (cached_t1, cached_t2) = lookup_block_cache(&unit_block, cache);
+            let (cached_t1, cached_t2) = lookup_block_cache(&unit_block, cache, ctx.cache_enabled);
             let replace_cands = draw_distinct_non_base_candidates(parent.size, rng);
             return (
                 OffspringPlan::ReplaceOnly {
@@ -382,7 +505,7 @@ fn plan_inflate_for_parent<R: Rng>(
         return (plan_fallback_copy_or_deflate(p_idx, parent, cfg, rng), true);
     }
 
-    let (cached_t1, cached_t2) = lookup_block_cache(&unit_block, cache);
+    let (cached_t1, cached_t2) = lookup_block_cache(&unit_block, cache, ctx.cache_enabled);
     let replace_cands = (allow_replace && parent.size >= 2)
         .then(|| draw_distinct_non_base_candidates(parent.size, rng));
     (
@@ -432,7 +555,10 @@ fn plan_deflate<R: Rng>(
             {
                 (OffspringPlan::Copy(p_idx), true)
             } else {
-                (plan_inflate_block(p_idx, block, cache), false)
+                (
+                    plan_inflate_block(p_idx, block, cache, ctx.cache_enabled),
+                    false,
+                )
             }
         }
     } else {
@@ -463,108 +589,6 @@ fn plan_offspring<R: Rng>(
         plan_deflate(population, ctx, cache, rng)
     } else {
         plan_inflate(population, ctx, cache, rng)
-    }
-}
-
-/// A random tree and its training semantics, ready for insertion into the semantics cache.
-type CacheEntry = (ExprNode, Arc<Vec<f64>>);
-
-/// Resolves a cached semantic vector or evaluates `tree` and emits a new cache entry.
-fn resolve_cached_tree(
-    tree: &ExprNode,
-    cached: Option<Arc<Vec<f64>>>,
-    logistic: bool,
-    x_train: &Matrix,
-    scratch: &mut EvalScratch,
-) -> Result<(Arc<Vec<f64>>, Option<CacheEntry>)> {
-    if let Some(sem) = cached {
-        return Ok((sem, None));
-    }
-    let vec = if logistic {
-        tree.eval_logistic_with_scratch(x_train, scratch)?
-    } else {
-        tree.eval_with_scratch(x_train, scratch)?
-    };
-    let sem = Arc::new(vec);
-    let entry = (tree.clone(), Arc::clone(&sem));
-    Ok((sem, Some(entry)))
-}
-
-fn eval_train_delta_block(
-    block: &SlimBlock,
-    cached_t1: Option<Arc<Vec<f64>>>,
-    cached_t2: Option<Arc<Vec<f64>>>,
-    x_train: &Matrix,
-    cache_has_room: bool,
-    scratch: &mut EvalScratch,
-    tmp_buf: &mut Vec<f64>,
-) -> Result<(Vec<f64>, CacheUpdate)> {
-    match block {
-        SlimBlock::TwoTreeDelta {
-            tree1,
-            tree2,
-            ms,
-            operator,
-        } => {
-            if !cache_has_room {
-                let sem = match (cached_t1, cached_t2) {
-                    (Some(s1), Some(s2)) => two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator),
-                    (Some(s1), None) => {
-                        let mut sig2 = tree2.eval_logistic_with_scratch(x_train, scratch)?;
-                        combine_two_sigs_rhs_mut(&s1, &mut sig2, *ms, *operator);
-                        sig2
-                    }
-                    (None, Some(s2)) => {
-                        let mut sig1 = tree1.eval_logistic_with_scratch(x_train, scratch)?;
-                        combine_two_sigs_lhs_mut(&mut sig1, &s2, *ms, *operator);
-                        sig1
-                    }
-                    (None, None) => block.eval_with_scratch(x_train, scratch, tmp_buf)?,
-                };
-                return Ok((sem, CacheUpdate::None));
-            }
-
-            let (s1, u1) = resolve_cached_tree(tree1, cached_t1, true, x_train, scratch)?;
-            let (s2, u2) =
-                if cached_t2.is_none() && ExprKey::from_ref(tree1) == ExprKey::from_ref(tree2) {
-                    (Arc::clone(&s1), None)
-                } else {
-                    resolve_cached_tree(tree2, cached_t2, true, x_train, scratch)?
-                };
-            let sem = two_trees_delta_from_sigmoid(&s1, &s2, *ms, *operator);
-            let update = match (u1, u2) {
-                (None, None) => CacheUpdate::None,
-                (Some((e, s)), None) | (None, Some((e, s))) => CacheUpdate::One(e, s),
-                (Some((e1, s1)), Some((e2, s2))) => CacheUpdate::Two(e1, s1, e2, s2),
-            };
-            Ok((sem, update))
-        }
-        SlimBlock::OneTreeDelta {
-            tree,
-            ms,
-            operator,
-            sigmoid,
-        } => {
-            if !cache_has_room && cached_t1.is_none() {
-                let sem = block.eval_with_scratch(x_train, scratch, tmp_buf)?;
-                return Ok((sem, CacheUpdate::None));
-            }
-            let (val, update) = resolve_cached_tree(tree, cached_t1, *sigmoid, x_train, scratch)?;
-            let sem = if *sigmoid {
-                one_tree_delta_from_sigmoid(&val, *ms, *operator)
-            } else {
-                one_tree_delta(&val, *ms, *operator, false)
-            };
-            let cache_update = match update {
-                Some((e, s)) => CacheUpdate::One(e, s),
-                None => CacheUpdate::None,
-            };
-            Ok((sem, cache_update))
-        }
-        SlimBlock::Base(_) => Ok((
-            block.eval_with_scratch(x_train, scratch, tmp_buf)?,
-            CacheUpdate::None,
-        )),
     }
 }
 
@@ -1087,20 +1111,21 @@ fn initialize_generation_zero<R: Rng>(
         rng,
     );
     let n_trees = init_trees.len();
-    let population = SlimPopulation::initialize_and_evaluate(
+    let (population, n_unique) = SlimPopulation::initialize_and_evaluate(
         init_trees,
         (ctx.x_train, ctx.y_train),
         ctx.eager_x_test,
         cfg,
         &ctx.train_metric,
+        ctx.omit_block_train_semantics,
         ctx.pool,
         scratch_pool,
     )?;
     let counts = SlimGenCounts {
         nominal_slots: n_trees,
-        evaluations: n_trees,
+        evaluations: n_unique,
         cache_hits: 0,
-        duplicate_candidates: 0,
+        duplicate_candidates: n_trees.saturating_sub(n_unique),
         copies: 0,
         fallbacks: 0,
     };
@@ -1121,6 +1146,234 @@ fn is_better_scaled_delta(d_cand: f64, m_cand: f64, d_best: f64, m_best: f64) ->
     let s_cand = m_cand / m;
     let s_best = m_best / m;
     (d_cand * (s_cand * s_cand)) < (d_best * (s_best * s_best))
+}
+
+/// Returns `(num, den, max_r, max_h, all_finite)` for residual `r_i = y_i - clamp(agg_i)` vs `h_i`
+/// in a single AVX2 pass with zero heap allocation for `r`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn residual_dot_stats_avx2(
+    y_train: &[f64],
+    parent_agg: &[f64],
+    h: &[f64],
+) -> (f64, f64, f64, f64, bool) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_andnot_pd, _mm256_loadu_pd, _mm256_max_pd, _mm256_mul_pd,
+        _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let n = y_train.len();
+    let (yp, ap, hp) = (y_train.as_ptr(), parent_agg.as_ptr(), h.as_ptr());
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let sign = _mm256_set1_pd(-0.0_f64);
+    let mut vnum = _mm256_setzero_pd();
+    let mut vden = _mm256_setzero_pd();
+    let mut vmax_r = _mm256_setzero_pd();
+    let mut vmax_h = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vr = _mm256_sub_pd(
+            _mm256_loadu_pd(yp.add(i)),
+            clamp_vec_avx2(_mm256_loadu_pd(ap.add(i)), lo, hi),
+        );
+        let vh = _mm256_loadu_pd(hp.add(i));
+        let ar = _mm256_andnot_pd(sign, vr);
+        let ah = _mm256_andnot_pd(sign, vh);
+        vmax_r = _mm256_max_pd(vmax_r, ar);
+        vmax_h = _mm256_max_pd(vmax_h, ah);
+        vnum = _mm256_add_pd(vnum, _mm256_mul_pd(vr, vh));
+        vden = _mm256_add_pd(vden, _mm256_mul_pd(vh, vh));
+        i += 4;
+    }
+    let mut num_l = [0.0_f64; 4];
+    let mut den_l = [0.0_f64; 4];
+    let mut mr_l = [0.0_f64; 4];
+    let mut mh_l = [0.0_f64; 4];
+    _mm256_storeu_pd(num_l.as_mut_ptr(), vnum);
+    _mm256_storeu_pd(den_l.as_mut_ptr(), vden);
+    _mm256_storeu_pd(mr_l.as_mut_ptr(), vmax_r);
+    _mm256_storeu_pd(mh_l.as_mut_ptr(), vmax_h);
+
+    let mut num = (num_l[0] + num_l[1]) + (num_l[2] + num_l[3]);
+    let mut den = (den_l[0] + den_l[1]) + (den_l[2] + den_l[3]);
+    let mut max_r = 0.0_f64;
+    let mut max_h = 0.0_f64;
+    for k in 0..4 {
+        if !mr_l[k].is_finite() || !mh_l[k].is_finite() {
+            return (0.0, 0.0, 0.0, 0.0, false);
+        }
+        max_r = max_r.max(mr_l[k]);
+        max_h = max_h.max(mh_l[k]);
+    }
+    // Check NaN propagation: `_mm256_max_pd(vmax, NaN)` in x86 returns second operand (NaN),
+    // which triggers `!is_finite()` above unless a subsequent lane overwrote it; check sum finiteness
+    // and scan for non-finite only if needed, OR verify via `num`/`den` + explicit finite check:
+    // Actually x86 `vmaxpd(a, b)` returns `b` if either is NaN, so a later non-NaN `b` could mask
+    // an earlier NaN! Guard against that explicitly with `num.is_finite() && den.is_finite()` plus
+    // scanning if any NaN could have been zeroed by `0 * NaN = NaN` (which ALWAYS poisons `num`/`den`!).
+    if !num.is_finite() || !den.is_finite() {
+        // Wait: overflow of `num`/`den` on large finite numbers is valid (handled by rescaled fallback),
+        // whereas NaN or Inf in inputs returns `all_finite = false`. Verify exact input finiteness.
+        let mut exact_mr = 0.0_f64;
+        let mut exact_mh = 0.0_f64;
+        for idx in 0..n {
+            let ri = *yp.add(idx) - (*ap.add(idx)).clamp(CLAMP_MIN, CLAMP_MAX);
+            let hi = *hp.add(idx);
+            if !ri.is_finite() || !hi.is_finite() {
+                return (0.0, 0.0, 0.0, 0.0, false);
+            }
+            exact_mr = exact_mr.max(ri.abs());
+            exact_mh = exact_mh.max(hi.abs());
+        }
+        return (num, den, exact_mr, exact_mh, true);
+    }
+    while i < n {
+        let ri = *yp.add(i) - (*ap.add(i)).clamp(CLAMP_MIN, CLAMP_MAX);
+        let hi = *hp.add(i);
+        if !ri.is_finite() || !hi.is_finite() {
+            return (0.0, 0.0, 0.0, 0.0, false);
+        }
+        max_r = max_r.max(ri.abs());
+        max_h = max_h.max(hi.abs());
+        num += ri * hi;
+        den += hi * hi;
+        i += 1;
+    }
+    (num, den, max_r, max_h, true)
+}
+
+/// Fits the bounded optimal step `a*` directly from `(y_train, parent_agg, h)` in one pass
+/// without allocating a residual buffer, falling back to exact rescaled accumulation only on
+/// extreme magnitudes outside `[1e-140, 1e140]`. Also returns `(max_h, den)` for replacement scoring.
+fn fit_bounded_step_from_slices(
+    y_train: &[f64],
+    parent_agg: &[f64],
+    h: &[f64],
+    ms_lower: f64,
+    ms_upper: f64,
+) -> (Option<f64>, f64, f64) {
+    debug_assert_eq!(y_train.len(), parent_agg.len());
+    debug_assert_eq!(y_train.len(), h.len());
+
+    let (num, den, max_r, max_h, all_finite) = {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+            unsafe { residual_dot_stats_avx2(y_train, parent_agg, h) }
+        } else {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            let mut max_r = 0.0_f64;
+            let mut max_h = 0.0_f64;
+            let mut ok = true;
+            for ((&yi, &ai), &hi) in y_train.iter().zip(parent_agg.iter()).zip(h.iter()) {
+                let ri = yi - ai.clamp(CLAMP_MIN, CLAMP_MAX);
+                if !ri.is_finite() || !hi.is_finite() {
+                    ok = false;
+                    break;
+                }
+                max_r = max_r.max(ri.abs());
+                max_h = max_h.max(hi.abs());
+                num += ri * hi;
+                den += hi * hi;
+            }
+            (num, den, max_r, max_h, ok)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            let mut max_r = 0.0_f64;
+            let mut max_h = 0.0_f64;
+            let mut ok = true;
+            for ((&yi, &ai), &hi) in y_train.iter().zip(parent_agg.iter()).zip(h.iter()) {
+                let ri = yi - ai.clamp(CLAMP_MIN, CLAMP_MAX);
+                if !ri.is_finite() || !hi.is_finite() {
+                    ok = false;
+                    break;
+                }
+                max_r = max_r.max(ri.abs());
+                max_h = max_h.max(hi.abs());
+                num += ri * hi;
+                den += hi * hi;
+            }
+            (num, den, max_r, max_h, ok)
+        }
+    };
+
+    if !all_finite || max_h == 0.0 {
+        return (None, max_h, den);
+    }
+
+    let safe_scale = (FAST_SCALE_MIN..=FAST_SCALE_MAX).contains(&max_h)
+        && max_r <= FAST_SCALE_MAX
+        && (max_r == 0.0 || max_r >= FAST_SCALE_MIN);
+
+    if safe_scale && num.is_finite() && den.is_finite() {
+        if den <= MIN_DELTA_NORM_SQ {
+            return (None, max_h, den);
+        }
+        let a_raw = if max_r == 0.0 { 0.0 } else { num / den };
+        let a_star = a_raw.clamp(ms_lower, ms_upper);
+        return (
+            (a_star.is_finite() && a_star != 0.0).then_some(a_star),
+            max_h,
+            den,
+        );
+    }
+
+    // Extreme-magnitude fallback: exact rescaled second pass without allocating `r`.
+    let mut den_scaled = 0.0_f64;
+    if max_r == 0.0 {
+        for &hi in h {
+            let sh = hi / max_h;
+            den_scaled += sh * sh;
+        }
+        if !den_scaled.is_finite()
+            || (max_h <= 1.0 && max_h * max_h * den_scaled <= MIN_DELTA_NORM_SQ)
+        {
+            return (None, max_h, den);
+        }
+        let a_star = 0.0_f64.clamp(ms_lower, ms_upper);
+        return (
+            (a_star.is_finite() && a_star != 0.0).then_some(a_star),
+            max_h,
+            den,
+        );
+    }
+    let mut num_scaled = 0.0_f64;
+    for ((&yi, &ai), &hi) in y_train.iter().zip(parent_agg.iter()).zip(h.iter()) {
+        let ri = yi - ai.clamp(CLAMP_MIN, CLAMP_MAX);
+        let sh = hi / max_h;
+        let sr = ri / max_r;
+        num_scaled += sr * sh;
+        den_scaled += sh * sh;
+    }
+    if !num_scaled.is_finite()
+        || !den_scaled.is_finite()
+        || den_scaled <= 0.0
+        || (max_h <= 1.0 && max_h * max_h * den_scaled <= MIN_DELTA_NORM_SQ)
+    {
+        return (None, max_h, den);
+    }
+    let ratio = num_scaled / den_scaled;
+    let a_raw = if ratio == 0.0 {
+        0.0
+    } else {
+        let scale = max_r / max_h;
+        if scale.is_finite() && scale > 0.0 {
+            ratio * scale
+        } else {
+            (ratio * max_r) / max_h
+        }
+    };
+    let a_star = a_raw.clamp(ms_lower, ms_upper);
+    (
+        (a_star.is_finite() && a_star != 0.0).then_some(a_star),
+        max_h,
+        den,
+    )
 }
 
 fn fit_bounded_step(r: &[f64], h: &[f64], ms_lower: f64, ms_upper: f64) -> Option<f64> {
@@ -1185,12 +1438,116 @@ fn fit_bounded_step(r: &[f64], h: &[f64], ms_lower: f64, ms_upper: f64) -> Optio
     (a_star.is_finite() && a_star != 0.0).then_some(a_star)
 }
 
-fn score_replacement_candidate(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn replacement_pass_avx2(
     y_train: &[f64],
     parent_agg: &[f64],
     r: &[f64],
     g_j: &[f64],
     h: &[f64],
+) -> (f64, f64, f64, f64, bool) {
+    use crate::functions::clamp_vec_avx2;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_cmp_pd, _mm256_loadu_pd,
+        _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd, _CMP_EQ_OQ, _CMP_LT_OQ,
+    };
+    let n = y_train.len();
+    let (yp, ap, rp, gp, hp) = (
+        y_train.as_ptr(),
+        parent_agg.as_ptr(),
+        r.as_ptr(),
+        g_j.as_ptr(),
+        h.as_ptr(),
+    );
+    let lo = _mm256_set1_pd(CLAMP_MIN);
+    let hi = _mm256_set1_pd(CLAMP_MAX);
+    let sign = _mm256_set1_pd(-0.0_f64);
+    let vinf = _mm256_set1_pd(f64::INFINITY);
+    let mut agg_ok = _mm256_cmp_pd::<_CMP_EQ_OQ>(lo, lo);
+    let mut va = _mm256_setzero_pd();
+    let mut vb = _mm256_setzero_pd();
+    let mut vmax_term = _mm256_setzero_pd();
+    let mut vmax_rj = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let agg_minus_g = _mm256_sub_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(gp.add(i)));
+        agg_ok = _mm256_and_pd(
+            agg_ok,
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign, agg_minus_g), vinf),
+        );
+        let vrj = _mm256_sub_pd(
+            _mm256_loadu_pd(yp.add(i)),
+            clamp_vec_avx2(agg_minus_g, lo, hi),
+        );
+        let vr = _mm256_loadu_pd(rp.add(i));
+        let vh = _mm256_loadu_pd(hp.add(i));
+        let arj = _mm256_andnot_pd(sign, vrj);
+        let ar = _mm256_andnot_pd(sign, vr);
+        vmax_rj = _mm256_max_pd(vmax_rj, arj);
+        vmax_term = _mm256_max_pd(vmax_term, _mm256_max_pd(ar, arj));
+        // A = sum((rj - r) * (rj + r)), B = sum(rj * h)
+        va = _mm256_add_pd(
+            va,
+            _mm256_mul_pd(_mm256_sub_pd(vrj, vr), _mm256_add_pd(vrj, vr)),
+        );
+        vb = _mm256_add_pd(vb, _mm256_mul_pd(vrj, vh));
+        i += 4;
+    }
+    if _mm256_movemask_pd(agg_ok) != 0xF {
+        return (0.0, 0.0, f64::INFINITY, f64::INFINITY, false);
+    }
+    let mut a_l = [0.0_f64; 4];
+    let mut b_l = [0.0_f64; 4];
+    let mut mt_l = [0.0_f64; 4];
+    let mut mrj_l = [0.0_f64; 4];
+    _mm256_storeu_pd(a_l.as_mut_ptr(), va);
+    _mm256_storeu_pd(b_l.as_mut_ptr(), vb);
+    _mm256_storeu_pd(mt_l.as_mut_ptr(), vmax_term);
+    _mm256_storeu_pd(mrj_l.as_mut_ptr(), vmax_rj);
+    let mut a_sum = (a_l[0] + a_l[1]) + (a_l[2] + a_l[3]);
+    let mut b_sum = (b_l[0] + b_l[1]) + (b_l[2] + b_l[3]);
+    if !a_sum.is_finite() || !b_sum.is_finite() {
+        return (a_sum, b_sum, f64::INFINITY, f64::INFINITY, false);
+    }
+    let mut max_term = mt_l[0].max(mt_l[1]).max(mt_l[2]).max(mt_l[3]);
+    let mut max_rj = mrj_l[0].max(mrj_l[1]).max(mrj_l[2]).max(mrj_l[3]);
+    while i < n {
+        let agg_minus_g = *ap.add(i) - *gp.add(i);
+        if !agg_minus_g.is_finite() {
+            return (0.0, 0.0, 0.0, 0.0, false);
+        }
+        let rj = *yp.add(i) - agg_minus_g.clamp(CLAMP_MIN, CLAMP_MAX);
+        let ri = *rp.add(i);
+        let hi = *hp.add(i);
+        if !rj.is_finite() {
+            return (0.0, 0.0, 0.0, 0.0, false);
+        }
+        max_rj = max_rj.max(rj.abs());
+        max_term = max_term.max(ri.abs()).max(rj.abs());
+        a_sum += (rj - ri) * (rj + ri);
+        b_sum += rj * hi;
+        i += 1;
+    }
+    // Note: if `agg_minus_g` was ±Inf on any SIMD lane, `clamp_vec_avx2` clamps it to ±1e12 so
+    // `a_sum`/`b_sum` stays finite! Check `agg_minus_g` finiteness whenever parent_agg/g_j could overflow,
+    // which only happens if `|parent_agg - g_j|` is non-finite. Verify quickly via max(|agg|, |g|)?
+    // Actually `agg_minus_g` is only non-finite when `agg_i` or `g_i` is non-finite or `> 1e307`.
+    // Check `a_sum.is_finite() && b_sum.is_finite() && max_term.is_finite() && max_rj.is_finite()`.
+    let ok = a_sum.is_finite() && b_sum.is_finite() && max_term.is_finite() && max_rj.is_finite();
+    (a_sum, b_sum, max_term, max_rj, ok)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_replacement_candidate_with_h_stats(
+    y_train: &[f64],
+    parent_agg: &[f64],
+    r: &[f64],
+    g_j: &[f64],
+    h: &[f64],
+    max_h: f64,
+    h_norm_sq: f64,
     r_j_buf: &mut Vec<f64>,
     ms_bounds: (f64, f64),
 ) -> Option<(f64, f64, f64)> {
@@ -1198,6 +1555,121 @@ fn score_replacement_candidate(
     debug_assert_eq!(y_train.len(), parent_agg.len());
     debug_assert_eq!(r.len(), g_j.len());
     debug_assert_eq!(r.len(), h.len());
+
+    // Fast 1-pass algebraic path when `h` has normal scale (avoids allocating/populating `r_j_buf`
+    // and cuts 5 passes down to 1). Falls back to exact scaled 2-pass on extreme scales or
+    // near-cancellation ties.
+    let h_safe = max_h > 0.0
+        && (FAST_SCALE_MIN..=FAST_SCALE_MAX).contains(&max_h)
+        && h_norm_sq.is_finite()
+        && h_norm_sq > MIN_DELTA_NORM_SQ;
+
+    if h_safe {
+        // Also guard against `agg_i - g_i` becoming ±Inf (which SIMD clamping would hide):
+        // check scalar finiteness on the non-AVX2 path or verify in AVX2 with an all-finite check.
+        let fast_res = {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2_fma() {
+                // SAFETY: Runtime CPU feature detection confirmed AVX2+FMA.
+                unsafe { replacement_pass_avx2(y_train, parent_agg, r, g_j, h) }
+            } else {
+                let mut a_sum = 0.0_f64;
+                let mut b_sum = 0.0_f64;
+                let mut max_term = 0.0_f64;
+                let mut max_rj = 0.0_f64;
+                let mut ok = true;
+                for ((((&yi, &ai), &ri), &gi), &hi) in y_train
+                    .iter()
+                    .zip(parent_agg.iter())
+                    .zip(r.iter())
+                    .zip(g_j.iter())
+                    .zip(h.iter())
+                {
+                    let agg_minus_g = ai - gi;
+                    if !agg_minus_g.is_finite() {
+                        return None;
+                    }
+                    let rj = yi - agg_minus_g.clamp(CLAMP_MIN, CLAMP_MAX);
+                    if !rj.is_finite() {
+                        return None;
+                    }
+                    max_rj = max_rj.max(rj.abs());
+                    max_term = max_term.max(ri.abs()).max(rj.abs());
+                    a_sum += (rj - ri) * (rj + ri);
+                    b_sum += rj * hi;
+                }
+                if !a_sum.is_finite() || !b_sum.is_finite() {
+                    ok = false;
+                }
+                (a_sum, b_sum, max_term, max_rj, ok)
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let mut a_sum = 0.0_f64;
+                let mut b_sum = 0.0_f64;
+                let mut max_term = 0.0_f64;
+                let mut max_rj = 0.0_f64;
+                let mut ok = true;
+                for ((((&yi, &ai), &ri), &gi), &hi) in y_train
+                    .iter()
+                    .zip(parent_agg.iter())
+                    .zip(r.iter())
+                    .zip(g_j.iter())
+                    .zip(h.iter())
+                {
+                    let agg_minus_g = ai - gi;
+                    if !agg_minus_g.is_finite() {
+                        return None;
+                    }
+                    let rj = yi - agg_minus_g.clamp(CLAMP_MIN, CLAMP_MAX);
+                    if !rj.is_finite() {
+                        return None;
+                    }
+                    max_rj = max_rj.max(rj.abs());
+                    max_term = max_term.max(ri.abs()).max(rj.abs());
+                    a_sum += (rj - ri) * (rj + ri);
+                    b_sum += rj * hi;
+                }
+                if !a_sum.is_finite() || !b_sum.is_finite() {
+                    ok = false;
+                }
+                (a_sum, b_sum, max_term, max_rj, ok)
+            }
+        };
+
+        let (a_sum, b_sum, mut max_term, max_rj, ok) = fast_res;
+        if ok && max_term <= FAST_SCALE_MAX && (max_rj == 0.0 || max_rj >= FAST_SCALE_MIN) {
+            let a_raw = if max_rj == 0.0 {
+                0.0
+            } else {
+                b_sum / h_norm_sq
+            };
+            let a_j = a_raw.clamp(ms_lower, ms_upper);
+            if !a_j.is_finite() || a_j == 0.0 {
+                return None;
+            }
+            let max_ah = (a_j * max_h).abs();
+            if !max_ah.is_finite() {
+                return None;
+            }
+            max_term = max_term.max(max_ah);
+            if max_term == 0.0 {
+                return Some((a_j, 0.0, 0.0));
+            }
+            let delta = a_sum + a_j * (a_j * h_norm_sq - 2.0 * b_sum);
+            let scale_sum = a_sum.abs() + (a_j * a_j * h_norm_sq).abs() + (2.0 * a_j * b_sum).abs();
+            let mt_sq = max_term * max_term;
+            if delta.is_finite()
+                && mt_sq.is_finite()
+                && mt_sq > 0.0
+                && (scale_sum == 0.0 || delta.abs() >= 1e-6 * scale_sum)
+            {
+                return Some((a_j, delta / mt_sq, max_term));
+            }
+        }
+    }
+
+    // Exact rescaled fallback (handles extreme magnitudes, non-finite `agg - g`, and near-ties).
     r_j_buf.clear();
     r_j_buf.reserve(r.len());
     let mut max_term = 0.0_f64;
@@ -1220,13 +1692,11 @@ fn score_replacement_candidate(
     }
 
     let a_j = fit_bounded_step(r_j_buf, h, ms_lower, ms_upper)?;
-    for &hi in h {
-        let ah = a_j * hi;
-        if !ah.is_finite() {
-            return None;
-        }
-        max_term = max_term.max(ah.abs());
+    let max_ah = (a_j * max_h).abs();
+    if !max_ah.is_finite() {
+        return None;
     }
+    max_term = max_term.max(max_ah);
     if !max_term.is_finite() {
         return None;
     }
@@ -1244,6 +1714,30 @@ fn score_replacement_candidate(
     delta_scaled
         .is_finite()
         .then_some((a_j, delta_scaled, max_term))
+}
+
+#[cfg(test)]
+fn score_replacement_candidate(
+    y_train: &[f64],
+    parent_agg: &[f64],
+    r: &[f64],
+    g_j: &[f64],
+    h: &[f64],
+    r_j_buf: &mut Vec<f64>,
+    ms_bounds: (f64, f64),
+) -> Option<(f64, f64, f64)> {
+    let mut max_h = 0.0_f64;
+    let mut h_norm_sq = 0.0_f64;
+    for &hi in h {
+        if !hi.is_finite() {
+            return None;
+        }
+        max_h = max_h.max(hi.abs());
+        h_norm_sq += hi * hi;
+    }
+    score_replacement_candidate_with_h_stats(
+        y_train, parent_agg, r, g_j, h, max_h, h_norm_sq, r_j_buf, ms_bounds,
+    )
 }
 
 fn copy_parent_offspring(
@@ -1267,7 +1761,8 @@ struct ParentResidual<'a> {
     parent: &'a SlimIndividual,
     agg: &'a [f64],
     fit: f64,
-    r: &'a [f64],
+    max_h: f64,
+    h_norm_sq: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -1281,19 +1776,30 @@ struct ReplacementEvalCtx<'a> {
 }
 
 impl ReplacementEvalCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn try_replace_best_candidate(
         self,
         src: ParentResidual<'_>,
         unit_block: &SlimBlock,
-        h: &[f64],
+        mut h: Vec<f64>,
+        agg_buf: Vec<f64>,
         replace_cands: ([usize; 2], usize),
         w: &mut SlimWorkerScratch,
-    ) -> Result<(Option<SlimIndividual>, usize)> {
+    ) -> Result<ReplacementOutcome> {
         let (cands, n_cands) = replace_cands;
         let train_sems = src.parent.train_semantics();
-        let mut r_j_buf = Vec::new();
-        let mut best: Option<(usize, f64, f64, f64)> = None;
 
+        // Populate reusable `w.r_buf` lazily only when replacement scoring runs (0 alloc after warmup).
+        w.r_buf.clear();
+        w.r_buf.reserve(self.y_train.len());
+        w.r_buf.extend(
+            self.y_train
+                .iter()
+                .zip(src.agg.iter())
+                .map(|(&yi, &fi)| yi - fi.clamp(CLAMP_MIN, CLAMP_MAX)),
+        );
+
+        let mut best: Option<(usize, f64, f64, f64)> = None;
         for &idx in &cands[..n_cands] {
             if idx == 0 || idx >= src.parent.size || idx >= train_sems.len() {
                 continue;
@@ -1303,13 +1809,15 @@ impl ReplacementEvalCtx<'_> {
             }) {
                 continue;
             }
-            if let Some((a_j, delta_scaled, max_term)) = score_replacement_candidate(
+            if let Some((a_j, delta_scaled, max_term)) = score_replacement_candidate_with_h_stats(
                 self.y_train,
                 src.agg,
-                src.r,
+                &w.r_buf,
                 &train_sems[idx],
-                h,
-                &mut r_j_buf,
+                &h,
+                src.max_h,
+                src.h_norm_sq,
+                &mut w.r_j_buf,
                 self.ms_bounds,
             ) {
                 if best.map_or(true, |(_, _, best_delta, best_scale)| {
@@ -1321,20 +1829,21 @@ impl ReplacementEvalCtx<'_> {
         }
 
         let Some((rep_idx, a_star, _, _)) = best else {
-            return Ok((None, 0));
+            return Ok((None, 0, [Some(h), Some(agg_buf)]));
         };
         let rep_block = block_with_ms(unit_block, a_star);
-        let scaled_sem: Vec<f64> = h.iter().map(|&v| a_star * v).collect();
-        let mut child = src.parent.with_replaced_block(
+        scale_slice_in_place(&mut h, a_star);
+        let mut child = src.parent.with_replaced_block_into(
             rep_idx,
             InflatedBlock {
                 block: rep_block.clone(),
-                train_sem: scaled_sem,
+                train_sem: h,
                 test_sem: None,
             },
             self.reconstruct,
             self.y_train,
             self.train_metric,
+            agg_buf,
             &mut w.clamp_buf,
         )?;
 
@@ -1343,20 +1852,450 @@ impl ReplacementEvalCtx<'_> {
                 .fitness
                 .is_some_and(|f| f.is_finite() && is_strictly_better_fit(f, src.fit, true))
         {
-            return Ok((None, 1));
+            return Ok((None, 1, [None, None]));
         }
 
         if let (Some(parent_te), Some(xt)) = (src.parent.test_semantics(), self.eager_x_test) {
             let test_sem = rep_block.eval_with_scratch(xt, &mut w.eval, &mut w.tmp_buf)?;
             child.attach_replaced_test_sem(parent_te, rep_idx, test_sem);
         }
-        Ok((Some(child), 1))
+        Ok((Some(child), 1, [None, None]))
     }
+}
+
+/// Result of attempting block replacement: `(accepted_child, eval_count, recycled_bufs)`.
+type ReplacementOutcome = (Option<SlimIndividual>, usize, [Option<Vec<f64>>; 2]);
+
+/// Phase-1 prepared execution plans for one SLIM generation.
+type PreparedSlimPlans = (
+    Vec<SharedTreeTask>,
+    Vec<Vec<f64>>,
+    Vec<(usize, ExecPlan)>,
+    Vec<(usize, usize)>,
+);
+
+/// Converts Phase-1 plans into Phase-2a deduplicated tree tasks, Phase-2b execution plans with
+/// recycled/in-place buffers, and Phase-3 duplicate deflate clone slots.
+fn prepare_exec_plans(
+    plans: Vec<OffspringPlan>,
+    population: &mut SlimPopulation,
+    ctx: &SlimRunContext<'_>,
+    evo: &mut SlimEvoState,
+) -> PreparedSlimPlans {
+    let n_train = ctx.x_train.n_rows();
+    let n_slots = plans.len();
+    // 1. Deduplicate identical Deflate / InformedDeflate slots into zero-compute CloneSlots
+    // (skip HashMap overhead on tiny datasets where evaluating one deflate takes <100 ns).
+    let mut clone_slots: Vec<(usize, usize)> = Vec::new();
+    let mut is_clone_slot = vec![false; n_slots];
+    if n_train >= 512 {
+        let mut deflate_seen: HashMap<(usize, usize), usize, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        let mut inf_deflate_seen: HashMap<(usize, usize, usize), usize, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        for (slot, plan) in plans.iter().enumerate() {
+            match *plan {
+                OffspringPlan::Deflate { p_idx, remove_idx } => {
+                    if let Some(&rep) = deflate_seen.get(&(p_idx, remove_idx)) {
+                        clone_slots.push((slot, rep));
+                        is_clone_slot[slot] = true;
+                    } else {
+                        deflate_seen.insert((p_idx, remove_idx), slot);
+                    }
+                }
+                OffspringPlan::InformedDeflate {
+                    p_idx,
+                    cands,
+                    n_cands,
+                } => {
+                    if n_cands == 1 {
+                        if let Some(&rep) = deflate_seen.get(&(p_idx, cands[0])) {
+                            clone_slots.push((slot, rep));
+                            is_clone_slot[slot] = true;
+                        } else {
+                            deflate_seen.insert((p_idx, cands[0]), slot);
+                        }
+                    } else if n_cands == 2 {
+                        let (a, b) = if cands[0] <= cands[1] {
+                            (cands[0], cands[1])
+                        } else {
+                            (cands[1], cands[0])
+                        };
+                        if let Some(&rep) = inf_deflate_seen.get(&(p_idx, a, b)) {
+                            clone_slots.push((slot, rep));
+                            is_clone_slot[slot] = true;
+                        } else {
+                            inf_deflate_seen.insert((p_idx, a, b), slot);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Count parent readers across surviving (non-clone) plans & frequency-count missed trees.
+    let mut read_count = vec![0usize; population.individuals.len()];
+    let (shared_tasks, shared_bufs, slot_tasks) = {
+        let min_entry_bytes = slim_min_cache_entry_bytes(n_train);
+        let cache_slots_left = if ctx.cache_enabled {
+            evo.cache.remaining_slots(min_entry_bytes)
+        } else {
+            0
+        };
+        let run_tree_dedup = n_train >= 1_024 || cache_slots_left > 0;
+        let mut tree_freq: HashMap<&ExprKey, (usize, u32, usize), FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher::default());
+        let mut next_seen_id = 0usize;
+
+        fn note_miss<'a>(
+            tree: &'a ExprNode,
+            tree_freq: &mut HashMap<&'a ExprKey, (usize, u32, usize), FxBuildHasher>,
+            next_seen_id: &mut usize,
+        ) {
+            let key = ExprKey::from_ref(tree);
+            if let Some(entry) = tree_freq.get_mut(key) {
+                entry.1 = entry.1.saturating_add(1);
+            } else {
+                let id = *next_seen_id;
+                *next_seen_id += 1;
+                tree_freq.insert(key, (id, 1, tree.node_count()));
+            }
+        }
+
+        for (slot, plan) in plans.iter().enumerate() {
+            if is_clone_slot[slot] {
+                continue;
+            }
+            match plan {
+                OffspringPlan::Copy(p_idx)
+                | OffspringPlan::Deflate { p_idx, .. }
+                | OffspringPlan::InformedDeflate { p_idx, .. } => {
+                    read_count[*p_idx] += 1;
+                }
+                OffspringPlan::Inflate {
+                    p_idx,
+                    block,
+                    cached_t1,
+                    cached_t2,
+                }
+                | OffspringPlan::FittedInflate {
+                    p_idx,
+                    unit_block: block,
+                    cached_t1,
+                    cached_t2,
+                    ..
+                }
+                | OffspringPlan::ReplaceOnly {
+                    p_idx,
+                    unit_block: block,
+                    cached_t1,
+                    cached_t2,
+                    ..
+                } => {
+                    read_count[*p_idx] += 1;
+                    if run_tree_dedup {
+                        match block {
+                            SlimBlock::TwoTreeDelta { tree1, tree2, .. } => {
+                                if cached_t1.is_none() {
+                                    note_miss(tree1, &mut tree_freq, &mut next_seen_id);
+                                }
+                                if cached_t2.is_none() {
+                                    note_miss(tree2, &mut tree_freq, &mut next_seen_id);
+                                }
+                            }
+                            SlimBlock::OneTreeDelta { tree, .. } => {
+                                if cached_t1.is_none() {
+                                    note_miss(tree, &mut tree_freq, &mut next_seen_id);
+                                }
+                            }
+                            SlimBlock::Base(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Reclaim dead parents (read_count == 0) BEFORE allocating Phase-2 buffers!
+        let version = ctx.config.slim_version;
+        for (p_idx, &rc) in read_count.iter().enumerate() {
+            if rc == 0 {
+                let dead = std::mem::replace(
+                    &mut population.individuals[p_idx],
+                    SlimIndividual::empty_placeholder(version),
+                );
+                dead.reclaim_buffers(&mut evo.buf_pool);
+            }
+        }
+
+        // 4. Frequency-gated Phase-2a shared task selection (freq >= 2 or depth-<=2 cache admission).
+        let vec_bytes = n_train.saturating_mul(std::mem::size_of::<f64>()).max(1);
+        let max_dedup_tasks = SHARED_DEDUP_MAX_BYTES / vec_bytes;
+
+        let mut candidates: Vec<(&ExprKey, usize, u32, bool)> = Vec::new();
+        for (&key, &(seen_id, freq, nodes)) in &tree_freq {
+            let cache_eligible = cache_slots_left > 0 && nodes <= CACHE_ADMIT_MAX_NODES;
+            if (n_train >= 1_024 && freq >= 2) || cache_eligible {
+                candidates.push((key, seen_id, freq, cache_eligible));
+            }
+        }
+        if candidates.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            candidates.sort_unstable_by_key(|&(_, seen_id, _, _)| seen_id);
+
+            let mut cache_admitted = 0usize;
+            let mut non_cache_admitted = 0usize;
+            let mut chosen: Vec<(&ExprKey, usize, bool)> = Vec::new();
+            let mut dedup_only: Vec<(&ExprKey, usize, u32)> = Vec::new();
+            for (key, seen_id, freq, cache_eligible) in candidates {
+                if cache_eligible && cache_admitted < cache_slots_left {
+                    chosen.push((key, seen_id, true));
+                    cache_admitted += 1;
+                } else if n_train >= 1_024 && freq >= 2 {
+                    dedup_only.push((key, seen_id, freq));
+                }
+            }
+            if dedup_only.len() > max_dedup_tasks {
+                dedup_only.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+                dedup_only.truncate(max_dedup_tasks);
+            }
+            for (key, seen_id, _) in dedup_only {
+                if non_cache_admitted < max_dedup_tasks {
+                    chosen.push((key, seen_id, false));
+                    non_cache_admitted += 1;
+                }
+            }
+            chosen.sort_unstable_by_key(|&(_, seen_id, _)| seen_id);
+
+            let mut key_to_task: HashMap<&ExprKey, usize, FxBuildHasher> =
+                HashMap::with_capacity_and_hasher(chosen.len(), FxBuildHasher::default());
+            let mut shared_tasks: Vec<SharedTreeTask> = Vec::with_capacity(chosen.len());
+            let mut shared_bufs: Vec<Vec<f64>> = Vec::with_capacity(chosen.len());
+            for (key, _, admit_to_cache) in chosen {
+                let task_idx = shared_tasks.len();
+                key_to_task.insert(key, task_idx);
+                let buf = if admit_to_cache {
+                    Vec::with_capacity(n_train)
+                } else {
+                    evo.buf_pool.take_train()
+                };
+                shared_tasks.push(SharedTreeTask {
+                    expr: key.0.clone(),
+                    admit_to_cache,
+                });
+                shared_bufs.push(buf);
+            }
+            let mut slot_tasks = vec![(None, None); n_slots];
+            for (slot, plan) in plans.iter().enumerate() {
+                if is_clone_slot[slot] {
+                    continue;
+                }
+                let (block, c1, c2) = match plan {
+                    OffspringPlan::Inflate {
+                        block,
+                        cached_t1,
+                        cached_t2,
+                        ..
+                    }
+                    | OffspringPlan::FittedInflate {
+                        unit_block: block,
+                        cached_t1,
+                        cached_t2,
+                        ..
+                    }
+                    | OffspringPlan::ReplaceOnly {
+                        unit_block: block,
+                        cached_t1,
+                        cached_t2,
+                        ..
+                    } => (block, cached_t1.is_none(), cached_t2.is_none()),
+                    _ => continue,
+                };
+                slot_tasks[slot] = match block {
+                    SlimBlock::TwoTreeDelta { tree1, tree2, .. } => (
+                        c1.then(|| key_to_task.get(ExprKey::from_ref(tree1)).copied())
+                            .flatten(),
+                        c2.then(|| key_to_task.get(ExprKey::from_ref(tree2)).copied())
+                            .flatten(),
+                    ),
+                    SlimBlock::OneTreeDelta { tree, .. } => (
+                        c1.then(|| key_to_task.get(ExprKey::from_ref(tree)).copied())
+                            .flatten(),
+                        None,
+                    ),
+                    SlimBlock::Base(_) => (None, None),
+                };
+            }
+            (shared_tasks, shared_bufs, slot_tasks)
+        }
+    };
+
+    // 5. Materialize ExecPlans with single-consumer in-place buffer extraction & BufferPool handoff.
+    let resolve_src = |cached: Option<Arc<Vec<f64>>>, task_opt: Option<usize>| -> ExecTreeSource {
+        if let Some(arc) = cached {
+            ExecTreeSource::Cached(arc)
+        } else if let Some(tid) = task_opt {
+            ExecTreeSource::Shared(tid)
+        } else {
+            ExecTreeSource::Inline
+        }
+    };
+
+    let mut indexed_plans: Vec<(usize, ExecPlan)> =
+        Vec::with_capacity(n_slots.saturating_sub(clone_slots.len()));
+    for (slot, plan) in plans.into_iter().enumerate() {
+        if is_clone_slot[slot] {
+            continue;
+        }
+        let exec = match plan {
+            OffspringPlan::Copy(p_idx) => ExecPlan::Copy(p_idx),
+            OffspringPlan::Deflate { p_idx, remove_idx } => {
+                let (agg_buf, in_place_agg) = if population.individuals[p_idx].size > 2 {
+                    if read_count[p_idx] == 1 {
+                        match population.individuals[p_idx].take_unique_train_agg() {
+                            Some(buf) => (buf, true),
+                            None => (evo.buf_pool.take_train(), false),
+                        }
+                    } else {
+                        (evo.buf_pool.take_train(), false)
+                    }
+                } else {
+                    (Vec::new(), false)
+                };
+                ExecPlan::Deflate {
+                    p_idx,
+                    remove_idx,
+                    agg_buf,
+                    in_place_agg,
+                }
+            }
+            OffspringPlan::InformedDeflate {
+                p_idx,
+                cands,
+                n_cands,
+            } => {
+                let parent_size = population.individuals[p_idx].size;
+                let (buf0, buf1, in_place_single) = if n_cands == 2 && parent_size > 2 {
+                    (evo.buf_pool.take_train(), evo.buf_pool.take_train(), false)
+                } else if n_cands == 1 && parent_size > 2 {
+                    if read_count[p_idx] == 1 {
+                        match population.individuals[p_idx].take_unique_train_agg() {
+                            Some(buf) => (buf, Vec::new(), true),
+                            None => (evo.buf_pool.take_train(), Vec::new(), false),
+                        }
+                    } else {
+                        (evo.buf_pool.take_train(), Vec::new(), false)
+                    }
+                } else {
+                    (Vec::new(), Vec::new(), false)
+                };
+                ExecPlan::InformedDeflate {
+                    p_idx,
+                    cands,
+                    n_cands,
+                    buf0,
+                    buf1,
+                    in_place_single,
+                }
+            }
+            OffspringPlan::Inflate {
+                p_idx,
+                block,
+                cached_t1,
+                cached_t2,
+            } => {
+                let (st1, st2) = slot_tasks.get(slot).copied().unwrap_or((None, None));
+                let (t1, t2) = match &block {
+                    SlimBlock::TwoTreeDelta { .. } => (
+                        resolve_src(cached_t1, st1),
+                        Some(resolve_src(cached_t2, st2)),
+                    ),
+                    SlimBlock::OneTreeDelta { .. } => (resolve_src(cached_t1, st1), None),
+                    SlimBlock::Base(_) => (ExecTreeSource::Inline, None),
+                };
+                let (agg_buf, in_place_agg) = if read_count[p_idx] == 1 {
+                    match population.individuals[p_idx].take_unique_train_agg() {
+                        Some(buf) => (buf, true),
+                        None => (evo.buf_pool.take_train(), false),
+                    }
+                } else {
+                    (evo.buf_pool.take_train(), false)
+                };
+                let block_buf =
+                    (!ctx.omit_block_train_semantics).then(|| evo.buf_pool.take_train());
+                ExecPlan::Inflate {
+                    p_idx,
+                    block,
+                    t1,
+                    t2,
+                    agg_buf,
+                    in_place_agg,
+                    block_buf,
+                }
+            }
+            OffspringPlan::FittedInflate {
+                p_idx,
+                unit_block,
+                cached_t1,
+                cached_t2,
+                replace_cands,
+            } => {
+                let (st1, st2) = slot_tasks.get(slot).copied().unwrap_or((None, None));
+                let (t1, t2) = match &unit_block {
+                    SlimBlock::TwoTreeDelta { .. } => (
+                        resolve_src(cached_t1, st1),
+                        Some(resolve_src(cached_t2, st2)),
+                    ),
+                    SlimBlock::OneTreeDelta { .. } => (resolve_src(cached_t1, st1), None),
+                    SlimBlock::Base(_) => (ExecTreeSource::Inline, None),
+                };
+                ExecPlan::FittedInflate {
+                    p_idx,
+                    unit_block,
+                    t1,
+                    t2,
+                    replace_cands,
+                    h_buf: evo.buf_pool.take_train(),
+                    agg_buf: evo.buf_pool.take_train(),
+                }
+            }
+            OffspringPlan::ReplaceOnly {
+                p_idx,
+                unit_block,
+                cached_t1,
+                cached_t2,
+                replace_cands,
+            } => {
+                let (st1, st2) = slot_tasks.get(slot).copied().unwrap_or((None, None));
+                let (t1, t2) = match &unit_block {
+                    SlimBlock::TwoTreeDelta { .. } => (
+                        resolve_src(cached_t1, st1),
+                        Some(resolve_src(cached_t2, st2)),
+                    ),
+                    SlimBlock::OneTreeDelta { .. } => (resolve_src(cached_t1, st1), None),
+                    SlimBlock::Base(_) => (ExecTreeSource::Inline, None),
+                };
+                ExecPlan::ReplaceOnly {
+                    p_idx,
+                    unit_block,
+                    t1,
+                    t2,
+                    replace_cands,
+                    h_buf: evo.buf_pool.take_train(),
+                    agg_buf: evo.buf_pool.take_train(),
+                }
+            }
+        };
+        indexed_plans.push((slot, exec));
+    }
+
+    (shared_tasks, shared_bufs, indexed_plans, clone_slots)
 }
 
 fn evolve_generation<R: Rng>(
     ctx: &SlimRunContext<'_>,
-    population: &SlimPopulation,
+    mut population: SlimPopulation,
     elites: Vec<SlimIndividual>,
     evo: &mut SlimEvoState,
     rng: &mut R,
@@ -1365,13 +2304,15 @@ fn evolve_generation<R: Rng>(
     let cfg = ctx.config;
     let start = Instant::now();
 
-    // Phase 1 (sequential): preserve exact ChaCha8Rng draw order and resolve cache hits.
+    // Phase 1 (sequential): preserve exact ChaCha8Rng draw order, resolve cache hits,
+    // deduplicate duplicate deflate slots & repeated random trees, reclaim dead parents,
+    // and pre-assign recycled / single-consumer in-place buffers.
     let n_elites_copied = elites.len();
     let n_offspring = cfg.pop_size.saturating_sub(n_elites_copied);
     let mut plans = Vec::with_capacity(n_offspring);
     let mut fallbacks = 0usize;
     for _ in 0..n_offspring {
-        let (plan, is_fallback) = plan_offspring(population, ctx, &evo.cache, rng);
+        let (plan, is_fallback) = plan_offspring(&population, ctx, &evo.cache, rng);
         plans.push(plan);
         if is_fallback {
             fallbacks += 1;
@@ -1384,12 +2325,11 @@ fn evolve_generation<R: Rng>(
         SlimGenCounts::default()
     };
 
-    // Phase 2 (parallel/sequential): evaluate cache misses, update train_agg, and score fitness
-    // in a single fused L1-tiled pass using persistent per-worker scratch buffers.
+    let (shared_tasks, shared_bufs, mut indexed_plans, clone_slots) =
+        prepare_exec_plans(plans, &mut population, ctx, evo);
+
     let n_train = ctx.x_train.n_rows();
-    let min_entry_bytes = slim_min_cache_entry_bytes(n_train);
-    let cache_has_room = evo.cache.has_room(min_entry_bytes);
-    let parents = &population.individuals;
+    let max_len = (n_train >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
     let x_train = ctx.x_train;
     let y_train = ctx.y_train;
     let eager_x_test = ctx.eager_x_test;
@@ -1399,16 +2339,57 @@ fn evolve_generation<R: Rng>(
     let ms_lower = cfg.ms_lower;
     let ms_upper = cfg.ms_upper;
     let max_depth = cfg.max_depth;
+    let omit_block_train_semantics = ctx.omit_block_train_semantics;
+    let logistic_delta = cfg.slim_version.two_trees() || cfg.slim_version.uses_sigmoid();
 
-    let built = if plans.is_empty() {
+    // Phase 2a (parallel/sequential): evaluate frequency-gated shared / cache-admitted trees once
+    // by borrowing `&shared_tasks[i].expr` (zero extra AST cloning).
+    let shared_sems: Vec<Vec<f64>> = if shared_tasks.is_empty() {
         Vec::new()
     } else {
-        evo.scratch_pool.try_map(
-            plans,
+        let work: Vec<(&ExprNode, Vec<f64>)> = shared_tasks
+            .iter()
+            .zip(shared_bufs)
+            .map(|(t, b)| (&t.expr, b))
+            .collect();
+        evo.scratch_pool.try_map_with_max_len(
+            work,
             ctx.pool,
+            max_len,
             SlimWorkerScratch::new,
-            |w, plan| match plan {
-                OffspringPlan::Copy(p_idx) => {
+            |w, (expr, mut buf)| {
+                if logistic_delta {
+                    expr.eval_logistic_into(x_train, &mut w.eval, &mut buf)?;
+                } else {
+                    expr.eval_into(x_train, &mut w.eval, &mut buf)?;
+                }
+                Ok(buf)
+            },
+        )?
+    };
+
+    // Phase 2b (parallel/sequential): LPT-ordered fused offspring evaluation with adaptive
+    // fine-grained work-stealing across hybrid P/E/LPE cores.
+    if ctx.pool.is_some() && indexed_plans.len() > 1 {
+        indexed_plans.sort_unstable_by(|(ia, a), (ib, b)| {
+            b.cost_weight()
+                .cmp(&a.cost_weight())
+                .then_with(|| ia.cmp(ib))
+        });
+    }
+
+    let parents = &population.individuals;
+    let shared_ref = shared_sems.as_slice();
+    let built = if indexed_plans.is_empty() {
+        Vec::new()
+    } else {
+        evo.scratch_pool.try_map_with_max_len(
+            indexed_plans,
+            ctx.pool,
+            max_len,
+            SlimWorkerScratch::new,
+            |w, (slot_idx, plan)| match plan {
+                ExecPlan::Copy(p_idx) => {
                     let child = copy_parent_offspring(
                         &parents[p_idx],
                         reconstruct,
@@ -1416,22 +2397,32 @@ fn evolve_generation<R: Rng>(
                         &train_metric,
                         &mut w.clamp_buf,
                     );
-                    Ok((child, CacheUpdate::None, 0usize, 0usize, 0usize))
+                    Ok((slot_idx, child, 0usize, 0usize, 0usize, [None, None]))
                 }
-                OffspringPlan::Deflate { p_idx, remove_idx } => {
-                    let child = parents[p_idx].without_block(
+                ExecPlan::Deflate {
+                    p_idx,
+                    remove_idx,
+                    agg_buf,
+                    in_place_agg,
+                } => {
+                    let (child, unused) = parents[p_idx].without_block_with_target(
                         remove_idx,
                         reconstruct,
                         y_train,
                         &train_metric,
+                        agg_buf,
+                        in_place_agg,
                         &mut w.clamp_buf,
                     );
-                    Ok((child, CacheUpdate::None, 0usize, 0usize, 0usize))
+                    Ok((slot_idx, child, 0usize, 0usize, 0usize, [unused, None]))
                 }
-                OffspringPlan::InformedDeflate {
+                ExecPlan::InformedDeflate {
                     p_idx,
                     cands,
                     n_cands,
+                    buf0,
+                    buf1,
+                    in_place_single,
                 } => {
                     let parent = &parents[p_idx];
                     if n_cands == 0 {
@@ -1442,47 +2433,127 @@ fn evolve_generation<R: Rng>(
                             &train_metric,
                             &mut w.clamp_buf,
                         );
-                        return Ok((child, CacheUpdate::None, 0usize, 0usize, 0usize));
+                        return Ok((
+                            slot_idx,
+                            child,
+                            0usize,
+                            0usize,
+                            0usize,
+                            [Some(buf0), Some(buf1)],
+                        ));
                     }
-                    let mut best_child = parent.without_block(
+                    if n_cands == 1 {
+                        let (child, unused) = parent.without_block_with_target(
+                            cands[0],
+                            reconstruct,
+                            y_train,
+                            &train_metric,
+                            buf0,
+                            in_place_single,
+                            &mut w.clamp_buf,
+                        );
+                        return Ok((
+                            slot_idx,
+                            child,
+                            0usize,
+                            0usize,
+                            0usize,
+                            [unused, Some(buf1)],
+                        ));
+                    }
+                    let (child, loser_buf) = parent.without_best_of_two_blocks(
                         cands[0],
+                        cands[1],
                         reconstruct,
+                        minimization,
                         y_train,
                         &train_metric,
+                        buf0,
+                        buf1,
                         &mut w.clamp_buf,
                     );
-                    let mut best_fit = best_child.fitness.unwrap_or(f64::NAN);
-                    for &remove_idx in &cands[1..n_cands] {
-                        let cand = parent.without_block(
-                            remove_idx,
+                    Ok((slot_idx, child, 0usize, 0usize, 0usize, [loser_buf, None]))
+                }
+                ExecPlan::Inflate {
+                    p_idx,
+                    block,
+                    t1,
+                    t2,
+                    agg_buf,
+                    in_place_agg,
+                    block_buf,
+                } => {
+                    let parent = &parents[p_idx];
+                    let (t1_src, t2_src) = match &block {
+                        SlimBlock::TwoTreeDelta { tree1, tree2, .. } => (
+                            t1.as_delta_source(tree1, shared_ref),
+                            Some(
+                                t2.as_ref()
+                                    .expect("two tree t2")
+                                    .as_delta_source(tree2, shared_ref),
+                            ),
+                        ),
+                        SlimBlock::OneTreeDelta { tree, .. } => {
+                            (t1.as_delta_source(tree, shared_ref), None)
+                        }
+                        SlimBlock::Base(e) => (DeltaTreeSource::Expr(e), None),
+                    };
+                    let target = if in_place_agg {
+                        AggTarget::InPlace(agg_buf)
+                    } else if let Some(parent_agg) = parent.train_agg_slice() {
+                        AggTarget::OutOfPlace {
+                            parent: parent_agg,
+                            out: agg_buf,
+                        }
+                    } else {
+                        // Rare fallback when parent lacks cached `train_agg`.
+                        let mut b_sem = block_buf.unwrap_or_else(|| Vec::with_capacity(n_train));
+                        eval_delta_block_from_sources_into(
+                            &block,
+                            t1_src,
+                            t2_src,
+                            x_train,
+                            &mut w.eval,
+                            &mut b_sem,
+                        )?;
+                        let test_block_sem = match (parent.test_semantics(), eager_x_test) {
+                            (Some(_), Some(xt)) => {
+                                Some(block.eval_with_scratch(xt, &mut w.eval, &mut w.tmp_buf)?)
+                            }
+                            _ => None,
+                        };
+                        let child = parent.with_inflated_block(
+                            InflatedBlock {
+                                block,
+                                train_sem: b_sem,
+                                test_sem: test_block_sem,
+                            },
                             reconstruct,
                             y_train,
                             &train_metric,
                             &mut w.clamp_buf,
                         );
-                        let cand_fit = cand.fitness.unwrap_or(f64::NAN);
-                        if is_strictly_better_fit(cand_fit, best_fit, minimization) {
-                            best_child = cand;
-                            best_fit = cand_fit;
-                        }
-                    }
-                    Ok((best_child, CacheUpdate::None, 0usize, 0usize, 0usize))
-                }
-                OffspringPlan::Inflate {
-                    p_idx,
-                    block,
-                    cached_t1,
-                    cached_t2,
-                } => {
-                    let parent = &parents[p_idx];
-                    let (train_block_sem, cache_update) = eval_train_delta_block(
+                        return Ok((
+                            slot_idx,
+                            child,
+                            0usize,
+                            0usize,
+                            0usize,
+                            [Some(agg_buf), None],
+                        ));
+                    };
+
+                    let (new_agg, block_train_sem, score) = eval_block_and_inflate_fused(
                         &block,
-                        cached_t1,
-                        cached_t2,
+                        t1_src,
+                        t2_src,
                         x_train,
-                        cache_has_room,
+                        y_train,
+                        &train_metric,
+                        target,
+                        block_buf,
                         &mut w.eval,
-                        &mut w.tmp_buf,
+                        &mut w.clamp_buf,
                     )?;
                     let test_block_sem = match (parent.test_semantics(), eager_x_test) {
                         (Some(_), Some(xt)) => {
@@ -1490,35 +2561,47 @@ fn evolve_generation<R: Rng>(
                         }
                         _ => None,
                     };
-                    let child = parent.with_inflated_block(
-                        InflatedBlock {
-                            block,
-                            train_sem: train_block_sem,
-                            test_sem: test_block_sem,
-                        },
+                    let child = parent.with_inflated_fused(
+                        block,
+                        new_agg,
+                        block_train_sem,
+                        test_block_sem,
+                        score,
                         reconstruct,
-                        y_train,
-                        &train_metric,
-                        &mut w.clamp_buf,
                     );
-                    Ok((child, cache_update, 0usize, 0usize, 0usize))
+                    Ok((slot_idx, child, 0usize, 0usize, 0usize, [None, None]))
                 }
-                OffspringPlan::FittedInflate {
+                ExecPlan::FittedInflate {
                     p_idx,
                     unit_block,
-                    cached_t1,
-                    cached_t2,
+                    t1,
+                    t2,
                     replace_cands,
+                    mut h_buf,
+                    mut agg_buf,
                 } => {
                     let parent = &parents[p_idx];
-                    let (h, cache_update) = eval_train_delta_block(
+                    let (t1_src, t2_src) = match &unit_block {
+                        SlimBlock::TwoTreeDelta { tree1, tree2, .. } => (
+                            t1.as_delta_source(tree1, shared_ref),
+                            Some(
+                                t2.as_ref()
+                                    .expect("two tree t2")
+                                    .as_delta_source(tree2, shared_ref),
+                            ),
+                        ),
+                        SlimBlock::OneTreeDelta { tree, .. } => {
+                            (t1.as_delta_source(tree, shared_ref), None)
+                        }
+                        SlimBlock::Base(e) => (DeltaTreeSource::Expr(e), None),
+                    };
+                    eval_delta_block_from_sources_into(
                         &unit_block,
-                        cached_t1,
-                        cached_t2,
+                        t1_src,
+                        t2_src,
                         x_train,
-                        cache_has_room,
                         &mut w.eval,
-                        &mut w.tmp_buf,
+                        &mut h_buf,
                     )?;
                     let Some(parent_agg) = parent.train_agg_slice() else {
                         let copy_eval = usize::from(parent.fitness.is_none());
@@ -1529,71 +2612,103 @@ fn evolve_generation<R: Rng>(
                             &train_metric,
                             &mut w.clamp_buf,
                         );
-                        return Ok((child, cache_update, copy_eval, 1, 1));
+                        return Ok((
+                            slot_idx,
+                            child,
+                            copy_eval,
+                            1,
+                            1,
+                            [Some(h_buf), Some(agg_buf)],
+                        ));
                     };
                     let parent_fit = parent.fitness.unwrap_or_else(|| {
                         eval_clamped_slice(parent_agg, y_train, &train_metric, &mut w.clamp_buf)
                     });
-                    let r: Vec<f64> = y_train
-                        .iter()
-                        .zip(parent_agg.iter())
-                        .map(|(&yi, &fi)| yi - fi.clamp(CLAMP_MIN, CLAMP_MAX))
-                        .collect();
 
+                    let (a_opt, max_h, h_norm_sq) = fit_bounded_step_from_slices(
+                        y_train, parent_agg, &h_buf, ms_lower, ms_upper,
+                    );
                     let mut evals_done = 0usize;
-                    if let Some(a_star) = fit_bounded_step(&r, &h, ms_lower, ms_upper) {
+                    if let Some(a_star) = a_opt {
                         let fitted_block = block_with_ms(&unit_block, a_star);
-                        let scaled_sem: Vec<f64> = h.iter().map(|&v| a_star * v).collect();
-                        let mut child = parent.with_inflated_block(
-                            InflatedBlock {
-                                block: fitted_block.clone(),
-                                train_sem: scaled_sem,
-                                test_sem: None,
-                            },
+                        let scale_h_now = replace_cands.is_none() && !omit_block_train_semantics;
+                        let score = combine_scaled_sum_and_eval_into(
+                            parent_agg,
+                            &mut h_buf,
+                            a_star,
+                            scale_h_now,
+                            y_train,
+                            &train_metric,
+                            &mut agg_buf,
+                            &mut w.clamp_buf,
+                        );
+                        evals_done += 1;
+                        if score.is_finite() && is_strictly_better_fit(score, parent_fit, true) {
+                            let (block_train_sem, recycled_h) = if omit_block_train_semantics {
+                                (None, Some(h_buf))
+                            } else {
+                                if !scale_h_now {
+                                    scale_slice_in_place(&mut h_buf, a_star);
+                                }
+                                (Some(h_buf), None)
+                            };
+                            let test_sem = match (parent.test_semantics(), eager_x_test) {
+                                (Some(_), Some(xt)) => Some(fitted_block.eval_with_scratch(
+                                    xt,
+                                    &mut w.eval,
+                                    &mut w.tmp_buf,
+                                )?),
+                                _ => None,
+                            };
+                            let child = parent.with_inflated_fused(
+                                fitted_block,
+                                agg_buf,
+                                block_train_sem,
+                                test_sem,
+                                score,
+                                reconstruct,
+                            );
+                            return Ok((slot_idx, child, evals_done, 0, 0, [recycled_h, None]));
+                        }
+                    }
+
+                    if let Some(cands) = replace_cands {
+                        let rep_ctx = ReplacementEvalCtx {
+                            max_depth,
+                            ms_bounds: (ms_lower, ms_upper),
+                            reconstruct,
+                            y_train,
+                            train_metric: &train_metric,
+                            eager_x_test,
+                        };
+                        let src = ParentResidual {
+                            parent,
+                            agg: parent_agg,
+                            fit: parent_fit,
+                            max_h,
+                            h_norm_sq,
+                        };
+                        let (rep_child, rep_evals, ret_bufs) = rep_ctx.try_replace_best_candidate(
+                            src,
+                            &unit_block,
+                            h_buf,
+                            agg_buf,
+                            cands,
+                            w,
+                        )?;
+                        evals_done += rep_evals;
+                        if let Some(child) = rep_child {
+                            return Ok((slot_idx, child, evals_done, 0, 0, ret_bufs));
+                        }
+                        let copy_eval = usize::from(parent.fitness.is_none());
+                        let child = copy_parent_offspring(
+                            parent,
                             reconstruct,
                             y_train,
                             &train_metric,
                             &mut w.clamp_buf,
                         );
-                        evals_done += 1;
-                        if child.fitness.is_some_and(|f| {
-                            f.is_finite() && is_strictly_better_fit(f, parent_fit, true)
-                        }) {
-                            if let (Some(parent_te), Some(xt)) =
-                                (parent.test_semantics(), eager_x_test)
-                            {
-                                let test_sem = fitted_block.eval_with_scratch(
-                                    xt,
-                                    &mut w.eval,
-                                    &mut w.tmp_buf,
-                                )?;
-                                child.attach_inflated_test_sem(parent_te, test_sem);
-                            }
-                            return Ok((child, cache_update, evals_done, 0, 0));
-                        }
-                    }
-
-                    let rep_ctx = ReplacementEvalCtx {
-                        max_depth,
-                        ms_bounds: (ms_lower, ms_upper),
-                        reconstruct,
-                        y_train,
-                        train_metric: &train_metric,
-                        eager_x_test,
-                    };
-                    let src = ParentResidual {
-                        parent,
-                        agg: parent_agg,
-                        fit: parent_fit,
-                        r: &r,
-                    };
-                    if let Some(cands) = replace_cands {
-                        let (rep_child, rep_evals) =
-                            rep_ctx.try_replace_best_candidate(src, &unit_block, &h, cands, w)?;
-                        evals_done += rep_evals;
-                        if let Some(child) = rep_child {
-                            return Ok((child, cache_update, evals_done, 0, 0));
-                        }
+                        return Ok((slot_idx, child, evals_done + copy_eval, 1, 1, ret_bufs));
                     }
 
                     let copy_eval = usize::from(parent.fitness.is_none());
@@ -1604,24 +2719,46 @@ fn evolve_generation<R: Rng>(
                         &train_metric,
                         &mut w.clamp_buf,
                     );
-                    Ok((child, cache_update, evals_done + copy_eval, 1, 1))
+                    Ok((
+                        slot_idx,
+                        child,
+                        evals_done + copy_eval,
+                        1,
+                        1,
+                        [Some(h_buf), Some(agg_buf)],
+                    ))
                 }
-                OffspringPlan::ReplaceOnly {
+                ExecPlan::ReplaceOnly {
                     p_idx,
                     unit_block,
-                    cached_t1,
-                    cached_t2,
+                    t1,
+                    t2,
                     replace_cands,
+                    mut h_buf,
+                    agg_buf,
                 } => {
                     let parent = &parents[p_idx];
-                    let (h, cache_update) = eval_train_delta_block(
+                    let (t1_src, t2_src) = match &unit_block {
+                        SlimBlock::TwoTreeDelta { tree1, tree2, .. } => (
+                            t1.as_delta_source(tree1, shared_ref),
+                            Some(
+                                t2.as_ref()
+                                    .expect("two tree t2")
+                                    .as_delta_source(tree2, shared_ref),
+                            ),
+                        ),
+                        SlimBlock::OneTreeDelta { tree, .. } => {
+                            (t1.as_delta_source(tree, shared_ref), None)
+                        }
+                        SlimBlock::Base(e) => (DeltaTreeSource::Expr(e), None),
+                    };
+                    eval_delta_block_from_sources_into(
                         &unit_block,
-                        cached_t1,
-                        cached_t2,
+                        t1_src,
+                        t2_src,
                         x_train,
-                        cache_has_room,
                         &mut w.eval,
-                        &mut w.tmp_buf,
+                        &mut h_buf,
                     )?;
                     let Some(parent_agg) = parent.train_agg_slice() else {
                         let copy_eval = usize::from(parent.fitness.is_none());
@@ -1632,16 +2769,32 @@ fn evolve_generation<R: Rng>(
                             &train_metric,
                             &mut w.clamp_buf,
                         );
-                        return Ok((child, cache_update, copy_eval, 1, 1));
+                        return Ok((
+                            slot_idx,
+                            child,
+                            copy_eval,
+                            1,
+                            1,
+                            [Some(h_buf), Some(agg_buf)],
+                        ));
                     };
                     let parent_fit = parent.fitness.unwrap_or_else(|| {
                         eval_clamped_slice(parent_agg, y_train, &train_metric, &mut w.clamp_buf)
                     });
-                    let r: Vec<f64> = y_train
-                        .iter()
-                        .zip(parent_agg.iter())
-                        .map(|(&yi, &fi)| yi - fi.clamp(CLAMP_MIN, CLAMP_MAX))
-                        .collect();
+                    let mut max_h = 0.0_f64;
+                    let mut h_norm_sq = 0.0_f64;
+                    let mut h_finite = true;
+                    for &hi in &h_buf {
+                        if !hi.is_finite() {
+                            h_finite = false;
+                            break;
+                        }
+                        max_h = max_h.max(hi.abs());
+                        h_norm_sq += hi * hi;
+                    }
+                    if !h_finite {
+                        max_h = 0.0;
+                    }
 
                     let rep_ctx = ReplacementEvalCtx {
                         max_depth,
@@ -1655,17 +2808,19 @@ fn evolve_generation<R: Rng>(
                         parent,
                         agg: parent_agg,
                         fit: parent_fit,
-                        r: &r,
+                        max_h,
+                        h_norm_sq,
                     };
-                    let (rep_child, rep_evals) = rep_ctx.try_replace_best_candidate(
+                    let (rep_child, rep_evals, ret_bufs) = rep_ctx.try_replace_best_candidate(
                         src,
                         &unit_block,
-                        &h,
+                        h_buf,
+                        agg_buf,
                         replace_cands,
                         w,
                     )?;
                     if let Some(child) = rep_child {
-                        return Ok((child, cache_update, rep_evals, 0, 0));
+                        return Ok((slot_idx, child, rep_evals, 0, 0, ret_bufs));
                     }
 
                     let copy_eval = usize::from(parent.fitness.is_none());
@@ -1676,36 +2831,50 @@ fn evolve_generation<R: Rng>(
                         &train_metric,
                         &mut w.clamp_buf,
                     );
-                    Ok((child, cache_update, rep_evals + copy_eval, 1, 1))
+                    Ok((slot_idx, child, rep_evals + copy_eval, 1, 1, ret_bufs))
                 }
             },
         )?
     };
 
-    // Phase 3 (sequential): insert new cache entries in deterministic plan order and assemble.
-    let mut offs = elites;
-    for (child, cache_update, extra_evals, extra_copies, extra_fallbacks) in built {
+    // Phase 3 (sequential): scatter results into deterministic plan order, resolve cloned deflate
+    // slots, insert newly cached shared entries, and reclaim all unused/parent buffers.
+    let mut slot_results: Vec<Option<SlimIndividual>> = (0..n_offspring).map(|_| None).collect();
+    for (slot_idx, child, extra_evals, extra_copies, extra_fallbacks, ret_bufs) in built {
         if collect_stats {
             counts.evaluations = counts.evaluations.saturating_add(extra_evals);
             counts.copies = counts.copies.saturating_add(extra_copies);
             counts.fallbacks = counts.fallbacks.saturating_add(extra_fallbacks);
         }
-        match cache_update {
-            CacheUpdate::None => {}
-            CacheUpdate::One(expr, sem) => {
-                let bytes = cache_entry_bytes(&expr, sem.len());
-                evo.cache.insert_owned(expr, sem, bytes);
-            }
-            CacheUpdate::Two(expr1, sem1, expr2, sem2) => {
-                let bytes1 = cache_entry_bytes(&expr1, sem1.len());
-                evo.cache.insert_owned(expr1, sem1, bytes1);
-                let bytes2 = cache_entry_bytes(&expr2, sem2.len());
-                evo.cache.insert_owned(expr2, sem2, bytes2);
-            }
+        for buf in ret_bufs.into_iter().flatten() {
+            evo.buf_pool.reclaim_train(buf);
         }
-        offs.push(child);
+        slot_results[slot_idx] = Some(child);
     }
+    for (slot_idx, rep_slot) in clone_slots {
+        let cloned = slot_results[rep_slot]
+            .as_ref()
+            .expect("representative slot built in Phase 2b")
+            .clone_as_offspring(reconstruct);
+        slot_results[slot_idx] = Some(cloned);
+    }
+
+    for (task, sem) in shared_tasks.into_iter().zip(shared_sems) {
+        if task.admit_to_cache {
+            let bytes = cache_entry_bytes(&task.expr, sem.len());
+            evo.cache.insert_owned(task.expr, Arc::new(sem), bytes);
+        } else {
+            evo.buf_pool.reclaim_train(sem);
+        }
+    }
+
+    let mut offs = elites;
+    offs.extend(slot_results.into_iter().flatten());
     offs.truncate(cfg.pop_size);
+
+    for ind in population.individuals {
+        ind.reclaim_buffers(&mut evo.buf_pool);
+    }
 
     let next_pop = SlimPopulation::new(offs);
     Ok((next_pop, start.elapsed().as_secs_f64(), counts))
@@ -1777,6 +2946,20 @@ where
         ));
     }
     let (eff_x_train, eff_y_train, val_pair) = training_split.parts();
+    if config.precision == crate::types::Precision::F32 {
+        return super::f32_engine::slim_f32_inner(
+            eff_x_train,
+            eff_y_train,
+            val_pair,
+            x_test,
+            y_test,
+            config,
+            record_test,
+            collect_stats,
+            on_generation,
+            block_limit,
+        );
+    }
 
     let test_pair = resolve_test_pair(config.test_elite, x_test, y_test);
     let test_elite = test_pair.is_some();
@@ -1787,6 +2970,10 @@ where
     let pool = cached_thread_pool(config.n_jobs)?;
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let run_info = build_run_info(config);
+    let omit_block_train_semantics = config.p_inflate == 1.0
+        && config.step_strategy != SlimStepStrategy::FittedWithReplacement
+        && (config.copy_parent || (config.max_depth.is_none() && block_limit == usize::MAX));
+    let cache_enabled = eff_x_train.n_rows() <= SEMANTIC_CACHE_MAX_ROWS;
     let ctx = SlimRunContext {
         block_limit,
         x_train: eff_x_train,
@@ -1811,6 +2998,8 @@ where
         train_metric: PreparedMetric::prepare(&config.fitness_function, eff_y_train),
         test_metric: test_pair.map(|(_, yt)| PreparedMetric::prepare(&config.fitness_function, yt)),
         pool: pool.as_deref(),
+        omit_block_train_semantics,
+        cache_enabled,
         report_cfg: ReportConfig {
             log_path: config.log_path.as_deref(),
             log_level: config.log_level,
@@ -1819,9 +3008,29 @@ where
             run_info: &run_info,
         },
     };
+    let n_offspring_max = config
+        .pop_size
+        .saturating_sub(effective_elites(config.elitism, config.n_elites));
+    let max_train_pool = if omit_block_train_semantics {
+        n_offspring_max.saturating_add(16)
+    } else {
+        let est_blocks = ((n_offspring_max as f64) * config.p_inflate).ceil() as usize;
+        n_offspring_max
+            .saturating_add(est_blocks)
+            .saturating_add(16)
+            .min(n_offspring_max.saturating_mul(2).saturating_add(16))
+    };
+    let n_test_rows = eager_x_test.map_or(0, Matrix::n_rows);
+    let max_test_pool = if n_test_rows > 0 { n_offspring_max } else { 0 };
     let mut evo = SlimEvoState {
         cache: SlimExprCache::new(EXPR_CACHE_MAX_ENTRIES, SlimExprCache::DEFAULT_MAX_BYTES),
         scratch_pool: ScratchPool::new(),
+        buf_pool: BufferPool::new(
+            eff_x_train.n_rows(),
+            n_test_rows,
+            max_train_pool,
+            max_test_pool,
+        ),
     };
     let mut out = SlimOutputState {
         log_writer: match log_path {
@@ -1859,7 +3068,7 @@ where
     if flow.is_continue() {
         for generation in 1..=config.n_iter {
             let (next_pop, gen_timing, gen_counts) =
-                evolve_generation(&ctx, &population, elites, &mut evo, &mut rng, collect_stats)?;
+                evolve_generation(&ctx, population, elites, &mut evo, &mut rng, collect_stats)?;
             population = next_pop;
             let (next_elites, maybe_elite, step) = finalize_generation(
                 &ctx,

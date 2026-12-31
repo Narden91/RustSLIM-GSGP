@@ -1,7 +1,10 @@
 use super::individual::GpIndividual;
-use crate::algorithms::common::{BoundedExprCache, FxHasher, ScratchPool};
+use crate::algorithms::common::{
+    BoundedExprCache, FxHasher, ScratchPool, GP_FIT_CACHE_MIN_ROWS, LARGE_N_FINE_GRAIN_ROWS,
+};
 use crate::fitness::PreparedMetric;
-use crate::tree::{EvalScratch, ExprKey, ExprNode};
+use crate::tree::f32_eval::{eval_batch_prepared_fitness_f32, EvalScratchF32, MatrixF32};
+use crate::tree::{eval_batch_prepared_fitness, EvalScratch, ExprKey, ExprNode};
 use crate::types::{FitnessMetric, Matrix, Result};
 use crate::utils::{cached_thread_pool, check_matching_samples};
 use std::collections::hash_map::Entry;
@@ -12,6 +15,15 @@ use std::hash::BuildHasherDefault;
 ///
 /// Skipping bloated trees avoids deep AST cloning overhead on unshared deep misses.
 pub(super) const GP_CACHE_MAX_NODES: usize = 64;
+/// Maximum node count eligible for zero-clone within-generation `&ExprKey` deduplication
+/// on medium/large datasets (`x.n_rows() >= GP_BLOATED_DEDUP_MIN_ROWS`).
+const GP_DEDUP_MAX_NODES: usize = 2_048;
+/// Minimum training row count to hash bloated (`> GP_CACHE_MAX_NODES`) trees for within-gen dedup.
+const GP_BLOATED_DEDUP_MIN_ROWS: usize = 2_048;
+/// Minimum training row count to activate multi-tree X-tile batching.
+const GP_BATCH_MIN_ROWS: usize = 4_096;
+/// Target batch size on sequential GP runs (keeps 32 `TiledFitnessAcc`s + ops inside L1d).
+const GP_SEQ_BATCH_SIZE: usize = 32;
 
 /// Per-generation evaluation breakdown returned by [`GpPopulation::evaluate_cached`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,6 +41,7 @@ pub(super) const fn gp_min_cache_entry_bytes() -> usize {
 /// Reusable per-worker scratch buffers for GP fitness evaluation.
 pub(super) struct GpEvalScratch {
     eval: EvalScratch,
+    eval_f32: EvalScratchF32,
     pred_buf: Vec<f64>,
 }
 
@@ -36,6 +49,7 @@ impl GpEvalScratch {
     pub(super) fn new() -> Self {
         Self {
             eval: EvalScratch::new(),
+            eval_f32: EvalScratchF32::new(),
             pred_buf: Vec::new(),
         }
     }
@@ -138,17 +152,16 @@ impl GpPopulation {
         }
 
         let individuals = &self.individuals;
-        let evaluated = scratch_pool.try_map(work, pool, GpEvalScratch::new, |scratch, idx| {
-            let fit = eval_ind_prepared(
-                &individuals[idx],
-                &prepared,
-                x,
-                y,
-                &mut scratch.eval,
-                &mut scratch.pred_buf,
-            )?;
-            Ok((idx, fit))
-        })?;
+        let evaluated = evaluate_indices_tiled(
+            individuals,
+            work,
+            &prepared,
+            x,
+            None,
+            y,
+            pool,
+            &mut scratch_pool,
+        )?;
 
         let mut fits = vec![0.0_f64; self.individuals.len()];
         for (idx, f) in evaluated {
@@ -159,10 +172,25 @@ impl GpPopulation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn evaluate_cached(
         &mut self,
         metric: &PreparedMetric<'_>,
         x: &Matrix,
+        y: &[f64],
+        pool: Option<&rayon::ThreadPool>,
+        cache: &mut BoundedExprCache<f64>,
+        scratch_pool: &mut ScratchPool<GpEvalScratch>,
+    ) -> Result<GpEvalCounts> {
+        self.evaluate_cached_with_f32(metric, x, None, y, pool, cache, scratch_pool)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_cached_with_f32(
+        &mut self,
+        metric: &PreparedMetric<'_>,
+        x: &Matrix,
+        x_f32: Option<&MatrixF32>,
         y: &[f64],
         pool: Option<&rayon::ThreadPool>,
         cache: &mut BoundedExprCache<f64>,
@@ -176,12 +204,20 @@ impl GpPopulation {
 
         let min_entry_bytes = gp_min_cache_entry_bytes();
         let mut cache_open = cache.has_room(min_entry_bytes);
+        // Keep zero-clone within-generation dedup active when the cache is open or saturated on
+        // medium/large datasets, while preserving the zero-hash fast path for disabled 0-cap caches.
+        let dedup_active = cache_open || (x.n_rows() >= GP_FIT_CACHE_MIN_ROWS && cache.len() > 0);
+        let dedup_max_nodes = if x.n_rows() >= GP_BLOATED_DEDUP_MIN_ROWS {
+            GP_DEDUP_MAX_NODES
+        } else {
+            GP_CACHE_MAX_NODES
+        };
         let mut fits = vec![0.0_f64; self.individuals.len()];
         let mut cache_hit_indices = Vec::new();
         let mut unique_misses = Vec::with_capacity(self.individuals.len());
         let mut duplicate_misses = Vec::new();
 
-        if cache_open {
+        if dedup_active {
             let mut seen: HashMap<&ExprKey, usize, BuildHasherDefault<FxHasher>> =
                 HashMap::with_hasher(BuildHasherDefault::default());
             for (idx, ind) in self.individuals.iter().enumerate() {
@@ -189,21 +225,23 @@ impl GpPopulation {
                     fits[idx] = f;
                     continue;
                 }
-                if ind.node_count > GP_CACHE_MAX_NODES {
-                    unique_misses.push(idx);
-                    continue;
-                }
-                if let Some(&f) = cache.get(&ind.expr) {
-                    fits[idx] = f;
-                    cache_hit_indices.push(idx);
-                    continue;
-                }
-                match seen.entry(ExprKey::from_ref(&ind.expr)) {
-                    Entry::Occupied(occ) => duplicate_misses.push((idx, *occ.get())),
-                    Entry::Vacant(vac) => {
-                        vac.insert(idx);
-                        unique_misses.push(idx);
+                if ind.node_count <= GP_CACHE_MAX_NODES {
+                    if let Some(&f) = cache.get(&ind.expr) {
+                        fits[idx] = f;
+                        cache_hit_indices.push(idx);
+                        continue;
                     }
+                }
+                if ind.node_count <= dedup_max_nodes {
+                    match seen.entry(ExprKey::from_ref(&ind.expr)) {
+                        Entry::Occupied(occ) => duplicate_misses.push((idx, *occ.get())),
+                        Entry::Vacant(vac) => {
+                            vac.insert(idx);
+                            unique_misses.push(idx);
+                        }
+                    }
+                } else {
+                    unique_misses.push(idx);
                 }
             }
         } else {
@@ -228,32 +266,19 @@ impl GpPopulation {
         let duplicate_candidates = duplicate_misses.len();
 
         if !unique_misses.is_empty() {
-            if pool.is_some() && unique_misses.len() > 1 {
-                // Longest-Processing-Time-first dispatch prevents tail stragglers on parallel pools.
-                let individuals = &self.individuals;
-                unique_misses.sort_unstable_by(|&a, &b| {
-                    individuals[b]
-                        .node_count
-                        .cmp(&individuals[a].node_count)
-                        .then_with(|| a.cmp(&b))
-                });
-            }
-
             let individuals = &self.individuals;
-            let mut evaluated =
-                scratch_pool.try_map(unique_misses, pool, GpEvalScratch::new, |scratch, idx| {
-                    let fit = eval_ind_prepared(
-                        &individuals[idx],
-                        metric,
-                        x,
-                        y,
-                        &mut scratch.eval,
-                        &mut scratch.pred_buf,
-                    )?;
-                    Ok((idx, fit))
-                })?;
+            let mut evaluated = evaluate_indices_tiled(
+                individuals,
+                unique_misses,
+                metric,
+                x,
+                x_f32,
+                y,
+                pool,
+                scratch_pool,
+            )?;
 
-            if pool.is_some() && cache_open && evaluated.len() > 1 {
+            if cache_open && evaluated.len() > 1 {
                 // Restore original population order so bounded cache insertion is bit-identical across n_jobs.
                 evaluated.sort_unstable_by_key(|&(idx, _)| idx);
             }
@@ -290,6 +315,177 @@ impl GpPopulation {
             duplicate_candidates,
         })
     }
+}
+
+/// Evaluates `indices` against `(x, y)` using LPT-balanced multi-tree X-tile batching on large `N`
+/// (with `.with_max_len(1)` work-stealing across hybrid cores) and direct evaluation on small `N`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_indices_tiled(
+    individuals: &[GpIndividual],
+    mut indices: Vec<usize>,
+    metric: &PreparedMetric<'_>,
+    x: &Matrix,
+    x_f32: Option<&MatrixF32>,
+    y: &[f64],
+    pool: Option<&rayon::ThreadPool>,
+    scratch_pool: &mut ScratchPool<GpEvalScratch>,
+) -> Result<Vec<(usize, f64)>> {
+    let m = indices.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+
+    if let Some(xf32) = x_f32 {
+        for &idx in &indices {
+            individuals[idx].check_n_features(x)?;
+        }
+        indices.sort_unstable_by(|&a, &b| {
+            individuals[b]
+                .node_count
+                .cmp(&individuals[a].node_count)
+                .then_with(|| a.cmp(&b))
+        });
+        let num_batches = match pool {
+            None => m.div_ceil(GP_SEQ_BATCH_SIZE).max(1),
+            Some(tp) => (3 * tp.current_num_threads()).min(m).max(1),
+        };
+        let mut batches: Vec<Vec<usize>> = (0..num_batches)
+            .map(|_| Vec::with_capacity(m.div_ceil(num_batches)))
+            .collect();
+        let mut batch_loads = vec![0usize; num_batches];
+        for idx in indices {
+            let mut best_b = 0usize;
+            let mut best_load = batch_loads[0];
+            for (b, &load) in batch_loads.iter().enumerate().skip(1) {
+                if load < best_load {
+                    best_load = load;
+                    best_b = b;
+                }
+            }
+            batches[best_b].push(idx);
+            batch_loads[best_b] = batch_loads[best_b].saturating_add(individuals[idx].node_count);
+        }
+        batches.retain(|b| !b.is_empty());
+        let batch_results = scratch_pool.try_map_with_max_len(
+            batches,
+            pool,
+            Some(1),
+            GpEvalScratch::new,
+            |scratch, batch_idx| {
+                let exprs: Vec<&ExprNode> =
+                    batch_idx.iter().map(|&i| &individuals[i].expr).collect();
+                let scores = eval_batch_prepared_fitness_f32(
+                    &exprs,
+                    xf32,
+                    y,
+                    metric,
+                    &mut scratch.eval_f32,
+                )?;
+                Ok(batch_idx.into_iter().zip(scores).collect::<Vec<_>>())
+            },
+        )?;
+        let mut flat = Vec::with_capacity(m);
+        for part in batch_results {
+            flat.extend(part);
+        }
+        return Ok(flat);
+    }
+
+    let n_rows = x.n_rows();
+    let use_batch = n_rows >= GP_BATCH_MIN_ROWS
+        && m >= 4
+        && metric.supports_tiled_eval()
+        && pool.map_or(true, |tp| m > tp.current_num_threads());
+
+    if use_batch {
+        // Validate n_features up front so batching matches single-tree error semantics.
+        for &idx in &indices {
+            individuals[idx].check_n_features(x)?;
+        }
+
+        // LPT sort by node_count desc, idx asc, then greedy bin-pack into balanced batches.
+        indices.sort_unstable_by(|&a, &b| {
+            individuals[b]
+                .node_count
+                .cmp(&individuals[a].node_count)
+                .then_with(|| a.cmp(&b))
+        });
+
+        let num_batches = match pool {
+            None => m.div_ceil(GP_SEQ_BATCH_SIZE).max(1),
+            Some(tp) => (3 * tp.current_num_threads()).min(m).max(1),
+        };
+        let mut batches: Vec<Vec<usize>> = (0..num_batches)
+            .map(|_| Vec::with_capacity(m.div_ceil(num_batches)))
+            .collect();
+        let mut batch_loads = vec![0usize; num_batches];
+        for idx in indices {
+            let mut best_b = 0usize;
+            let mut best_load = batch_loads[0];
+            for (b, &load) in batch_loads.iter().enumerate().skip(1) {
+                if load < best_load {
+                    best_load = load;
+                    best_b = b;
+                }
+            }
+            batches[best_b].push(idx);
+            batch_loads[best_b] = batch_loads[best_b].saturating_add(individuals[idx].node_count);
+        }
+        batches.retain(|b| !b.is_empty());
+
+        let batch_results = scratch_pool.try_map_with_max_len(
+            batches,
+            pool,
+            Some(1),
+            GpEvalScratch::new,
+            |scratch, batch_idx| {
+                let exprs: Vec<&ExprNode> =
+                    batch_idx.iter().map(|&i| &individuals[i].expr).collect();
+                let scores = eval_batch_prepared_fitness(
+                    &exprs,
+                    x,
+                    y,
+                    metric,
+                    &mut scratch.eval,
+                    &mut scratch.pred_buf,
+                )?;
+                Ok(batch_idx.into_iter().zip(scores).collect::<Vec<_>>())
+            },
+        )?;
+
+        let mut flat = Vec::with_capacity(m);
+        for part in batch_results {
+            flat.extend(part);
+        }
+        return Ok(flat);
+    }
+
+    if pool.is_some() && m > 1 {
+        indices.sort_unstable_by(|&a, &b| {
+            individuals[b]
+                .node_count
+                .cmp(&individuals[a].node_count)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+    let max_len = (n_rows >= LARGE_N_FINE_GRAIN_ROWS).then_some(1);
+    scratch_pool.try_map_with_max_len(
+        indices,
+        pool,
+        max_len,
+        GpEvalScratch::new,
+        |scratch, idx| {
+            let fit = eval_ind_prepared(
+                &individuals[idx],
+                metric,
+                x,
+                y,
+                &mut scratch.eval,
+                &mut scratch.pred_buf,
+            )?;
+            Ok((idx, fit))
+        },
+    )
 }
 
 #[inline]

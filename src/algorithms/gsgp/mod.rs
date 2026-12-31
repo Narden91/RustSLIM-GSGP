@@ -2,6 +2,7 @@
 
 mod config;
 mod engine;
+mod f32_engine;
 mod operators;
 mod tree;
 

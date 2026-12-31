@@ -220,7 +220,7 @@ pub use stn::{
 pub use tree::{ExprNode, TreeGrowOptions, TreeSpec};
 pub use types::{
     default_constants, CustomFitnessFn, Dataset, FitnessKind, FitnessMetric, FunctionOp,
-    InitializerKind, LogLevel, Matrix, Result, SlimError, SlimOperator, SlimVersion, CLAMP_MAX,
-    CLAMP_MIN,
+    InitializerKind, LogLevel, Matrix, Precision, Result, SlimError, SlimOperator, SlimVersion,
+    CLAMP_MAX, CLAMP_MIN,
 };
 pub use utils::{train_test_split, validate_binary_labels, validate_fitness_targets};

@@ -59,7 +59,7 @@ After a sweep finishes (under any output profile: `minimal`, `standard`, or `ful
 
 ## Practical insights from v0.3.0 → v0.4.0 full sweeps
 
-Full 35-dataset sweeps (`16` regression × `3` splits, `19` binary classification × `3` splits; see [campaign-insights.md](campaign-insights.md)) led directly to the `v0.4.0` fixes now enabled in the bundled sweep configs:
+Full 35-dataset sweeps (`16` regression × `3` splits, `19` binary classification × `3` splits) led to the `v0.4.0` defaults in the bundled sweep configs:
 
 - **Zero-leakage regression target scaling (`preprocessing.scale_targets: true`)**: Eliminated additive step-size starvation on large-scale regression targets (`airfoil`, `diabetes`, `concrete_strength`), lifting `SLIM+SIG2` median `test_r2` from `-0.1360` to `+0.4390` (#1 overall) and `GSGP` from `+0.1523` to `+0.3788`.
 - **Additive SLIM + deeper depth caps in binary classification**: Replacing sign-locked `SLIM*SIG2` (`ms_upper <= 1.0`) with additive `SLIM+SIG1`/`SLIM+SIG2` and raising `default_slim_max_depth` from `10` to `25` eliminated the depth bottleneck (`SLIM+SIG1` reached `0.7299` median balanced accuracy and `0.8063` AUC with no significant gap vs. GSGP; additive SLIM won `11/19` datasets). `inspect-config` now warns if `SLIM*` is used in classification with `ms_upper <= 1.0`.

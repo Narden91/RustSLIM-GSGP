@@ -36,4 +36,5 @@ docs/report/*
 *.swp
 .DS_Store
 Thumbs.db
+AGENT_LEARNINGS.md
 decision_log.md

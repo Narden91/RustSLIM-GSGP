@@ -7,7 +7,7 @@ earlier names `slim_gsgp` (crate) and `slim_campaign` (CLI).
 
 | Version | Date | Focus | Highlights |
 | --- | --- | --- | --- |
-| **0.7.0** | Unreleased | FLORA rename | The crate `slim_gsgp` becomes `flora-gp` (imported as `flora`), and the CLI `slim_campaign` becomes `flora`. |
+| **0.7.0** | Unreleased | FLORA rename, 32-bit search, and a smaller Rust API | The crate `slim_gsgp` becomes `flora-gp` (imported as `flora`), and the CLI `slim_campaign` becomes `flora`. `Precision::F32` adds optional 32-bit search. `gp_run`, `gsgp_run`, and `slim_run` with `RunOptions` replace the `*_with_*` solver functions, and internal helpers are no longer public. |
 | **0.6.0** | 2026-12-28 | Campaign, scaling, and numerical fixes | Filtered and parallel campaign runs keep correct rows, early-stopping thresholds and training objectives use original target units, scalers treat rounding noise as constant, oversized settings return errors, and a results revision in `execution_params_hash` stops the reuse of older runs. |
 | **0.5.0** | 2026-12-27 | Algorithmic search upgrades, cross-entropy objectives, and multi-dataset rank tests | Dimension-invariant `Grow` sampling (`TreeGrowOptions::grow_terminal_prob`), continuous ERCs (`erc_range`), `LogLoss` / `BalancedLogLoss` fitness objectives, leakage-free max-margin Youden thresholding (`ThresholdStrategy::Youden`), pure-Rust `friedman_test` + `split_aggregated_pairwise` + `per_dataset` campaign analysis, additive SLIM bounded least-squares step fitting + block replacement (`SlimStepStrategy`) + `informed_deflate`, GP covariant parsimony (`covariant_parsimony`) and Gaussian constant mutation (`p_const_mutate`), and trimmed integration test suite. |
 | **0.4.0** | 2026-12-26 | Empirical campaign fixes, target scaling, and multi-metric analysis | Zero-leakage regression `TargetScaler` (`preprocessing.scale_targets`), numeric-index CSV header detection fix (`bioavailability`, `ld50`, `ppb`), campaign-level GP parsimony / `gsgp_clamp_semantics` / `early_stopping_override`, `inspect-config` diagnostic warnings, multi-metric `slim_campaign analyze --metric` + `secondary_metrics`, updated sweep configs/templates, and `results*` ignore rules. |
@@ -19,6 +19,19 @@ earlier names `slim_gsgp` (crate) and `slim_campaign` (CLI).
 
 ## [0.7.0] - Unreleased
 
+This release renames the project, adds optional 32-bit search, and replaces the `*_with_*` solver functions with one run function per algorithm. It adds no Cargo dependencies and still supports Rust 1.80. JSON configurations from 0.6.0 still work. Runs with the default `f64` precision keep their run IDs, and you can resume 0.6.0 campaigns.
+
+### Added
+
+- **32-bit search (`Precision`)**
+  - `GpConfig`, `GsgpConfig`, and `SlimConfig` have a new `precision` field: `Precision::F64` (default) or `Precision::F32`. JSON single runs and campaign `defaults` accept `"precision": "f32"`.
+  - `Precision::F32` evaluates trees and stores semantic vectors as `f32`, and sums fitness in `f64`. Each stored semantic value takes 4 bytes instead of 8.
+  - The JSON output omits the default `f64`, so existing configuration hashes do not change. `f64` and `f32` runs have the same run ID but different `execution_params_hash` values. If you change the precision and resume in the same folder, the runs report `CONFIGURATION_MISMATCH`.
+- **One run function per algorithm (`gp_run`, `gsgp_run`, `slim_run`)**
+  - `RunOptions` sets the optional validation data, test data, per-generation test recording, and observer.
+  - Each function returns `RunOutcome { model, stats }`.
+- **Project files**: Added `CONTRIBUTING.md` and the FLORA banner and icon.
+
 ### Changed
 
 - **Breaking: the project now uses the name FLORA in code**
@@ -26,6 +39,38 @@ earlier names `slim_gsgp` (crate) and `slim_campaign` (CLI).
   - The CLI executable `slim_campaign` is now `flora`. Subcommands and options are unchanged.
   - The internal worker variable `SLIM_CAMPAIGN_IN_WORKER` is now `FLORA_IN_WORKER`.
   - The GitHub repository `RustSLIM-GSGP` is now `flora-gp`.
+- **Generation snapshots**: `GpGenerationSnapshot`, `GsgpGenerationSnapshot`, and `SlimGenerationSnapshot` are now aliases of the generic `GenerationSnapshot`.
+- **AVX2 sigmoid**: Inputs at or below `-708` now return exactly `0`. Before, they returned a value below about `3.3e-308`.
+- **Source layout**: `campaign` and `run_config` are now split into smaller private modules. Their public import paths do not change, except for the removed items below.
+
+### Removed
+
+- **Solver functions**: `{gp,gsgp,slim}_with_observer`, `_with_stats`, `_with_observer_and_stats`, and `_with_validation_and_observer_and_stats`. See the migration table.
+- **Items that are no longer public**
+  - `logger`: the whole module. The solvers still write CSV logs through `log_level` and `log_path`.
+  - `tree`: `EvalScratch`, `ExprKey`, `mutate_tree_node`, `prune_tree`, and the `ExprNode` methods `eval_into`, `eval_with_scratch`, `eval_logistic*`, `format_tuple`, and `format_indented`. `ExprNode::eval` is still public.
+  - `gsgp` and `slim`: the `*_semantics` operator functions, `one_tree_delta`, `two_trees_delta`, and `GsgpMutator::name` (use `as_str`). `aggregate_slim_semantics` is still public.
+  - `functions`: everything except `sigmoid`.
+  - `selection`: `LEXICOGRAPHIC_TIE_TOL`, `compare_best_first_lexicographic`, `select_distinct_parents_with_size`, and `tournament_select_index_with_size`.
+  - `utils`: `CommonValidation`, `validate_common_inputs`, `validate_ms_bounds`, `check_matching_samples`, `new_run_id`, and `build_thread_pool`.
+  - `campaign`: `PerGenRow`, `CAMPAIGN_SCHEMA_VERSION`, `format_csv_f64`, and `load_encoded_dataset`.
+  - Other helpers: `diversity::niche_entropy`, `classification::evaluate_binary_classification_at_threshold_allow_nonfinite`, `TaskKind::default_objective`, `SlimVersion::dir_slug`, and `LogLevel::{logs_diversity, logs_population}`.
+
+### Breaking Changes and Migration
+
+| 0.6.0 | 0.7.0 |
+| --- | --- |
+| `gp_with_stats(&x, &y, x_test, y_test, &cfg)` | `gp_run(&x, &y, &cfg, RunOptions::new().with_optional_test(x_test, y_test))` |
+| `gp_with_observer_and_stats(.., observer)` | `gp_run` with `.with_observer(&mut observer)` |
+| `gp_with_validation_and_observer_and_stats(.., val, ..)` | `gp_run` with `.with_optional_validation(val)` and `.with_observer(&mut observer)` |
+| `let (model, stats) = ...` | `let RunOutcome { model, stats } = ...` |
+
+- The same changes apply to `gsgp_*` and `slim_*`. `gp`, `gsgp`, and `slim` keep their signatures.
+- An observer always receives the snapshot and `&GenerationStats`, and returns `ControlFlow<()>`. The old `*_with_observer` callbacks received only the snapshot and returned nothing.
+- If your observer reads `elite_test_fitness` or `elite_test_predictions`, add `.with_record_test(true)`. The default is `false`.
+- If you build a config struct without `..Default::default()`, add the `precision` field.
+
+---
 
 ## [0.6.0] - 2026-12-28
 
@@ -103,7 +148,7 @@ Zero new runtime Cargo dependencies added (retains `rand`, `rand_chacha`, `rayon
 
 ## [0.4.0] - 2026-12-26
 
-Zero new runtime Cargo dependencies added. Test suite passes 363 tests across library/CLI/integration/doc targets (359 with `--no-default-features`; 381 including Cargo examples). All fixes were empirically validated across full 35-dataset (`16` regression + `19` binary classification) `v0.3.0` vs. `v0.4.0` campaigns (see [docs/campaign-insights.md](docs/campaign-insights.md)).
+Zero new runtime Cargo dependencies added. Test suite passes 363 tests across library/CLI/integration/doc targets (359 with `--no-default-features`; 381 including Cargo examples). All fixes were empirically validated across full 35-dataset (`16` regression + `19` binary classification) `v0.3.0` vs. `v0.4.0` campaigns (originally recorded in `docs/campaign-insights.md`).
 
 ### Added
 

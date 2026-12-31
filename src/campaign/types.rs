@@ -163,7 +163,7 @@ pub struct EnvironmentInfo {
     pub scheduler_job_id: Option<String>,
     /// Batch scheduler array task identifier (`SLURM_ARRAY_TASK_ID` or `PBS_ARRAYID`), if present.
     pub scheduler_task_id: Option<String>,
-    /// Version of the `flora` crate (`CARGO_PKG_VERSION`).
+    /// Version of the `flora-gp` crate (`CARGO_PKG_VERSION`).
     pub crate_version: String,
 }
 

@@ -240,10 +240,9 @@ Both settings used the same 15 seeds and one fixed 70/30 split. Thin lines show 
 | CLI subcommands, overrides, and sweep slicing | [docs/cli.md](docs/cli.md) |
 | Single-run JSON configuration fields | [docs/configuration.md](docs/configuration.md) |
 | Multi-seed repeats and experiment sweeps | [docs/sweeps.md](docs/sweeps.md) |
-| Campaign insights (v0.3.0 → v0.4.0 fixes & benchmarks) | [docs/campaign-insights.md](docs/campaign-insights.md) |
 | Output layout, confusion matrices, tree plotting, and reproducibility | [docs/results.md](docs/results.md) |
 | Dataset formatting, split strategies, and Liver / TELO presets | [docs/datasets.md](docs/datasets.md) · [data/README.md](data/README.md) |
-| Study figures and release reproduction | [docs/plotting.md](docs/plotting.md) · [docs/reproduction.md](docs/reproduction.md) |
+| Study figures and plotting | [docs/plotting.md](docs/plotting.md) |
 | Third-party dataset attributions and redistribution terms | [docs/redistribution.md](docs/redistribution.md) |
 | Contributing and engine invariants | [CONTRIBUTING.md](CONTRIBUTING.md) |
 

@@ -204,7 +204,6 @@ def release(out, performance):
         "scripts/performance.py",
         "docs/campaign-matrix.json",
         "docs/campaign-result.json",
-        "docs/reproduction.md",
         "docs/redistribution.md",
         "configs/performance.json",
         "configs/release.json",

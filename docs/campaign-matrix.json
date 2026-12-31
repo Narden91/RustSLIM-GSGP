@@ -1,5 +1,5 @@
 {
-  "project": "slim_gsgp campaign execution",
+  "project": "FLORA campaign execution",
   "level": 1,
   "constraints": [
     "Rust 1.80",

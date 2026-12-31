@@ -34,6 +34,7 @@ exclude = [
     "data/classification/scene.txt",
     "data/classification/spam.txt",
     "data/classification/spect.txt",
+    "AGENT_LEARNINGS.md",
     "decision_log.md",
     "development/",
     "manuscript/",
